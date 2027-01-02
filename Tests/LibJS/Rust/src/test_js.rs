@@ -98,6 +98,7 @@ pub const EXPOSED_GLOBAL_FUNCTIONS: &[(&str, RawNativeFunctionPointer)] = &[
     ("typesWithWrongEdgeStores", raw_native!(types_with_wrong_edge_stores)),
     ("flushCode", raw_native!(flush_code)),
     ("isCodeFlushed", raw_native!(is_code_flushed)),
+    ("scrubUnusedStack", raw_native!(scrub_unused_stack_function)),
     ("parkSourceTexts", raw_native!(park_source_texts)),
     (
         "collectGarbageOnEveryAllocation",
@@ -422,6 +423,19 @@ fn collect_garbage(vm: &Vm) -> ThrowCompletionOr<Value> {
     Ok(Value::UNDEFINED)
 }
 
+/// Zeroes the 64 KiB of stack below its caller, like GC::scrub_stack_for_testing() does for C++ tests.
+#[inline(never)]
+fn scrub_unused_stack() {
+    core::hint::black_box(&mut [0u8; 64 * 1024]);
+}
+
+/// Keeps what earlier calls left on the stack out of the frames of later ones, which may not initialize all of theirs.
+#[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
+fn scrub_unused_stack_function(_vm: &Vm) -> ThrowCompletionOr<Value> {
+    scrub_unused_stack();
+    Ok(Value::UNDEFINED)
+}
+
 /// Runs collections that flush the code of every function that nothing but the function holds, whatever its age:
 /// only the JIT code if the argument is "jit", only the executables without JIT code that needs them if it is
 /// "bytecode", and all of both otherwise.
@@ -437,6 +451,9 @@ fn flush_code(vm: &Vm) -> ThrowCompletionOr<Value> {
     };
     // NB: A compile job holds its executable, which would keep the code from being flushed.
     libjs_rust::jit::tier_up::wait_for_compile_jobs(vm);
+    // NB: The collector scans the stack conservatively, and its own frames do not overwrite all of what earlier calls
+    //     left there.
+    scrub_unused_stack();
     vm.code_flushing.flush_at_next_collection(layers);
     vm.heap().collect_garbage();
     // NB: JIT code holds its executable until it is flushed after the first collection, so the second one can flush

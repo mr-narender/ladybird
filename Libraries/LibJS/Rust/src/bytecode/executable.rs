@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::bytecode::codegen::LazyEnvironment;
 use crate::bytecode::instruction::OpCode;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
@@ -535,8 +536,6 @@ define_static_property_lookup_cache_sites! {
     StringPrototypeReplaceAllReplacer,
     StringPrototypeSearchSearcher,
     StringPrototypeSplitSplitter,
-    MapIterationIsUnobservableNextMethod,
-    SetIterationIsUnobservableNextMethod,
     RegExpIncrementLastIndexGetLastIndex,
     RegExpIncrementLastIndexSetLastIndex,
     RegExpBuiltinExecGetLastIndex,
@@ -995,6 +994,11 @@ impl ObjectPropertyIteratorCacheData {
                 properties: properties.to_vec().into_boxed_slice(),
             },
         })
+    }
+
+    /// Gives one that has no fast path other keys.
+    pub(crate) fn set_keys(&mut self, _: &DeferGc<'_>, keys: Box<[PropertyKey]>) {
+        self.storage.properties = keys;
     }
 
     pub fn property_count(&self) -> usize {
@@ -1636,6 +1640,11 @@ impl Executable {
 
     pub fn source_map(&self) -> SourceMapEntries<'_> {
         SourceMapEntries::new(&self.code.source_map)
+    }
+
+    /// Where the environment of the function may exist, if the code creates it itself and its calls do not.
+    pub fn lazy_environment(&self) -> Option<&LazyEnvironment> {
+        self.code.lazy_environment()
     }
 
     pub fn local_variable_metadata(&self) -> &[LocalVariableMetadata] {

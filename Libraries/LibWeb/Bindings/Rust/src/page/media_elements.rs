@@ -9,6 +9,7 @@
 use core::cell::RefCell;
 
 use libjs_rust::api::{MarkedVec, Trace, Vm};
+use libsnapshot_rust::field::AtRest;
 use libweb_rust::dom::bindings::{self as dom_bindings, MediaFlag};
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::NodeClassId;
@@ -16,7 +17,6 @@ use libweb_rust::dom::node_directory::{live_node_from_unique_id, unique_id_of};
 use libweb_rust::dom::node_ref::NodeRef;
 
 use super::state::{PageState, PageStateRef};
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::{CppDocument, document_from, document_of};
@@ -26,6 +26,12 @@ use crate::media_session::active_media_session;
 /// The unique IDs of the elements, which this does not keep alive.
 #[derive(Default, Trace)]
 pub(super) struct MediaElements(#[gc(untraced)] RefCell<Vec<i64>>);
+
+impl AtRest for MediaElements {
+    fn is_at_rest(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+}
 
 impl PageState {
     /// The media elements of the documents of the page that the predicate holds for.
@@ -106,11 +112,6 @@ pub(crate) fn document_is_playing_audio(vm: &Vm, document: &CppDocument) -> bool
         .values()
         .iter()
         .any(|element| dom_bindings::media_flag(on_main_thread(vm), element.cell(), MediaFlag::IsPlayingAudio))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_document_is_playing_audio(document: &LentCppCell<cpp_class::Document>) -> bool {
-    document_is_playing_audio(document.vm(), &CppDocument::from_lent(document))
 }
 
 fn for_each_video_element(vm: &Vm, document: &CppDocument, steps: impl Fn(&NodeCell)) {

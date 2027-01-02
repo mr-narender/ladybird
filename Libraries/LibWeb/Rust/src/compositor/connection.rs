@@ -385,16 +385,6 @@ impl compositor_web_content_client::Handler for MessagesFromCompositor {
         Ok(())
     }
 
-    fn animated_content_moved_under_pointer(
-        &mut self,
-        message: AnimatedContentMovedUnderPointer,
-    ) -> Result<(), Misbehavior> {
-        self.tell(|host| {
-            (host.animated_content_moved_under_pointer)(message.context_id.0, message.frame_time_nanoseconds);
-        });
-        Ok(())
-    }
-
     fn overlay_scrollbar_visibilities_changed(
         &mut self,
         message: OverlayScrollbarVisibilitiesChanged,
@@ -443,7 +433,12 @@ impl compositor_web_content_client::Handler for MessagesFromCompositor {
     }
 
     fn placeholder_canvas_committed(&mut self, message: PlaceholderCanvasCommitted) -> Result<(), Misbehavior> {
-        self.tell(|host| (host.placeholder_canvas_committed)(message.canvas_id.0, message.size, message.origin_clean));
+        let PlaceholderCanvasCommitted {
+            token,
+            size,
+            origin_clean,
+        } = message;
+        self.tell(|host| (host.placeholder_canvas_committed)(token.high, token.low, size, origin_clean));
         Ok(())
     }
 

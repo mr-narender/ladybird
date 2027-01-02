@@ -13,27 +13,31 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libweb_rust::dom::bindings::ScriptHook;
 
 use libjs_rust::api::{
-    AgentRecord, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, JobCallback, Object,
-    OwnedExecutionContext, PromiseJob, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, call,
+    AgentRecord, CellHeader, EmbedderCell, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc,
+    JobCallback, Object, OwnedExecutionContext, PromiseJob, Realm, RecordedCell, ScriptOrModule, ThrowCompletionOr,
+    Trace, Value, Vm, call,
 };
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::bindings_hooks::MicrotaskHooks;
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::realm_data::{host_realm_may_see_frames_of_realm, realm_data};
+use crate::bindings::world::{on_main_thread, run_in_world_of_realm};
 use crate::dom::mutation_observer::notify_mutation_observers;
 use crate::html::async_wait_hooks::install_async_wait_hooks;
 use crate::html::diagnostic_hooks::install_diagnostic_hooks;
 use crate::html::environments::{
     agent_data, clean_up_after_running_a_callback, clean_up_after_running_script, incumbent_settings_object,
-    prepare_to_run_a_callback, prepare_to_run_script, run_in_realm_if_isolated, run_in_realm_of_world,
-    set_up_agent_data,
+    prepare_to_run_a_callback, prepare_to_run_script, run_in_realm_of_world, set_up_agent_data,
 };
 use crate::html::exception_reporting::{OmitError, report_an_exception};
 use crate::html::finalization_registry_cleanup::host_enqueue_finalization_registry_cleanup_job;
+use crate::html::frozen_pages::realm_holds_microtasks;
 use crate::html::host_hooks::{
     host_ensure_can_add_private_element, host_ensure_can_compile_strings, host_get_code_for_eval,
 };
@@ -41,6 +45,7 @@ use crate::html::import_meta::{host_get_import_meta_properties, host_get_support
 use crate::html::module_loading::host_load_imported_module;
 use crate::html::promise_rejection_tracking::host_promise_rejection_tracker;
 use crate::indexed_db::internal::algorithms::cleanup_indexed_database_transactions;
+use crate::snapshot::job_callbacks::SavedJobCallback;
 use crate::web_assembly::memory::{host_grow_shared_array_buffer, host_resize_array_buffer};
 
 unsafe extern "C" {
@@ -91,6 +96,22 @@ pub(crate) enum Microtask {
     CppSteps(CppStepsMicrotask),
     /// https://dom.spec.whatwg.org/#notify-mutation-observers
     NotifyMutationObservers,
+}
+
+impl Microtask {
+    /// Whether the microtask runs script of a page that is frozen.
+    fn waits_for_frozen_page(&self, vm: &Vm) -> bool {
+        let realm = match self {
+            Self::PromiseJob(job) => job.realm,
+            Self::Callback(microtask) => microtask.callback.associated_realm(),
+            Self::Steps(microtask) => microtask.realm,
+            // NB: The steps of C++ code load images, which runs no script, or run the reactions of custom elements that
+            //     something other than script changed, such as editing, which waits as well. The step that notifies the
+            //     mutation observers passes over those of frozen pages itself.
+            Self::CppSteps(_) | Self::NotifyMutationObservers => return false,
+        };
+        realm_holds_microtasks(vm, realm)
+    }
 }
 
 /// The steps that HostEnqueuePromiseJob queues a microtask to perform.
@@ -176,10 +197,12 @@ pub(crate) fn did_reject_promise_without_handler(vm: &Vm) {
 }
 
 /// Runs the steps in the decoded SVG document if there is one, as a task with that document does.
-pub(crate) fn run_in_decoded_svg_document(decoded_svg_document: Option<&CppCell>, steps: impl FnOnce()) {
+pub(crate) fn run_in_decoded_svg_document(vm: &Vm, decoded_svg_document: Option<&CppCell>, steps: impl FnOnce()) {
     match decoded_svg_document {
         // SAFETY: The document is live.
-        Some(document) => unsafe { libweb_rust::run_in_decoded_svg_document(document.non_null(), steps) },
+        Some(document) => unsafe {
+            libweb_rust::run_in_decoded_svg_document(on_main_thread(vm), document.non_null(), steps);
+        },
         None => steps(),
     }
 }
@@ -199,7 +222,7 @@ fn queue_a_microtask(vm: &Vm, microtask: Microtask) {
     // FIXME: 7. Set microtask's script evaluation environment settings object set to an empty set.
 
     // 8. Enqueue microtask on event loop's microtask queue.
-    data.microtask_queue.borrow_mut(vm).push_back(microtask);
+    data.microtask_queue.push_back(microtask);
     let state = event_loop.checkpoint_state();
     state.microtask_queue_size.set(state.microtask_queue_size.get() + 1);
 }
@@ -213,6 +236,18 @@ pub(crate) fn queue_a_microtask_to_call(vm: &Vm, realm: Gc<Realm>, steps: Gc<Obj
 /// https://dom.spec.whatwg.org/#queue-a-mutation-observer-compound-microtask
 pub(crate) fn queue_a_microtask_to_notify_mutation_observers(vm: &Vm) {
     queue_a_microtask(vm, Microtask::NotifyMutationObservers);
+}
+
+/// Puts the microtasks that were set aside for frozen pages back in front of those queued since.
+pub(super) fn queue_held_microtasks(vm: &Vm) {
+    let data = agent_data(vm);
+    let mut held_microtasks = data.frozen_pages.held_microtasks.borrow_mut(vm);
+    let mut microtask_queue = data.microtask_queue.borrow_mut(vm);
+    let size = &data.event_loop().checkpoint_state().microtask_queue_size;
+    while let Some(microtask) = held_microtasks.pop_back() {
+        microtask_queue.push_front(microtask);
+        size.set(size.get() + 1);
+    }
 }
 
 /// The queueMicrotask(callback) method steps, given the realm of the global object that it is called on,
@@ -234,10 +269,10 @@ pub(crate) fn queue_microtask(vm: &Vm, global_realm: Gc<Realm>, callback: Callba
 fn run_microtask(vm: &Vm, microtask: Microtask) {
     match microtask {
         Microtask::PromiseJob(job) => {
-            run_in_decoded_svg_document(job.decoded_svg_document.as_ref(), || run_promise_job(vm, &job));
+            run_in_decoded_svg_document(vm, job.decoded_svg_document.as_ref(), || run_promise_job(vm, &job));
         }
         Microtask::Callback(microtask) => {
-            run_in_decoded_svg_document(microtask.decoded_svg_document.as_ref(), || {
+            run_in_decoded_svg_document(vm, microtask.decoded_svg_document.as_ref(), || {
                 microtask.callback.invoke_and_report(vm, (), ());
             });
         }
@@ -305,6 +340,20 @@ fn run_promise_job(vm: &Vm, job: &PromiseJobMicrotask) {
     }
 }
 
+/// Runs the steps where LibWeb forbids script, so that the process stops if one of them runs any.
+pub(crate) fn while_script_is_forbidden<R>(steps: impl FnOnce() -> R) -> R {
+    with_checkpoint_state(|state| enter(&state.script_forbidden_depth));
+    let result = steps();
+    with_checkpoint_state(|state| leave(&state.script_forbidden_depth));
+    result
+}
+
+/// How many microtasks of any page wait to run, also those of frozen pages.
+pub(crate) fn number_of_microtasks(vm: &Vm) -> usize {
+    let data = agent_data(vm);
+    data.microtask_queue.borrow().len() + data.frozen_pages.held_microtasks.borrow().len()
+}
+
 /// Stops the process if a script or a callback starts where LibWeb forbids script, as style does.
 pub(crate) fn verify_script_is_allowed(vm: &Vm) {
     let data = agent_data(vm);
@@ -350,10 +399,15 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
     // AD-HOC: The script these would run was aborted, and nothing in the agent runs anymore.
     while !vm.interrupt_requested() {
         // 1. Let oldestMicrotask be the result of dequeuing from the event loop's microtask queue.
-        let Some(oldest_microtask) = data.microtask_queue.borrow_mut(vm).pop_front() else {
+        let Some(oldest_microtask) = data.microtask_queue.pop_front() else {
             break;
         };
         state.microtask_queue_size.set(state.microtask_queue_size.get() - 1);
+
+        if oldest_microtask.waits_for_frozen_page(vm) {
+            data.frozen_pages.hold(vm, oldest_microtask);
+            continue;
+        }
 
         // 2. Set the event loop's currently running task to oldestMicrotask.
         // NB: C++ finds the id of the microtask, and its timer nesting level, from the state.
@@ -407,12 +461,10 @@ fn host_enqueue_promise_job(vm: &Vm, job: PromiseJob, realm: Option<Gc<Realm>>) 
     // NB: The microtask finds the settings object for the realm when it runs.
     // AD-HOC: The spec leaves a job with a null realm without job settings, since no author code would run. But such a
     //         job can still run a getter for "then" or a resolving function of a Promise subclass. So, it gets the
-    //         realm of the active script, or the current realm if there is none or if the two are isolated.
+    //         realm of the active script, or the current realm if there is none.
     let explicit_or_current_realm = realm.or_else(|| vm.current_realm());
     let realm = realm
-        .or(active_script_realm.filter(|script_realm| {
-            explicit_or_current_realm.is_none_or(|current_realm| !script_realm.is_isolated_from(current_realm))
-        }))
+        .or(active_script_realm)
         .or(explicit_or_current_realm)
         .expect("a promise job is enqueued in a realm");
 
@@ -443,7 +495,9 @@ fn host_enqueue_promise_job(vm: &Vm, job: PromiseJob, realm: Option<Gc<Realm>>) 
 /// Whether the microtask queue of the surrounding agent's event loop is empty, which an async function asks before it
 /// resumes right after an await.
 fn host_promise_job_queue_is_empty(vm: &Vm) -> bool {
-    agent_data(vm).microtask_queue.borrow().is_empty()
+    let data = agent_data(vm);
+    // NB: An async function of a frozen page comes after what waits for that page.
+    data.microtask_queue.borrow().is_empty() && data.frozen_pages.held_microtasks.borrow().is_empty()
 }
 
 /// The realm of the active script, https://html.spec.whatwg.org/multipage/webappapis.html#active-script, given
@@ -494,14 +548,15 @@ pub(crate) fn timer_nesting_level_of_currently_running_task(vm: &Vm) -> u32 {
 }
 
 /// The [[HostDefined]] field of a JobCallback Record that HostMakeJobCallback makes.
-#[derive(Trace)]
-struct JobCallbackHostDefined {
+#[derive(Trace, SnapshotInParts)]
+pub(crate) struct JobCallbackHostDefined {
     /// [[IncumbentSettings]]
+    #[snapshot(made_again = "the page has only one window")]
     incumbent_settings: CppEnvironmentSettingsObject,
-    /// The realm and script or module of [[ActiveScriptContext]], or no realm if it is null. The execution context
-    /// itself is only made when the callback is called, since most of these callbacks outlive it by far.
-    active_script_realm: Option<Gc<Realm>>,
-    active_script_or_module: ScriptOrModule,
+    /// The script or module of [[ActiveScriptContext]], or Empty if that is null. The execution context itself is only
+    /// made when the callback is called, since most of these callbacks outlive it by far.
+    #[snapshot(in_part = SavedJobCallback::active_script)]
+    active_script_or_module: RecordedCell<ScriptOrModule>,
 }
 
 static JOB_CALLBACK_HOST_DEFINED_CLASS: EmbedderClass<JobCallbackHostDefined> =
@@ -511,6 +566,37 @@ impl EmbedderValue for JobCallbackHostDefined {
     const CLASS: &'static EmbedderClass<Self> = &JOB_CALLBACK_HOST_DEFINED_CLASS;
 }
 
+impl JobCallbackHostDefined {
+    pub(crate) fn create(
+        vm: &Vm,
+        incumbent_settings: CppEnvironmentSettingsObject,
+        active_script_or_module: ScriptOrModule,
+    ) -> Gc<EmbedderCell<Self>> {
+        JOB_CALLBACK_HOST_DEFINED_CLASS.allocate(vm, |_| Self {
+            incumbent_settings,
+            active_script_or_module: RecordedCell::new(active_script_or_module),
+        })
+    }
+
+    pub(crate) fn incumbent_settings(&self) -> &CppEnvironmentSettingsObject {
+        &self.incumbent_settings
+    }
+
+    pub(crate) fn active_script_or_module(&self) -> ScriptOrModule {
+        self.active_script_or_module.get()
+    }
+
+    /// For the callback of a loaded page, which was made before its script was there.
+    pub(crate) fn restore_active_script_or_module(&self, active_script_or_module: ScriptOrModule) {
+        self.active_script_or_module.set(active_script_or_module);
+    }
+}
+
+pub(crate) fn host_defined_of_job_callback(cell: Gc<CellHeader>) -> Option<Gc<EmbedderCell<JobCallbackHostDefined>>> {
+    // SAFETY: The cell is live.
+    unsafe { JOB_CALLBACK_HOST_DEFINED_CLASS.downcast(cell.as_non_null().cast()) }
+}
+
 /// HostMakeJobCallback(callable), https://html.spec.whatwg.org/multipage/webappapis.html#hostmakejobcallback
 fn host_make_job_callback(vm: &Vm, callable: Gc<FunctionObject>) -> Gc<JobCallback> {
     // 1. Let incumbent settings be the incumbent settings object.
@@ -518,26 +604,20 @@ fn host_make_job_callback(vm: &Vm, callable: Gc<FunctionObject>) -> Gc<JobCallba
 
     // 2. Let active script be the active script.
     let record = vm.get_active_script_or_module();
-    let script_realm = active_script_realm(record);
 
     // 3. Let script execution context be null.
     // 4. If active script is not null, set script execution context to a new JavaScript execution context, with its
     //    Function field set to null, its Realm field set to active script's settings object's realm, and its
     //    ScriptOrModule set to active script's record.
-    // NB: We keep the Realm and ScriptOrModule fields of the execution context, which host_call_job_callback() makes.
-    let active_script_or_module = if script_realm.is_some() {
-        record
-    } else {
-        ScriptOrModule::Empty
+    // NB: We keep the ScriptOrModule field of the execution context, which host_call_job_callback() makes.
+    let active_script_or_module = match active_script_realm(record) {
+        Some(_) => record,
+        None => ScriptOrModule::Empty,
     };
 
     // 5. Return the JobCallback Record { [[Callback]]: callable, [[HostDefined]]: { [[IncumbentSettings]]: incumbent
     //    settings, [[ActiveScriptContext]]: script execution context } }.
-    let host_defined = JOB_CALLBACK_HOST_DEFINED_CLASS.allocate(vm, |_| JobCallbackHostDefined {
-        incumbent_settings,
-        active_script_realm: script_realm,
-        active_script_or_module,
-    });
+    let host_defined = JobCallbackHostDefined::create(vm, incumbent_settings, active_script_or_module);
     let custom_data = ForeignCellSlot::empty();
     // SAFETY: The host defined data is a live cell of the heap.
     unsafe { custom_data.set(Some(host_defined.as_non_null().cast())) };
@@ -562,10 +642,11 @@ fn host_call_job_callback(
     let incumbent_settings = &host_defined.incumbent_settings;
 
     // 2. Let script execution context be callback.[[HostDefined]].[[ActiveScriptContext]].
-    let script_execution_context = host_defined.active_script_realm.map(|realm| {
+    let active_script_or_module = host_defined.active_script_or_module();
+    let script_execution_context = active_script_realm(active_script_or_module).map(|realm| {
         let context = OwnedExecutionContext::create(0, 0, 0);
         context.set_realm(Some(realm));
-        context.set_script_or_module(host_defined.active_script_or_module);
+        context.set_script_or_module(active_script_or_module);
         context
     });
 
@@ -580,7 +661,7 @@ fn host_call_job_callback(
 
     // 5. Let result be Call(callback.[[Callback]], V, argumentsList).
     let function = callback.callback().upcast::<Object>();
-    let result = run_in_realm_if_isolated(vm, function.shape().realm(), || {
+    let result = run_in_world_of_realm(vm, function.shape().realm(), || {
         call(vm, Value::from_object(function), this_value, arguments_list)
     });
 
@@ -624,7 +705,7 @@ pub unsafe extern "C" fn web_html_initialize_agent(
     vm.set_host_enqueue_promise_job(host_enqueue_promise_job);
     // NB: The microtask checkpoint does.
     vm.set_embedder_clears_kept_objects();
-    vm.set_host_promise_job_queue_is_empty(host_promise_job_queue_is_empty);
+    vm.set_host_promise_job_queue_is_empty(|vm, _| host_promise_job_queue_is_empty(vm));
     vm.set_host_make_job_callback(host_make_job_callback);
     vm.set_host_call_job_callback(host_call_job_callback);
     vm.set_host_promise_rejection_tracker(host_promise_rejection_tracker);
@@ -668,14 +749,14 @@ pub extern "C" fn web_html_queue_a_microtask(
 }
 
 pub(crate) const HOOKS: MicrotaskHooks = MicrotaskHooks {
-    perform_a_checkpoint: || perform_a_microtask_checkpoint(Vm::of_this_thread()),
-    perform_a_checkpoint_if_no_script_runs: || {
+    perform_a_checkpoint: ScriptHook::new(|| perform_a_microtask_checkpoint(Vm::of_this_thread())),
+    perform_a_checkpoint_if_no_script_runs: ScriptHook::new(|| {
         let vm = Vm::of_this_thread();
         if vm.execution_context_stack_size() == 0 {
             perform_a_microtask_checkpoint(vm);
         }
-    },
-    perform_a_checkpoint_outside_of_script: || {
+    }),
+    perform_a_checkpoint_outside_of_script: ScriptHook::new(|| {
         let vm = Vm::of_this_thread();
         // OPTIMIZATION: Mostly, there is nothing to run.
         if agent_data(vm)
@@ -691,7 +772,7 @@ pub(crate) const HOOKS: MicrotaskHooks = MicrotaskHooks {
         vm.clear_execution_context_stack();
         perform_a_microtask_checkpoint(vm);
         vm.restore_execution_context_stack();
-    },
+    }),
     defer_checkpoints: || with_checkpoint_state(|state| enter(&state.microtask_checkpoint_deferrals)),
     resume_checkpoints: || with_checkpoint_state(|state| leave(&state.microtask_checkpoint_deferrals)),
     forbid_script: || with_checkpoint_state(|state| enter(&state.script_forbidden_depth)),

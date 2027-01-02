@@ -15,6 +15,7 @@ use crate::dom::hooks::InlineType;
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::{SnapshotFlags, SnapshotInParts};
 use std::rc::Rc;
 
 use crate::css::media_list::MediaList;
@@ -22,13 +23,13 @@ use crate::css::style::scope_sheets;
 use crate::css::style::scope_sheets::ScopeSheet;
 use crate::css::style::sheet_imports;
 use crate::css::style::sheet_input;
+use crate::css::style::sheet_input::flush_deferred_style_change_event;
 use crate::css::style::sheet_parsing::parse_the_rules_of_a_style_sheet;
 use crate::css::style_sheet::NativeStyleSheet;
 use crate::css::style_sheet::NativeStyleSheetFlag;
 use crate::css::style_sheet::StyleSheetSource;
 use crate::dom::attributes::changed_attribute_value;
 use crate::dom::bindings::OnMainThread;
-use crate::dom::bindings::OnMainThreadByContract;
 use crate::dom::bindings::node;
 use crate::dom::dispatch::ERROR;
 use crate::dom::dispatch::LOAD;
@@ -47,6 +48,8 @@ use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::page_snapshot::saved_node::SavedElement;
+use crate::dom::page_snapshot::saved_style_element::SavedStyleSheet;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::queries::child_text_content;
 use crate::dom::strings::BorrowedString;
@@ -58,22 +61,29 @@ use crate::html::link::is_potentially_render_blocking;
 use crate::html::presentational_hints::attribute;
 use crate::html::script;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
+use crate::stage::TreeChange;
 use crate::svg::use_element::ensure_svg_style_state;
 use crate::svg::use_element::svg_style_state;
 
 /// The state of a style element.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub(crate) struct StyleCore {
     /// The STYLE_* flags of the element.
+    #[snapshot(flags = StyleFlags)]
     flags: Cell<u8>,
     /// AD-HOC: The number of times the element's associated CSS style sheet was replaced or removed, which tells the
     ///         tasks queued for an earlier sheet to do nothing.
+    #[snapshot(made_again = "tells the sheets of one element from each other")]
     style_sheet_update_generation: Cell<u64>,
     /// The document whose parser created the element.
+    #[snapshot(made_again = "only matters until the parser is done")]
     parser_document: Cell<Option<WeakNode>>,
     /// https://www.w3.org/TR/cssom/#associated-css-style-sheet
+    #[snapshot(in_part = SavedElement::style_sheet)]
     associated_css_style_sheet: HeldSheet<ScopeSheet>,
     /// What delays the load event of the element's node document while its style sheet blocks scripts.
+    #[snapshot(made_again = "the document counts what delays its load event, and waits until nothing does")]
     document_load_event_delayer: Cell<Option<DocumentLoadEventDelayer>>,
 }
 
@@ -89,6 +99,23 @@ const STYLE_SHEET_LOAD_IS_PENDING_FOR_SCRIPT_BLOCKING: u8 = 1 << 3;
 const STYLE_SHEET_IS_BLOCKING_SCRIPTS: u8 = 1 << 4;
 /// Whether the element is on the stack of open elements of a parser.
 const STYLE_IS_ON_PARSER_STACK_OF_OPEN_ELEMENTS: u8 = 1 << 5;
+
+#[derive(SnapshotFlags)]
+#[repr(u8)]
+enum StyleFlags {
+    #[snapshot(made_again = "only matters until the sheet has loaded")]
+    WasCreatedByParser = STYLE_SHEET_WAS_CREATED_BY_PARSER,
+    #[snapshot(made_again = "only matters until the sheet has loaded")]
+    WasEnabledWhenCreatedByParser = STYLE_SHEET_WAS_ENABLED_WHEN_CREATED_BY_PARSER,
+    #[snapshot(made_again = "as the element gets its sheet")]
+    MediaMatchesEnvironment = STYLE_SHEET_MEDIA_MATCHES_ENVIRONMENT,
+    #[snapshot(waits_for = "a style sheet that loads")]
+    LoadIsPendingForScriptBlocking = STYLE_SHEET_LOAD_IS_PENDING_FOR_SCRIPT_BLOCKING,
+    #[snapshot(waits_for = "a style sheet that loads")]
+    IsBlockingScripts = STYLE_SHEET_IS_BLOCKING_SCRIPTS,
+    #[snapshot(waits_for = "a style element that is parsed")]
+    IsOnParserStackOfOpenElements = STYLE_IS_ON_PARSER_STACK_OF_OPEN_ELEMENTS,
+}
 
 // SAFETY: Visits the sheet the element holds. The other fields hold no cells, as the parser document is
 //         held weakly, and the delayer holds its document weakly.
@@ -191,7 +218,7 @@ pub(crate) fn set_parser_document(main_thread: &mut MainThread<'_>, element: Nod
 }
 
 /// Runs the steps for `element`, a style element, being popped off the stack of open elements of a parser.
-pub(crate) fn did_pop_off_parser_stack_of_open_elements(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn did_pop_off_parser_stack_of_open_elements(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     style_core(main_thread, element).set(STYLE_IS_ON_PARSER_STACK_OF_OPEN_ELEMENTS, false);
     update_a_style_block(main_thread, element, UpdateSource::ParserPop);
 }
@@ -202,7 +229,7 @@ enum UpdateSource {
     ParserPop,
 }
 
-fn update_a_style_block_for_dynamic_change(main_thread: &mut MainThread<'_>, element: NodeRef) {
+fn update_a_style_block_for_dynamic_change(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     if style_core(main_thread, element).has(STYLE_IS_ON_PARSER_STACK_OF_OPEN_ELEMENTS) {
         return;
     }
@@ -219,12 +246,13 @@ fn update_a_style_block_for_dynamic_change(main_thread: &mut MainThread<'_>, ele
 // The element is not on the stack of open elements of an HTML parser or XML parser, and it becomes connected or disconnected.
 //
 // https://html.spec.whatwg.org/multipage/semantics.html#update-a-style-block
-fn update_a_style_block(main_thread: &mut MainThread<'_>, element: NodeRef, update_source: UpdateSource) {
+fn update_a_style_block(main_thread: &mut MayRunScript<'_>, element: NodeRef, update_source: UpdateSource) {
     // OPTIMIZATION: Skip parsing CSS if we're in the middle of parsing a HTML fragment.
     //               The style block will be parsed upon insertion into a proper document.
     if is_temporary_document_for_fragment_parsing(element.document()) {
         return;
     }
+    flush_deferred_style_change_event(main_thread, element.document());
 
     // 1. Let element be the style element.
     let core = style_core(main_thread, element);
@@ -233,7 +261,7 @@ fn update_a_style_block(main_thread: &mut MainThread<'_>, element: NodeRef, upda
     let replaced_sheet = core.associated_css_style_sheet.take();
     let replaced_sheet_scope = replaced_sheet
         .as_deref()
-        .and_then(scope_sheets::style_element_remove_sheet);
+        .and_then(|sheet| scope_sheets::style_element_remove_sheet(main_thread, sheet));
     let replaced_sheet_and_scope = replaced_sheet.as_deref().zip(replaced_sheet_scope);
 
     // AD-HOC: The script-blocking style sheet set tracks elements, but a style element's associated sheet can be
@@ -250,19 +278,49 @@ fn update_a_style_block(main_thread: &mut MainThread<'_>, element: NodeRef, upda
     }
 }
 
+/// The steps of updating the style block of `element`, which is not connected.
+/// https://html.spec.whatwg.org/multipage/semantics.html#update-a-style-block
+fn remove_the_style_block(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    if is_temporary_document_for_fragment_parsing(element.document()) {
+        return;
+    }
+
+    // 1. Let element be the style element.
+    let core = style_core(main_thread, element);
+
+    // 2. If element has an associated CSS style sheet, remove the CSS style sheet in question.
+    let removed_sheet = core.associated_css_style_sheet.take();
+    let scope = removed_sheet
+        .as_deref()
+        .and_then(|sheet| scope_sheets::style_element_remove_sheet(main_thread, sheet));
+    // NB: See update_a_style_block().
+    core.style_sheet_update_generation
+        .set(core.style_sheet_update_generation.get() + 1);
+    remove_from_script_blocking_style_sheet_set_if_needed(element, core);
+    core.clear_associated_css_style_sheet_parser_blocking_state();
+
+    // 3. If element is not connected, then return.
+    if let Some((sheet, scope)) = removed_sheet.as_deref().zip(scope) {
+        sheet_input::record_stylesheet_detached(main_thread, sheet, scope);
+    }
+    if is_render_blocking(element) {
+        unblock_rendering(main_thread, element);
+    }
+}
+
 /// Runs steps 3 to 8 of updating the style block of `element`, after removing `replaced_sheet_and_scope`, its sheet
 /// and the scope that has yet to record its detachment, where it had one, and answers whether `element` now blocks
 /// rendering.
 fn create_the_associated_css_style_sheet(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     core: &StyleCore,
     update_source: UpdateSource,
     replaced_sheet_and_scope: Option<(&NativeStyleSheet, NodeRef)>,
 ) -> bool {
-    let record_deferred_detachment = || {
+    let record_deferred_detachment = |main_thread: &mut MainThread<'_>| {
         if let Some((replaced_sheet, scope)) = replaced_sheet_and_scope {
-            sheet_input::record_stylesheet_detached(replaced_sheet, scope);
+            sheet_input::record_stylesheet_detached(main_thread, replaced_sheet, scope);
         }
     };
     remove_from_script_blocking_style_sheet_set_if_needed(element, core);
@@ -270,7 +328,7 @@ fn create_the_associated_css_style_sheet(
 
     // 3. If element is not connected, then return.
     if !element.is_connected() {
-        record_deferred_detachment();
+        record_deferred_detachment(main_thread);
         return false;
     }
 
@@ -279,7 +337,7 @@ fn create_the_associated_css_style_sheet(
     if attribute(as_element(main_thread, element), ak::fly_string_raw!("type"))
         .is_some_and(|value| !value.is_empty() && !value.units().eq_ignore_ascii_case("text/css"))
     {
-        record_deferred_detachment();
+        record_deferred_detachment(main_thread);
         return false;
     }
 
@@ -292,7 +350,7 @@ fn create_the_associated_css_style_sheet(
     if !(script_hooks(main_thread).running_script_is_of_other_world)()
         && (security_hooks(main_thread).inline_behavior_is_blocked)(element.cell(), InlineType::Style, &child_text)
     {
-        record_deferred_detachment();
+        record_deferred_detachment(main_thread);
         return false;
     }
 
@@ -318,21 +376,8 @@ fn create_the_associated_css_style_sheet(
     //        CSS rules
     //          Left uninitialized.
     // AD-HOC: The spec never tells us when to parse this style sheet, but the most logical place is here.
-    let document = Some(element.document());
-    let rules = parse_the_rules_of_a_style_sheet(document, child_text.as_units().into(), false);
-    let sheet = ScopeSheet::create(document, rules, MediaList::default(), StyleSheetSource::default());
-    let sheet_ref = sheet.retained();
-    core.associated_css_style_sheet.set(Some(sheet));
-    // SAFETY: The steps run on the main thread.
-    let cx = unsafe { OnMainThreadByContract::new() };
-    scope_sheets::style_element_add_sheet(
-        cx,
-        element,
-        &sheet_ref,
-        replaced_sheet_and_scope.map(|(replaced_sheet, _)| replaced_sheet),
-    );
-
-    evaluate_associated_style_sheet_media_queries(element, core);
+    let replaced_sheet = replaced_sheet_and_scope.map(|(replaced_sheet, _)| replaced_sheet);
+    let sheet_ref = create_a_css_style_sheet(main_thread, element, core, &child_text, replaced_sheet);
     if update_source == UpdateSource::ParserPop {
         let enabled = !sheet_ref.flag(NativeStyleSheetFlag::Disabled);
         core.set(STYLE_SHEET_WAS_CREATED_BY_PARSER, true);
@@ -375,6 +420,38 @@ fn create_the_associated_css_style_sheet(
     keep_render_blocking
 }
 
+/// Gives `element` a CSS style sheet with the rules of `text`, in place of `replaced_sheet`.
+fn create_a_css_style_sheet(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    core: &StyleCore,
+    text: &ak::Utf16String,
+    replaced_sheet: Option<&NativeStyleSheet>,
+) -> Rc<NativeStyleSheet> {
+    let document = Some(element.document());
+    let rules = parse_the_rules_of_a_style_sheet(document, text.as_units().into(), false);
+    let sheet = ScopeSheet::create(document, rules, MediaList::default(), StyleSheetSource::default());
+    let sheet_ref = sheet.retained();
+    core.associated_css_style_sheet.set(Some(sheet));
+    scope_sheets::style_element_add_sheet(main_thread, element, &sheet_ref, replaced_sheet);
+    evaluate_associated_style_sheet_media_queries(main_thread, element, core);
+    sheet_ref
+}
+
+/// Gives `element`, which is in the document of a loaded page, the style sheet that it had, whose critical subresources
+/// have been waited for.
+pub(crate) fn restore_associated_css_style_sheet(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    saved: &SavedStyleSheet,
+) {
+    let core = style_core(main_thread, element);
+    let text = child_text_content(main_thread, element);
+    let sheet = create_a_css_style_sheet(main_thread, element, core, &text, None);
+    sheet.set_title(saved.title.clone());
+    sheet_input::change_disabled_flag(main_thread, &sheet, saved.is_disabled);
+}
+
 // https://html.spec.whatwg.org/multipage/semantics.html#the-style-element:critical-subresources
 pub(crate) fn finished_loading_critical_subresources(
     main_thread: &mut MainThread<'_>,
@@ -410,7 +487,7 @@ pub(crate) fn finished_loading_critical_subresources(
 
 /// The steps of the element task that finished_loading_critical_subresources() queues.
 fn critical_subresources_task(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     success: bool,
     style_sheet_update_generation: u64,
@@ -446,8 +523,12 @@ fn critical_subresources_task(
     core.set(STYLE_SHEET_LOAD_IS_PENDING_FOR_SCRIPT_BLOCKING, false);
 }
 
-fn associated_style_sheet_media_attribute_changed(element: NodeRef, core: &StyleCore) {
-    evaluate_associated_style_sheet_media_queries(element, core);
+fn associated_style_sheet_media_attribute_changed(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    core: &StyleCore,
+) {
+    evaluate_associated_style_sheet_media_queries(main_thread, element, core);
     if !contributes_a_script_blocking_style_sheet(element, core) {
         remove_from_script_blocking_style_sheet_set_if_needed(element, core);
         core.set(STYLE_SHEET_LOAD_IS_PENDING_FOR_SCRIPT_BLOCKING, false);
@@ -497,12 +578,12 @@ fn contributes_a_script_blocking_style_sheet(element: NodeRef, core: &StyleCore)
     true
 }
 
-fn evaluate_associated_style_sheet_media_queries(element: NodeRef, core: &StyleCore) {
+fn evaluate_associated_style_sheet_media_queries(main_thread: &mut MainThread<'_>, element: NodeRef, core: &StyleCore) {
     let Some(sheet) = core.associated_css_style_sheet.get() else {
         core.set(STYLE_SHEET_MEDIA_MATCHES_ENVIRONMENT, false);
         return;
     };
-    sheet_input::evaluate_media_queries(&sheet, element.document());
+    sheet_input::evaluate_media_queries(main_thread, &sheet, element.document());
     core.set(STYLE_SHEET_MEDIA_MATCHES_ENVIRONMENT, sheet.media().matches());
 }
 
@@ -519,7 +600,7 @@ fn remove_from_script_blocking_style_sheet_set_if_needed(element: NodeRef, core:
 
 /// The attribute change steps of a style element.
 pub(crate) fn attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     _old_value: Option<BorrowedString>,
@@ -531,49 +612,52 @@ pub(crate) fn attribute_change_steps(
         let Some(sheet) = core.associated_css_style_sheet.get() else {
             return;
         };
+        flush_deferred_style_change_event(main_thread, element.document());
         let media = sheet.media();
         if changed_attribute_value(main_thread, element, name, |value| media.set_media_text(value.units())).is_none() {
             media.set_media_text(ak::Utf16StringUnits::Ascii(&[]));
         }
-        // SAFETY: The steps run on the main thread.
-        sheet_input::media_changed(unsafe { OnMainThreadByContract::new() }, &sheet, false);
-        associated_style_sheet_media_attribute_changed(element, core);
+        sheet_input::take_in_changed_media(main_thread, &sheet, false);
+        associated_style_sheet_media_attribute_changed(main_thread, element, core);
     } else if local_name == ak::fly_string_raw!("type") {
         update_a_style_block_for_dynamic_change(main_thread, element);
     }
 }
 
 /// The insertion steps of a style element.
-pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn insertion_steps(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     update_a_style_block_for_dynamic_change(main_thread, element);
 }
 
 /// The removing steps of a style element.
 pub(crate) fn removing_steps(
-    main_thread: &mut MainThread<'_>,
+    tree: &mut TreeChange<'_, '_>,
     element: NodeRef,
     _is_subtree_root: IsSubtreeRoot,
     _old_ancestor: NodeRef,
     _old_root: NodeRef,
 ) {
-    update_a_style_block_for_dynamic_change(main_thread, element);
+    // NB: The element is not connected, which is where updating its style block returns before it runs any script.
+    if !style_core(tree, element).has(STYLE_IS_ON_PARSER_STACK_OF_OPEN_ELEMENTS) {
+        remove_the_style_block(tree, element);
+    }
 }
 
 /// The moving steps of a style element.
 pub(crate) fn moving_steps(
-    main_thread: &mut MainThread<'_>,
+    tree: &mut TreeChange<'_, '_>,
     element: NodeRef,
     _is_subtree_root: IsSubtreeRoot,
     _old_ancestor: NodeRef,
 ) {
-    if let Some(sheet) = style_core(main_thread, element).associated_css_style_sheet.get() {
-        scope_sheets::move_sheet(&sheet);
+    if let Some(sheet) = style_core(tree, element).associated_css_style_sheet.get() {
+        scope_sheets::move_sheet(tree, &sheet);
     }
 }
 
 /// The children changed steps of a style element.
 pub(crate) fn children_changed_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     _kind: ChildrenChangeKind,
     _removed_child: Option<NodeRef>,
@@ -583,8 +667,8 @@ pub(crate) fn children_changed_steps(
 }
 
 /// The adopting steps of a style element.
-pub(crate) fn adopting_steps(main_thread: &mut MainThread<'_>, element: NodeRef, _old_document: NodeRef) {
-    let core = style_core(main_thread, element);
+pub(crate) fn adopting_steps(tree: &mut TreeChange<'_, '_>, element: NodeRef, _old_document: NodeRef) {
+    let core = style_core(tree, element);
     if let Some(delayer) = core.document_load_event_delayer.take() {
         drop(delayer);
         core.document_load_event_delayer

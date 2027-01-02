@@ -6,9 +6,9 @@
 
 //! CSS style value serialization.
 //!
-//! Serializes Rust-owned [`StyleValueData`] into text without crossing the FFI per component.
-//! The output stays ASCII until the first non-ASCII code unit forces UTF-16 storage, matching
-//! AK::Utf16String's ASCII-or-UTF16 representation, then moves a native string owner to C++.
+//! Serializes [`StyleValueData`] into text.
+//! The output stays ASCII until the first non-ASCII code unit forces UTF-16 storage, like
+//! AK::Utf16String.
 
 use crate::css::style_value::{
     AnchorPayload, AnchorSizePayload, BackgroundSizePayload, BorderImageSlicePayload, BorderRadiusPayload,
@@ -27,9 +27,14 @@ mod declarations;
 pub(crate) use declarations::required_webkit_box_alias;
 mod shorthand;
 
+use crate::css::calc::{
+    ANGLE_UNIT_CANONICAL_RATIOS, CalcNumericValue, FLEX_UNIT_CANONICAL_RATIOS, FREQUENCY_UNIT_CANONICAL_RATIOS,
+    RESOLUTION_UNIT_CANONICAL_RATIOS, TIME_UNIT_CANONICAL_RATIOS, serialize_calculation,
+};
 use crate::css::css_enums::{keyword, keyword_from_ascii_case_insensitive};
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::display::FfiDisplay;
+use crate::css::style_compute::{absolute_length_to_px, collect_external_value_dependencies, px_length_unit};
 pub use declarations::serialize_a_css_declaration_block;
 pub use declarations::{shorthand_value, shorthand_value_of_longhands};
 
@@ -39,7 +44,7 @@ use crate::css::style_value::{
 
 pub use crate::css::transform_functions::*;
 
-/// Mirrors `Web::CSS::SerializationMode`.
+/// What a value is serialized for.
 #[derive(Clone, Copy, PartialEq)]
 pub enum SerializationMode {
     Normal,
@@ -50,17 +55,7 @@ pub enum SerializationMode {
 }
 
 impl SerializationMode {
-    pub fn from_ffi(mode: u8) -> Self {
-        match mode {
-            0 => Self::Normal,
-            1 => Self::ResolvedValue,
-            2 => Self::ResolvedValueForReparse,
-            3 => Self::NormalForReparse,
-            _ => unreachable!("unknown serialization mode"),
-        }
-    }
-
-    fn is_resolved(self) -> bool {
+    pub(crate) fn is_resolved(self) -> bool {
         !matches!(self, Self::Normal | Self::NormalForReparse)
     }
 
@@ -104,7 +99,7 @@ fn serialize_url_text(sink: &mut TextSink, string: &RetainedString) {
 
 /// Port of AK::FormatBuilder::put_f64_with_precision for `appendff("{:.6}", value)`: base 10,
 /// no zero padding, default display mode, precision 6. The digit-production loop is replicated
-/// exactly, quirks included, so Rust and C++ serialize identical text for every double.
+/// exactly, quirks included, so that it makes the same text as AK for every double.
 fn format_double_with_precision_6(sink: &mut TextSink, value: f64, sign_always: bool) {
     format_double_with_precision(sink, value, 6, sign_always);
 }
@@ -206,7 +201,7 @@ pub fn serialize_a_number(sink: &mut TextSink, value: f64, mode: SerializationMo
         sink.push_ascii("0");
         return;
     }
-    // FIXME: Prevent scientific notation for large values. (Matches the C++ FIXME.)
+    // FIXME: Prevent scientific notation for large values.
     // INTEROP: Other engines serialize six significant digits, so a number past 1 keeps fewer fraction digits.
     let integer_digits = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5]
         .iter()
@@ -323,7 +318,7 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
         }
         StyleValueData::Length { value, unit } => {
             // FIXME: Manually skip this for px so we avoid rounding errors in
-            //        absolute_length_to_px. (Matches the C++ FIXME.)
+            //        absolute_length_to_px.
             if mode.is_resolved()
                 && *unit != px_length_unit()
                 && let Some(px) = absolute_length_to_px(*value, *unit)
@@ -419,8 +414,6 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
             let mut vertical_sink = TextSink::new();
             serialize_style_value(&mut vertical_sink, vertical, mode);
             sink.push_sink(&horizontal_sink);
-            // NOTE: The C++ serializer compares the values, not their serializations; value
-            //       equality is content equality for style value data, so this matches.
             if horizontal != vertical {
                 sink.push_ascii(" ");
                 sink.push_sink(&vertical_sink);
@@ -458,7 +451,7 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                 sink.push_sink(&vertical_sink);
             }
         }
-        StyleValueData::Calculated { .. } => serialize_calculated(sink, value, mode),
+        StyleValueData::Calculated(calculation) => serialize_calculation(sink, calculation, mode, false),
         StyleValueData::Display { raw } => {
             serialize_display(sink, FfiDisplay::from_raw(*raw));
         }
@@ -662,9 +655,7 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
             sink.push_ascii("calc-size(");
             if let StyleValueData::ValueList { values, .. } = value.data() {
                 sink.push_separated(values.as_slice(), ", ", |sink, argument| match argument.data() {
-                    argument @ StyleValueData::Calculated { .. } => {
-                        serialize_calculated_pieces(sink, argument, mode, true);
-                    }
+                    StyleValueData::Calculated(calculation) => serialize_calculation(sink, calculation, mode, true),
                     argument => serialize_style_value(sink, argument, mode),
                 });
             }
@@ -806,7 +797,6 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
             } = &**border_image_slice_payload;
             let (top, right, bottom, left) = (top.data(), right.data(), bottom.data(), left.data());
             serialize_style_value(sink, top, mode);
-            // NOTE: The C++ serializer compares values, which is content equality here.
             if !(top == right && top == bottom && top == left) {
                 sink.push_ascii(" ");
                 serialize_style_value(sink, right, mode);
@@ -1035,7 +1025,6 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
         StyleValueData::LightDark(light_dark_payload) => {
             let LightDarkPayload { light, dark, .. } = &**light_dark_payload;
             // FIXME: We don't have enough information to determine the computed value here.
-            //        (Matches the C++ FIXME.)
             sink.push_ascii("light-dark(");
             serialize_style_value(sink, light.data(), mode);
             sink.push_ascii(", ");
@@ -1750,7 +1739,7 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                 tech,
             } = &**font_source_payload;
             use crate::css::css_enums::font_tech;
-            // NOTE: The C++ serializer ignores the mode, forcing Normal for local names.
+            // NOTE: Local names ignore the mode.
             if *is_local {
                 sink.push_ascii("local(");
                 serialize_style_value(sink, local_name.data(), SerializationMode::Normal);
@@ -2002,53 +1991,55 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
     }
 }
 
-/// Serializes one numeric calc leaf using the `CalcNumericValue::leaf_parts` encoding:
-/// 0 = number (with the Number::Type in `unit`), 1 = angle, 2 = flex, 3 = frequency,
-/// 4 = length, 5 = percentage, 6 = resolution, 7 = time.
-fn serialize_numeric_leaf(sink: &mut TextSink, numeric_kind: u8, value: f64, unit: u8, mode: SerializationMode) {
-    use crate::css::calc::{
-        ANGLE_UNIT_CANONICAL_RATIOS, ANGLE_UNIT_NAMES, FLEX_UNIT_CANONICAL_RATIOS, FLEX_UNIT_NAMES,
-        FREQUENCY_UNIT_CANONICAL_RATIOS, FREQUENCY_UNIT_NAMES, RESOLUTION_UNIT_CANONICAL_RATIOS, RESOLUTION_UNIT_NAMES,
-        TIME_UNIT_CANONICAL_RATIOS, TIME_UNIT_NAMES,
-    };
-    use crate::css::style_compute::{LENGTH_UNIT_NAMES, absolute_length_to_px, px_length_unit};
-
-    let resolved = mode.is_resolved();
-    match numeric_kind {
-        0 => serialize_number_with_type(sink, value, unit, mode),
-        1 if resolved => serialize_a_dimension(sink, value * ANGLE_UNIT_CANONICAL_RATIOS[unit as usize], "deg", mode),
-        1 => serialize_a_dimension(sink, value, ANGLE_UNIT_NAMES[unit as usize], mode),
-        2 if resolved => serialize_a_dimension(sink, value * FLEX_UNIT_CANONICAL_RATIOS[unit as usize], "fr", mode),
-        2 => serialize_a_dimension(sink, value, FLEX_UNIT_NAMES[unit as usize], mode),
-        3 if resolved => {
-            serialize_a_dimension(sink, value * FREQUENCY_UNIT_CANONICAL_RATIOS[unit as usize], "hz", mode);
-        }
-        3 => serialize_a_dimension(sink, value, FREQUENCY_UNIT_NAMES[unit as usize], mode),
-        4 => {
-            if resolved
-                && unit != px_length_unit()
-                && let Some(px) = absolute_length_to_px(value, unit)
-            {
-                let rounded = crate::css::css_pixels::CssPixels::nearest_value_for(px).to_double();
-                serialize_a_dimension(sink, rounded, "px", mode);
-            } else {
-                serialize_a_dimension(sink, value, LENGTH_UNIT_NAMES[unit as usize], mode);
-            }
-        }
-        5 => {
+/// Serializes a numeric value of a calculation, in its canonical unit for a resolved value. A length in a relative unit
+/// keeps its unit.
+pub(crate) fn serialize_numeric_value(sink: &mut TextSink, value: CalcNumericValue, mode: SerializationMode) {
+    let (raw, resolved) = (value.raw(), mode.is_resolved());
+    match value {
+        CalcNumericValue::Number { value, number_type } => serialize_number_with_type(sink, value, number_type, mode),
+        CalcNumericValue::Percentage(value) => {
             serialize_a_number(sink, value, mode);
             sink.push_ascii("%");
         }
-        6 if resolved => serialize_a_dimension(
-            sink,
-            value * RESOLUTION_UNIT_CANONICAL_RATIOS[unit as usize],
-            "dppx",
-            mode,
-        ),
-        6 => serialize_a_dimension(sink, value, RESOLUTION_UNIT_NAMES[unit as usize], mode),
-        7 if resolved => serialize_a_dimension(sink, value * TIME_UNIT_CANONICAL_RATIOS[unit as usize], "s", mode),
-        7 => serialize_a_dimension(sink, value, TIME_UNIT_NAMES[unit as usize], mode),
-        _ => unreachable!("invalid numeric leaf kind"),
+        CalcNumericValue::Length { value, unit }
+            if resolved
+                && unit != px_length_unit()
+                && let Some(px) = absolute_length_to_px(value, unit) =>
+        {
+            let rounded = crate::css::css_pixels::CssPixels::nearest_value_for(px).to_double();
+            serialize_a_dimension(sink, rounded, "px", mode);
+        }
+        CalcNumericValue::Angle { unit, .. } if resolved => {
+            serialize_a_dimension(sink, raw * ANGLE_UNIT_CANONICAL_RATIOS[usize::from(unit)], "deg", mode);
+        }
+        CalcNumericValue::Flex { unit, .. } if resolved => {
+            serialize_a_dimension(sink, raw * FLEX_UNIT_CANONICAL_RATIOS[usize::from(unit)], "fr", mode);
+        }
+        CalcNumericValue::Frequency { unit, .. } if resolved => {
+            serialize_a_dimension(
+                sink,
+                raw * FREQUENCY_UNIT_CANONICAL_RATIOS[usize::from(unit)],
+                "hz",
+                mode,
+            );
+        }
+        CalcNumericValue::Resolution { unit, .. } if resolved => {
+            serialize_a_dimension(
+                sink,
+                raw * RESOLUTION_UNIT_CANONICAL_RATIOS[usize::from(unit)],
+                "dppx",
+                mode,
+            );
+        }
+        CalcNumericValue::Time { unit, .. } if resolved => {
+            serialize_a_dimension(sink, raw * TIME_UNIT_CANONICAL_RATIOS[usize::from(unit)], "s", mode);
+        }
+        CalcNumericValue::Angle { .. }
+        | CalcNumericValue::Flex { .. }
+        | CalcNumericValue::Frequency { .. }
+        | CalcNumericValue::Length { .. }
+        | CalcNumericValue::Resolution { .. }
+        | CalcNumericValue::Time { .. } => serialize_a_dimension(sink, raw, value.unit_name(), mode),
     }
 }
 
@@ -2079,47 +2070,6 @@ fn serialize_number_with_type(sink: &mut TextSink, value: f64, number_type: u8, 
         return;
     }
     serialize_a_number(sink, value, mode);
-}
-
-/// https://drafts.csswg.org/css-values-4/#serialize-a-math-function, by walking the piece
-/// batch the calc serializer in calc.rs produces.
-fn serialize_calculated(sink: &mut TextSink, value: &StyleValueData, mode: SerializationMode) {
-    serialize_calculated_pieces(sink, value, mode, false);
-}
-
-/// Serializes a calculation, as a whole math function, or as a bare calculation without a calc() around it.
-fn serialize_calculated_pieces(sink: &mut TextSink, value: &StyleValueData, mode: SerializationMode, bare: bool) {
-    use crate::css::css_enums::channel_keyword;
-
-    let pieces = crate::css::calc::serialize_calculation_pieces(value, mode.is_resolved(), bare);
-    let mut previous_piece_appended = false;
-    for piece in &pieces {
-        let start_length = sink.len();
-        match piece.kind {
-            0 => sink.push_ascii(literal_piece_text(piece.bytes, piece.length)),
-            1 => serialize_numeric_leaf(sink, piece.numeric_kind, piece.value, piece.unit_or_channel, mode),
-            2 => {
-                // SAFETY: Style value pieces point at data retained by the calculation tree,
-                // which outlives this walk.
-                let child = unsafe { &*piece.style_value.cast::<StyleValueData>() };
-                serialize_style_value(sink, child, mode);
-            }
-            3 => sink.push_ascii(channel_keyword::NAMES[piece.unit_or_channel as usize]),
-            4 => {
-                if previous_piece_appended {
-                    sink.push_ascii(literal_piece_text(piece.bytes, piece.length));
-                }
-            }
-            _ => unreachable!("invalid calc serialization piece kind"),
-        }
-        previous_piece_appended = sink.len() > start_length;
-    }
-}
-
-/// Literal pieces are produced from static ASCII strings in calc.rs.
-fn literal_piece_text(bytes: *const u8, length: usize) -> &'static str {
-    // SAFETY: Literal pieces borrow 'static ASCII strings.
-    unsafe { std::str::from_utf8_unchecked(ak::slice_from_raw_parts(bytes, length)) }
 }
 
 /// Port of Web::CSS::serialize_a_positional_value_list: 2 or 4 values with equal-serialization
@@ -2552,8 +2502,8 @@ fn serialize_color_function_form(
         Converted::Original(value) => serialize_style_value(sink, value, mode),
     };
 
-    // An omitted alpha is treated as 1 and not serialized. Like the C++ serializer, the
-    // number checks see through the conversion to plain number values.
+    // An omitted alpha is treated as 1 and not serialized. The number checks
+    // see through the conversion to plain number values.
     fn alpha_number(converted: &Converted) -> Option<f64> {
         match converted {
             Converted::Number(number) => Some(*number),
@@ -2760,13 +2710,21 @@ fn serialize_display(sink: &mut TextSink, display: FfiDisplay) {
     }
 }
 
-/// Whether two runs of gap decoration longhands hold the same values, regardless of how a color was written.
-fn gap_decoration_values_equal(first: &[&StyleValueData], second: &[&StyleValueData]) -> bool {
+/// Whether one run of gap decoration longhands can stand for another as it is serialized. That is so for a color in the
+/// legacy syntax and the same one in the modern syntax, which == tells apart, but not for two random() functions that
+/// serialize the same but do not share their random value.
+fn gap_decorations_serialize_the_same(
+    first: &[&StyleValueData],
+    second: &[&StyleValueData],
+    mode: SerializationMode,
+) -> bool {
+    let text = |value| shorthand::text(value, mode).into_string();
     first.len() == second.len()
-        && first
-            .iter()
-            .zip(second)
-            .all(|(first, second)| crate::css::style_value::optional_style_values_equal(Some(first), Some(second)))
+        && first.iter().zip(second).all(|(first, second)| {
+            first == second
+                || (!collect_external_value_dependencies(first).has_unfixed_random_sharing
+                    && text(first) == text(second))
+        })
 }
 
 pub(crate) fn shorthand_uses_prefixed_box(shorthand: &ShorthandPayload) -> bool {
@@ -2892,7 +2850,7 @@ pub(crate) fn serialize_shorthand(
             }
             sink.push_sink(&value_sink);
         }
-        // NOTE: Like the C++ serializer, this checks the whole builder, not just this
+        // NOTE: This checks the whole builder, not just this
         //       shorthand's own output.
         if sink.is_empty() {
             serialize_style_value(sink, first_value, mode);
@@ -3351,7 +3309,7 @@ pub(crate) fn serialize_shorthand(
             .iter()
             .map(|&id| longhand(id).expect("Shorthand style values must have valid value graphs"))
             .collect();
-        if entries.len() == 6 && !gap_decoration_values_equal(&entries[..3], &entries[3..]) {
+        if entries.len() == 6 && !gap_decorations_serialize_the_same(&entries[..3], &entries[3..], mode) {
             return;
         }
         let longhands = &crate::css::property_metadata::longhands_for_shorthand(shorthand_property)[..3];
@@ -3434,7 +3392,7 @@ pub(crate) fn serialize_shorthand(
             .collect();
         let mut axes = entries.chunks(values_per_axis);
         let axis = axes.next().expect("Gap decoration shorthands have longhands");
-        if axes.any(|other| !gap_decoration_values_equal(other, axis)) {
+        if axes.any(|other| !gap_decorations_serialize_the_same(other, axis, mode)) {
             return;
         }
         let write_pair = |sink: &mut TextSink, start: &StyleValueData, end: &StyleValueData| {
@@ -3490,13 +3448,6 @@ pub(crate) fn serialize_shorthand(
         return serialize_a_positional_value_list(sink, &entries, mode);
     }
     default_serialize(sink);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_serialize(value: &StyleValueData, mode: u8) -> usize {
-    let mut sink = TextSink::new();
-    serialize_style_value(&mut sink, value, SerializationMode::from_ffi(mode));
-    sink_into_raw(sink)
 }
 
 // https://drafts.csswg.org/css-shapes-1/#shape-function

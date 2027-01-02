@@ -10,11 +10,13 @@ use crate::css::element_states::{is_being_activated, matches_link, matches_visit
 use crate::css::parser::color_parser::make_legacy_color;
 use crate::css::property_metadata::property_id;
 use crate::css::style::presentational_hints::republish_presentational_hints;
+use crate::css::style::sheet_input::flush_deferred_style_change_event;
 use crate::css::style_value_arc::StyleValueArc;
 use crate::dom::element_steps::PresentationalHints;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::tree::shadow_including_inclusive_descendants;
 use ak::Utf16StringUnits;
+use libsnapshot_rust::field::AtRest;
 
 use super::html_html_element::publish_body_construction_facts;
 use super::html_html_element::publish_whether_element_is_body;
@@ -25,7 +27,6 @@ use crate::dom::attributes::changed_attribute_value;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::cssom_view::document_element;
 use crate::dom::event_handlers;
-use crate::dom::hooks;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -37,33 +38,10 @@ use crate::dom::replace::replace;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::html::html_element::the_html_element;
+use crate::html::keyboard_scroll;
 use crate::stage::MainThread;
-
-/// The local names of the event handler content attributes of the WindowEventHandlers interface mixin, which a body
-/// element and a frameset element have as the event handlers of the window of their node document.
-/// https://html.spec.whatwg.org/multipage/webappapis.html#windoweventhandlers
-pub(super) const WINDOW_EVENT_HANDLER_CONTENT_ATTRIBUTES: [&[u8]; 20] = [
-    b"onafterprint",
-    b"onbeforeprint",
-    b"onbeforeunload",
-    b"ongamepadconnected",
-    b"ongamepaddisconnected",
-    b"onhashchange",
-    b"onlanguagechange",
-    b"onmessage",
-    b"onmessageerror",
-    b"onoffline",
-    b"ononline",
-    b"onpagehide",
-    b"onpagereveal",
-    b"onpageshow",
-    b"onpageswap",
-    b"onpopstate",
-    b"onrejectionhandled",
-    b"onstorage",
-    b"onunhandledrejection",
-    b"onunload",
-];
+use crate::stage::MayRunScript;
+use crate::stage::TreeChange;
 
 /// The colors of the links of a document, as red, green, blue and alpha, where a body element gives them.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -71,6 +49,12 @@ pub(crate) struct LinkColors {
     link: Option<[u8; 4]>,
     visited: Option<[u8; 4]>,
     active: Option<[u8; 4]>,
+}
+
+impl AtRest for LinkColors {
+    fn is_at_rest(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 fn link_colors(document: NodeRef) -> LinkColors {
@@ -138,7 +122,7 @@ pub(crate) fn append_link_color_hints(main_thread: &MainThread<'_>, element: Nod
 
 /// The attribute change steps of a body element, for its link colors and the event handlers of its window.
 pub(crate) fn attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     _old_value: Option<BorrowedString>,
@@ -149,6 +133,10 @@ pub(crate) fn attribute_change_steps(
         return;
     };
     let document = element.document();
+    if matches!(local_name, b"link" | b"alink" | b"vlink") {
+        // NB: This can run script, which can change the colors and the tree, so it comes before anything reads them.
+        flush_deferred_style_change_event(main_thread, document);
+    }
     let mut link_colors = link_colors(document);
     let link_color = match local_name {
         // https://html.spec.whatwg.org/multipage/rendering.html#the-page:rules-for-parsing-a-legacy-colour-value-3
@@ -168,7 +156,7 @@ pub(crate) fn attribute_change_steps(
         set_link_colors(main_thread, document, link_colors);
         return;
     }
-    if WINDOW_EVENT_HANDLER_CONTENT_ATTRIBUTES.contains(&local_name) {
+    if event_handlers::WINDOW_EVENT_HANDLER_CONTENT_ATTRIBUTES.contains(&local_name) {
         let value = changed_attribute_value(main_thread, element, name, |value| value.raw());
         event_handlers::element_event_handler_attribute_changed(
             main_thread,
@@ -181,13 +169,13 @@ pub(crate) fn attribute_change_steps(
 }
 
 pub(crate) fn moving_steps(
-    main_thread: &mut MainThread<'_>,
+    tree: &mut TreeChange<'_, '_>,
     element: NodeRef,
     is_subtree_root: IsSubtreeRoot,
     old_ancestor: NodeRef,
 ) {
     // NB: Moving a body element within its parent can change the default target of keyboard events.
-    hooks::keyboard_scroll_dom_tree_changed(main_thread, element);
+    keyboard_scroll::dom_tree_changed(element);
 
     if is_subtree_root == IsSubtreeRoot::No {
         return;
@@ -196,11 +184,11 @@ pub(crate) fn moving_steps(
     let new_parent = element.parent().filter(|&parent| parent != old_ancestor);
     for parent in [Some(old_ancestor), new_parent].into_iter().flatten() {
         if parent.class_id() == NodeClassId::HTMLHtmlElement {
-            publish_body_construction_facts(main_thread, parent);
+            publish_body_construction_facts(tree, parent);
         }
     }
     // NB: The element may have left the html element.
-    publish_whether_element_is_body(main_thread, element);
+    publish_whether_element_is_body(tree, element);
 }
 
 /// The members of Document that reflect content attributes of its body element.
@@ -250,7 +238,7 @@ pub(crate) fn document_body_color(
 /// element, where that is a body element, to `value`.
 /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-fgcolor
 pub(crate) fn set_document_body_color(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     color: DocumentBodyColor,
     value: ak::Utf16String,
@@ -284,7 +272,7 @@ pub enum SetBodyError {
 
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-body
 pub(crate) fn set_document_body(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     new_body: Option<NodeRef>,
 ) -> Result<(), SetBodyError> {

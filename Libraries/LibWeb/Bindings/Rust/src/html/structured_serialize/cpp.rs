@@ -160,13 +160,12 @@ impl<'a> ReceivedIPCSerializationRecord<'a> {
         data.as_slice()
     }
 
-    /// The SharedArrayBuffer at the index of the record's same-agent side table, if there is one.
-    pub(crate) fn shared_array_buffer(self, side_table_index: u32) -> Option<Gc<ArrayBuffer>> {
+    /// The record's same-agent side table, which a record that left its agent has none of.
+    pub(crate) fn side_table(self) -> Option<&'a SharedArrayBufferSideTable> {
         // SAFETY: The record is lent for 'a, and its side table with it.
-        let side_table = unsafe {
+        unsafe {
             SharedArrayBufferSideTable::from_raw(web_structured_serialize_ipc_record_side_table(self.raw.as_ptr()))
-        }?;
-        side_table.get(side_table_index)
+        }
     }
 }
 
@@ -211,10 +210,15 @@ pub(crate) fn gather_image_bitmap_pixels(
 /// NB: `_reason` tells readers of the caller what is wrong with the record. Scripts see the same message for every
 ///     record that is rejected.
 pub(crate) fn data_clone_error_from_serialization_error(realm: Gc<Realm>, _reason: &str) -> Exception {
+    data_clone_error(realm, b"Unable to process structured serialized data")
+}
+
+/// A "DataCloneError" DOMException in the realm, with the message, an ASCII string.
+pub(crate) fn data_clone_error(realm: Gc<Realm>, message: &[u8]) -> Exception {
     Exception::Thrown(Throw::new(Value::from_object(dom_exception::create(
         realm,
         ak::Utf16String::from_ascii(b"DataCloneError"),
-        ak::Utf16String::from_ascii(b"Unable to process structured serialized data"),
+        ak::Utf16String::from_ascii(message),
     ))))
 }
 

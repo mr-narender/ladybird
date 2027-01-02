@@ -24,7 +24,6 @@
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
 #include <LibWeb/HTML/TagNames.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
@@ -52,16 +51,6 @@ extern "C" void web_dom_scroll_into_view(Node&, Bindings::ScrollBehavior, Bindin
 // NB: For callers outside LibWeb, which cannot link against an export of the Rust crates directly.
 WEB_API void scroll_element_into_view(Element&, Bindings::ScrollBehavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_);
 
-// https://dom.spec.whatwg.org/#concept-element-custom-element-state
-// An element’s custom element state is one of "undefined", "failed", "uncustomized", "precustomized", or "custom".
-enum class CustomElementState : u8 {
-    Undefined,
-    Failed,
-    Uncustomized,
-    Precustomized,
-    Custom,
-};
-
 // NB: libweb_rust defines, allocates and destroys every element whose class is Element, see
 //     Rust/src/dom/element_objects.rs.
 class WEB_API AK_COMPACT_EMPTY_BASES Element
@@ -71,14 +60,10 @@ class WEB_API AK_COMPACT_EMPTY_BASES Element
 
 public:
     Utf16FlyString const& qualified_name() const { return m_element_core.qualified_name.as_string(); }
-    Utf16FlyString const& html_uppercased_qualified_name() const;
 
     Utf16FlyString const& local_name() const { return m_element_core.qualified_name.local_name(); }
 
     Utf16FlyString const& lowercased_local_name() const { return m_element_core.qualified_name.lowercased_local_name(); }
-
-    // NOTE: This is for the JS bindings
-    Utf16FlyString const& tag_name() const { return html_uppercased_qualified_name(); }
 
     Optional<Utf16FlyString> const& prefix() const { return m_element_core.qualified_name.prefix(); }
 
@@ -96,13 +81,8 @@ public:
     Utf16String hyperlink_href() const;
     ReferrerPolicy::ReferrerPolicy hyperlink_referrer_policy() const;
 
-    Optional<Utf16String> lang() const;
-
     void set_attribute_value(Utf16FlyString const& local_name, Utf16View value, Optional<Utf16FlyString> const& prefix = {}, Optional<Utf16FlyString> const& namespace_ = {});
     void set_attribute_value(Utf16FlyString const& local_name, Utf16String value, Optional<Utf16FlyString> const& prefix = {}, Optional<Utf16FlyString> const& namespace_ = {});
-
-    void append_attribute(QualifiedName, Utf16String value);
-    void remove_attribute(Utf16FlyString const& name);
 
     size_t attribute_list_size() const;
 
@@ -111,26 +91,9 @@ public:
     // The element's attributes in order, borrowed until they next change.
     ReadonlySpan<Attribute> attribute_list() const;
 
-    void for_each_attribute(Function<void(QualifiedName, Utf16String)>) const;
-    void for_each_attribute(Function<void(Utf16FlyString, Utf16String)>) const;
     void synchronize_all_attributes() const;
 
-    Optional<CSS::PseudoElement> associated_shadow_host_pseudo_element() const;
-
-    u64 animation_subtree_style_generation() const { return m_element_core.animation_subtree_style_generation; }
-
-    // NB: Empty if the steps threw.
-    Optional<Utf16String> inner_html() const;
-    // NB: False if the steps threw.
-
     void request_fullscreen_for_webdriver(GC::Ref<WebIDL::Promise>);
-
-    // NB: Empty if the steps threw.
-    Optional<Utf16String> outer_html() const;
-    // NB: False if the steps threw.
-    bool set_outer_html(Utf16String const& html);
-
-    bool is_document_element() const;
 
     GC::Ptr<ShadowRoot> shadow_root() { return m_element_core.shadow_root; }
     GC::Ptr<ShadowRoot const> shadow_root() const { return m_element_core.shadow_root; }
@@ -140,18 +103,6 @@ public:
 
     HTML::TaskID queue_an_element_task(HTML::Task::Source, GC::Ref<GC::Function<void()>>, GC::Ptr<GC::Function<void()>> discard_steps = {});
 
-    // The name of the role of the element, a static string, if it has one.
-    // https://w3c.github.io/core-aam/#roleMappingComputedRole
-
-    // https://dom.spec.whatwg.org/#concept-element-is-value
-    Optional<Utf16FlyString> is_value() const;
-
-    enum class Directionality {
-        Ltr,
-        Rtl,
-    };
-    Directionality directionality() const;
-
     Optional<Utf16FlyString> const& id() const { return m_element_core.data.id(); }
     Optional<Utf16FlyString> name() const;
 
@@ -159,25 +110,15 @@ public:
     // Rust/src/dom/element_core.rs.
     u8 class_state() const { return m_element_core.class_state; }
 
-    // The RustFFI::HTML_ELEMENT_STATE_* bits of an HTML element.
-    u8 html_element_state() const { return m_element_core.html_element_state; }
-
 protected:
     explicit Element(RustMadePrefix);
-    GC_ALLOW_CELL_DESTRUCTOR virtual ~Element() override;
-
-    virtual size_t external_memory_size() const override;
-
-    CustomElementState custom_element_state() const { return static_cast<CustomElementState>(m_element_core.custom_element_state); }
-
-    struct RareData;
+    // NB: Never runs: libweb_rust destroys every element.
+    virtual ~Element() override { }
 
 private:
     void synchronize_style_attribute() const;
     Optional<size_t> find_attribute_index(Utf16FlyString const& qualified_name) const;
     Optional<size_t> find_attribute_index_ns(Optional<Utf16FlyString> const&, Utf16FlyString const& local_name) const;
-
-    virtual OwnPtr<Node::RareData> create_rare_data() const override;
 
     // The element's lists of its animations, or null, which only libweb_rust reads and writes, see
     // Rust/src/animations/element_animations.rs.
@@ -185,20 +126,13 @@ private:
 
     // The state that names the element, whose layout libweb_rust defines (see Rust/src/dom/element_core.rs), which reads
     // it in place.
-    // NB: In a union, so that Element(RustMadePrefix) can leave it as libweb_rust made it. ~Element() destroys it.
+    // NB: In a union, so that Element(RustMadePrefix) can leave it as libweb_rust made it.
     union {
         RustFFI::ElementCore m_element_core;
     };
 
-    friend struct RustAttributeHooks;
     friend struct RustNodeObjectHooks;
     friend class RustDOMHooks;
-};
-
-// The callbacks of the attribute algorithms in libweb_rust (see Rust/src/dom/attributes.rs), which DOM::Node registers
-// with the other DOM hooks.
-struct RustAttributeHooks {
-    static bool trusted_types_compliant_attribute_value(RustFFI::HookException*, Node*, QualifiedName::Impl*, size_t value, size_t* verified_value);
 };
 
 }

@@ -11,9 +11,7 @@ use std::collections::HashSet;
 use ak::{Utf16FlyString, Utf16String};
 use indexmap::IndexMap;
 use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, Trace, Vm, utf16_formatted};
-use libweb_rust::computed_style_read::computed_style_map::serialized_computed_value;
 use libweb_rust::dom::bindings::{self as dom_bindings, TreeLink};
-use libweb_rust::dom::cssom_view::border_box_transform_to_viewport;
 use libweb_rust::dom::node_class::node_classes;
 use libweb_rust::dom::view_transition_tree::ViewTransitionImage;
 use libweb_rust::dom::view_transition_tree::{
@@ -24,7 +22,7 @@ use libweb_rust::property_id;
 use libweb_rust::scope_sheets::replace_view_transition_sheet_rules;
 use libweb_rust::typed_om::serialize_an_identifier;
 
-use super::services::Size;
+use super::services::{CaptureTarget, Size};
 use super::view_transition_type_set::ViewTransitionTypeSet;
 use crate::bindings::Exception;
 use crate::bindings::WebIdlResult;
@@ -34,13 +32,12 @@ use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::interface::{
     Ref, Wrappable, allocate, with_temporary_execution_context, with_temporary_execution_context_and_callbacks,
 };
-use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::promise::{TaskSource, WaitingSteps, queue_a_global_task};
 use crate::bindings::world::{
-    self, BrandedCallContext, ReactionSteps, StoredPromise, StoredValue, Value, on_main_thread,
+    self, BrandedCallContext, PromiseSteps, StoredPromise, StoredValue, Value, on_main_thread,
 };
 use crate::css::css_rule::RuleText;
 use crate::dom::document::CppDocument;
-use crate::dom::element::CppElement;
 use crate::dom::node::node_of;
 use crate::html::window_or_worker_global_scope::CppWindowOrWorkerGlobalScope;
 
@@ -69,7 +66,7 @@ struct CapturedImage {
 //     box otherwise. `previous_image` is the image captured of the element before, if there is one.
 fn capture_the_image(
     vm: &Vm,
-    element: &CppElement,
+    element: &CaptureTarget,
     natural_size: Size,
     previous_image: Option<ViewTransitionImage>,
 ) -> CapturedImage {
@@ -80,7 +77,7 @@ fn capture_the_image(
 }
 
 // https://drafts.csswg.org/css-view-transitions-2/#vt-class-algorithms
-fn capture_the_class_list(capture: &mut CapturedElement, element: &CppElement) {
+fn capture_the_class_list(capture: &mut CapturedElement, element: &CaptureTarget) {
     // When capturing the old or new state for an element, perform the following steps given a captured element capture
     // and an element element:
 
@@ -111,31 +108,25 @@ struct GroupValues {
 impl GroupValues {
     /// The values of `element`, the size of whose rect is `size`: the snapshot containing block for the document element,
     /// and its border box otherwise.
-    fn of(vm: &Vm, element: &CppElement, size: Size) -> Self {
+    fn of(vm: &Vm, element: &CaptureTarget, size: Size) -> Self {
         Self {
             width: size.width,
             height: size.height,
             transform: transform_from_the_snapshot_containing_block_origin(vm, element, size),
-            writing_mode: computed_value(vm, element, property_id::WRITING_MODE),
-            direction: computed_value(vm, element, property_id::DIRECTION),
-            text_orientation: computed_value(vm, element, property_id::TEXT_ORIENTATION),
-            mix_blend_mode: computed_value(vm, element, property_id::MIX_BLEND_MODE),
-            backdrop_filter: computed_value(vm, element, property_id::BACKDROP_FILTER),
-            color_scheme: computed_value(vm, element, property_id::COLOR_SCHEME),
+            writing_mode: element.computed_value(property_id::WRITING_MODE),
+            direction: element.computed_value(property_id::DIRECTION),
+            text_orientation: element.computed_value(property_id::TEXT_ORIENTATION),
+            mix_blend_mode: element.computed_value(property_id::MIX_BLEND_MODE),
+            backdrop_filter: element.computed_value(property_id::BACKDROP_FILTER),
+            color_scheme: element.computed_value(property_id::COLOR_SCHEME),
         }
     }
-}
-
-/// The serialization of the computed value of a longhand for `element`, which is rendered.
-fn computed_value(vm: &Vm, element: &CppElement, property: u16) -> Utf16String {
-    serialized_computed_value(on_main_thread(vm), element.cell(), property, &Utf16String::default())
-        .expect("a rendered element has a computed value of every longhand")
 }
 
 /// A <transform-function> that maps the border box of `element`, whose size is `size`, from the snapshot containing
 /// block origin to its current visual position.
 /// NB: The rect of the document element is the snapshot containing block itself, which the identity maps.
-fn transform_from_the_snapshot_containing_block_origin(vm: &Vm, element: &CppElement, size: Size) -> Utf16String {
+fn transform_from_the_snapshot_containing_block_origin(vm: &Vm, element: &CaptureTarget, size: Size) -> Utf16String {
     const IDENTITY: [[f32; 4]; 4] = [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
@@ -145,7 +136,7 @@ fn transform_from_the_snapshot_containing_block_origin(vm: &Vm, element: &CppEle
     // NB: The snapshot containing block is the viewport, which starts where the layout viewport does.
     let mut rows = match is_document_element(vm, element) {
         true => IDENTITY,
-        false => border_box_transform_to_viewport(on_main_thread(vm), element.cell()).unwrap_or(IDENTITY),
+        false => element.border_box_transform_to_viewport().unwrap_or(IDENTITY),
     };
     // NB: The group applies the transform around its transform-origin, which is the center of its box, so the matrix
     //     is the one between a translation to that center and the translation back.
@@ -184,7 +175,7 @@ struct CapturedElement {
     /// color-scheme.
     #[gc(untraced)]
     old: GroupValues,
-    new_element: Option<CppElement>,
+    new_element: Option<CaptureTarget>,
     /// The image captured of the new element last.
     #[gc(untraced)]
     new_image: Option<ViewTransitionImage>,
@@ -487,7 +478,7 @@ impl ViewTransition {
         let mut used_transition_names = HashSet::new();
 
         // 4. Let captureElements be a new list of elements.
-        let capture_elements = MarkedVec::<CppElement>::new(vm);
+        let capture_elements = MarkedVec::<CaptureTarget>::new(vm);
 
         // 5. If the snapshot containing block size exceeds an implementation-defined maximum, then return failure.
         let snapshot_containing_block_size = self.snapshot_containing_block_size();
@@ -527,7 +518,7 @@ impl ViewTransition {
             };
 
             // 1. If any flat tree ancestor of this element skips its contents, then continue.
-            if has_flat_tree_ancestor_that_skips_its_contents(element) {
+            if element.has_flat_tree_ancestor_that_skips_its_contents() {
                 continue;
             }
 
@@ -642,7 +633,7 @@ impl ViewTransition {
             };
 
             // 1. If any flat tree ancestor of this element skips its contents, then continue.
-            if has_flat_tree_ancestor_that_skips_its_contents(element) {
+            if element.has_flat_tree_ancestor_that_skips_its_contents() {
                 continue;
             }
 
@@ -894,46 +885,10 @@ impl ViewTransition {
                 Some(update_callback) => update_callback.invoke(vm, (), ()),
             };
 
-            // 6. Let fulfillSteps be to following steps:
-            let fulfill_steps: ReactionSteps<Ref<Self>> = |cx, transition, _| {
-                let vm = cx.vm();
-                with_temporary_execution_context(transition.relevant_realm(), || {
-                    // 1. Resolve transition’s update callback done promise with undefined.
-                    transition.update_callback_done_promise.resolve(vm, ());
-
-                    // 2. Activate transition.
-                    Self::activate_view_transition(&transition, vm);
-                });
-                Ok(Value::UNDEFINED)
-            };
-
-            // 7. Let rejectSteps be the following steps given reason:
-            let reject_steps: ReactionSteps<Ref<Self>> = |cx, transition, reason| {
-                let vm = cx.vm();
-                let reason = StoredValue::store(reason);
-                with_temporary_execution_context(transition.relevant_realm(), || {
-                    // 1. Reject transition’s update callback done promise with reason.
-                    transition.update_callback_done_promise.reject(vm, reason);
-
-                    // 2. If transition’s phase is "done", then return.
-                    // NOTE: This happens if transition was skipped before this point.
-                    if transition.phase() == Phase::Done {
-                        return;
-                    }
-
-                    // 3. Mark as handled transition’s ready promise.
-                    // NOTE: transition’s update callback done promise will provide the unhandledrejection. This step
-                    //       avoids a duplicate.
-                    transition.ready_promise.mark_as_handled(vm);
-
-                    // 4. Skip the view transition transition with reason.
-                    Self::skip_the_view_transition(&transition, vm, SkipReason::RejectedWith(reason));
-                });
-                Ok(Value::UNDEFINED)
-            };
-
+            // 6. Let fulfillSteps be to following steps: [...]
+            // 7. Let rejectSteps be the following steps given reason: [...]
             // 8. React to callbackPromise with fulfillSteps and rejectSteps.
-            callback_promise.react(vm, *this, Some(fulfill_steps), Some(reject_steps));
+            callback_promise.react(vm, UpdateCallbackSettled { transition: *this });
 
             // 9. To skip a transition after a timeout, the user agent may perform the following steps in parallel:
             //    1. Wait for an implementation-defined duration.
@@ -943,32 +898,7 @@ impl ViewTransition {
             CppWindowOrWorkerGlobalScope(settings).run_steps_after_a_timeout(
                 vm,
                 UPDATE_CALLBACK_TIMEOUT_IN_MILLISECONDS,
-                *this,
-                |vm, transition| {
-                    // 2. Queue a global task on the DOM manipulation task source, given transition’s relevant global
-                    //    object, to perform the following steps:
-                    queue_a_global_task(
-                        vm,
-                        transition.relevant_realm().global_object(),
-                        TaskSource::DOMManipulation,
-                        transition,
-                        |vm, transition| {
-                            // 1. If transition’s phase is "done", then return.
-                            // NOTE: This happens if transition was skipped before this point.
-                            // AD-HOC: A transition whose update callback is done in time goes on.
-                            if transition.phase() != Phase::UpdateCallbackCalled {
-                                return;
-                            }
-
-                            // 2. Skip transition with a "TimeoutError" DOMException.
-                            Self::skip_the_view_transition(
-                                &transition,
-                                vm,
-                                SkipReason::DOMException("TimeoutError", "The update callback took too long"),
-                            );
-                        },
-                    );
-                },
+                UpdateCallbackTimedOut { transition: *this },
             );
         });
     }
@@ -1045,7 +975,7 @@ impl ViewTransition {
             //       with the same reason.
             let reaction = this
                 .update_callback_done_promise
-                .upon_fulfillment(vm, (), |_, (), _| Ok(Value::UNDEFINED));
+                .upon_fulfillment(vm, UpdateCallbackOfSkippedTransitionFinished);
             this.finished_promise.resolve(vm, reaction);
         });
     }
@@ -1117,6 +1047,13 @@ impl ViewTransition {
         // NB: Ensure layout is up to date before reading the new elements' boxes.
         self.document.update_layout_for_view_transition_pseudo_element_styles();
 
+        // NB: This comes before any image is made, as that of an element around a captured one leaves the latter out.
+        for captured_element in self.named_elements.borrow().values() {
+            if let Some(new_element) = &captured_element.new_element {
+                new_element.keep_captured_in_a_view_transition();
+            }
+        }
+
         // To update pseudo-element styles for a ViewTransition transition:
 
         let mut new_images = Vec::new();
@@ -1150,7 +1087,7 @@ impl ViewTransition {
                     }
 
                     //    - capturedElement’s new element has a flat tree ancestor that skips its contents.
-                    if has_flat_tree_ancestor_that_skips_its_contents(new_element) {
+                    if new_element.has_flat_tree_ancestor_that_skips_its_contents() {
                         return Err(Failure);
                     }
 
@@ -1357,30 +1294,117 @@ fn tree_link(vm: &Vm, node: DomNode, link: TreeLink) -> Option<DomNode> {
 }
 
 /// https://dom.spec.whatwg.org/#document-element
-fn is_document_element(vm: &Vm, element: &CppElement) -> bool {
-    tree_link(vm, node_of(element.cell()), TreeLink::Parent)
-        .is_some_and(|parent| parent.as_ptr() == element.document().as_ptr())
+fn is_document_element(vm: &Vm, target: &CaptureTarget) -> bool {
+    let element = &target.element;
+    target.pseudo_element.is_none()
+        && tree_link(vm, node_of(element.cell()), TreeLink::Parent)
+            .is_some_and(|parent| parent.as_ptr() == element.document().as_ptr())
 }
 
-/// The elements of `document` that have a box, in paint order.
-fn elements_in_paint_order<'vm>(vm: &'vm Vm, document: &CppDocument) -> MarkedVec<'vm, CppElement> {
+/// The elements of `document`, and their pseudo-elements that can be captured, that have a box, in paint order.
+fn elements_in_paint_order<'vm>(vm: &'vm Vm, document: &CppDocument) -> MarkedVec<'vm, CaptureTarget> {
     let elements = MarkedVec::new(vm);
-    view_transition_tree::elements_in_paint_order(on_main_thread(vm), document.cell(), |element| {
+    view_transition_tree::elements_in_paint_order(on_main_thread(vm), document.cell(), |element, pseudo_element| {
         if let Some(element) = node_of(element).downcast::<node_classes::Element>() {
-            elements.push(element.into());
+            elements.push(CaptureTarget {
+                element: element.into(),
+                pseudo_element,
+            });
         }
     });
     elements
 }
 
-/// Whether a flat tree ancestor of `element` skips its contents.
-fn has_flat_tree_ancestor_that_skips_its_contents(element: &CppElement) -> bool {
-    let mut ancestor = element.flat_tree_parent_element();
-    while let Some(element) = ancestor {
-        if element.skips_its_contents() {
-            return true;
-        }
-        ancestor = element.flat_tree_parent_element();
+/// When the update callback took too long, https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback
+#[derive(Clone, Copy, Trace)]
+struct UpdateCallbackTimedOut {
+    transition: Ref<ViewTransition>,
+}
+
+impl WaitingSteps for UpdateCallbackTimedOut {
+    fn run(self, vm: &Vm) {
+        let Self { transition } = self;
+        // 2. Queue a global task on the DOM manipulation task source, given transition’s relevant global
+        //    object, to perform the following steps:
+        queue_a_global_task(
+            vm,
+            transition.relevant_realm().global_object(),
+            TaskSource::DOMManipulation,
+            transition,
+            |vm, transition| {
+                // 1. If transition’s phase is "done", then return.
+                // NOTE: This happens if transition was skipped before this point.
+                // AD-HOC: A transition whose update callback is done in time goes on.
+                if transition.phase() != Phase::UpdateCallbackCalled {
+                    return;
+                }
+
+                // 2. Skip transition with a "TimeoutError" DOMException.
+                ViewTransition::skip_the_view_transition(
+                    &transition,
+                    vm,
+                    SkipReason::DOMException("TimeoutError", "The update callback took too long"),
+                );
+            },
+        );
     }
-    false
+}
+
+/// When callbackPromise settles, https://drafts.csswg.org/css-view-transitions-1/#call-the-update-callback
+#[derive(Clone, Copy, Trace)]
+struct UpdateCallbackSettled {
+    transition: Ref<ViewTransition>,
+}
+
+impl PromiseSteps for UpdateCallbackSettled {
+    // 6. Let fulfillSteps be to following steps:
+    fn fulfilled<'p>(self, cx: &BrandedCallContext<'p>, _: Value<'p>) -> WebIdlResult<Value<'p>> {
+        let Self { transition } = self;
+        let vm = cx.vm();
+        with_temporary_execution_context(transition.relevant_realm(), || {
+            // 1. Resolve transition’s update callback done promise with undefined.
+            transition.update_callback_done_promise.resolve(vm, ());
+
+            // 2. Activate transition.
+            ViewTransition::activate_view_transition(&transition, vm);
+        });
+        Ok(Value::UNDEFINED)
+    }
+
+    // 7. Let rejectSteps be the following steps given reason:
+    fn rejected<'p>(self, cx: &BrandedCallContext<'p>, reason: Value<'p>) -> WebIdlResult<Value<'p>> {
+        let Self { transition } = self;
+        let vm = cx.vm();
+        let reason = StoredValue::store(reason);
+        with_temporary_execution_context(transition.relevant_realm(), || {
+            // 1. Reject transition’s update callback done promise with reason.
+            transition.update_callback_done_promise.reject(vm, reason);
+
+            // 2. If transition’s phase is "done", then return.
+            // NOTE: This happens if transition was skipped before this point.
+            if transition.phase() == Phase::Done {
+                return;
+            }
+
+            // 3. Mark as handled transition’s ready promise.
+            // NOTE: transition’s update callback done promise will provide the unhandledrejection. This step
+            //       avoids a duplicate.
+            transition.ready_promise.mark_as_handled(vm);
+
+            // 4. Skip the view transition transition with reason.
+            ViewTransition::skip_the_view_transition(&transition, vm, SkipReason::RejectedWith(reason));
+        });
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// When the update callback done promise of a skipped transition settles,
+/// https://drafts.csswg.org/css-view-transitions-1/#skip-the-view-transition
+#[derive(Clone, Copy, Trace)]
+struct UpdateCallbackOfSkippedTransitionFinished;
+
+impl PromiseSteps for UpdateCallbackOfSkippedTransitionFinished {
+    fn fulfilled<'p>(self, _: &BrandedCallContext<'p>, _: Value<'p>) -> WebIdlResult<Value<'p>> {
+        Ok(Value::UNDEFINED)
+    }
 }

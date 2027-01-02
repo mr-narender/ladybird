@@ -16,6 +16,7 @@ use core::cell::OnceCell;
 
 use ak::Utf16StringUnits;
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use std::collections::{HashMap, HashSet};
 
@@ -50,6 +51,7 @@ use crate::html::focus::ScrollIntoViewOnFocus;
 use crate::html::presentational_hints::attribute;
 use crate::html::toggle_task_tracker::{ToggleTaskTracker, queue_a_toggle_event_task};
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// The raw word of the interned string of the popover attribute.
 const POPOVER: BorrowedString<'static> = BorrowedString::constant("popover");
@@ -119,8 +121,8 @@ struct PopoverExtras {
 
 /// The field of the rarer extras of an HTML element that holds its PopoverExtras, from the first time it is shown as a
 /// popover.
-#[derive(Default)]
-pub(crate) struct PopoverField(OnceCell<Box<PopoverExtras>>);
+#[derive(Default, SnapshotInParts)]
+pub(crate) struct PopoverField(#[snapshot(refused = "a popover")] OnceCell<Box<PopoverExtras>>);
 
 // SAFETY: Visits the nodes in place, in memory that the node owns, which only the popover
 //         algorithms write while it lives, never a finalizer or sweep callback.
@@ -196,8 +198,8 @@ impl Drop for PopoverLists {
 }
 
 /// The field of the rarer extras of a document that holds its PopoverLists.
-#[derive(Default)]
-pub(crate) struct PopoverListsField(OnceCell<Box<PopoverLists>>);
+#[derive(Default, SnapshotInParts)]
+pub(crate) struct PopoverListsField(#[snapshot(refused = "a popover")] OnceCell<Box<PopoverLists>>);
 
 // SAFETY: Visits the elements of the lists in place, in memory that the document owns, which only the popover
 //         algorithms grow, write and free while it lives, never a finalizer or sweep callback.
@@ -453,7 +455,7 @@ fn clear_popover_showing_or_hiding(element: NodeRef, nested: bool) {
 /// https://html.spec.whatwg.org/multipage/popover.html#show-popover
 /// https://whatpr.org/html/9457/popover.html#show-popover
 pub(crate) fn show_popover(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     throw_exceptions: ThrowExceptions,
     source: Option<NodeRef>,
@@ -730,7 +732,7 @@ pub(crate) fn show_popover(
 /// https://html.spec.whatwg.org/multipage/popover.html#hide-popover-algorithm
 /// https://whatpr.org/html/9457/popover.html#hide-popover-algorithm
 pub(crate) fn hide_popover(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     focus_previous_element: FocusPreviousElement,
     mut fire_events: FireEvents,
@@ -1018,7 +1020,7 @@ pub(crate) fn hide_popover(
 /// https://html.spec.whatwg.org/multipage/popover.html#dom-togglepopover
 /// https://whatpr.org/html/9457/popover.html#dom-togglepopover
 pub(crate) fn toggle_popover(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     this: NodeRef,
     force: Option<bool>,
     source: Option<NodeRef>,
@@ -1071,7 +1073,7 @@ pub(crate) fn toggle_popover(
 
 /// https://html.spec.whatwg.org/multipage/popover.html#hide-popovers-until
 pub(crate) fn hide_popovers_until(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     endpoint: Option<NodeRef>,
     focus_previous_element: FocusPreviousElement,
@@ -1117,7 +1119,7 @@ pub(crate) fn hide_popovers_until(
 
 /// https://html.spec.whatwg.org/multipage/popover.html#hide-popover-stack-until
 fn hide_popover_stack_until(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     endpoint: Option<NodeRef>,
     stack_type: PopoverList,
@@ -1389,7 +1391,7 @@ pub enum LightDismissEventType {
 
 /// https://html.spec.whatwg.org/multipage/popover.html#light-dismiss-open-popovers
 pub(crate) fn light_dismiss_open_popovers(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     target: NodeRef,
     event_type: LightDismissEventType,
 ) {
@@ -1508,7 +1510,7 @@ fn topmost_clicked_popover(main_thread: &MainThread<'_>, node: NodeRef) -> Optio
 /// fullscreening an element do.
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-show
 /// https://fullscreen.spec.whatwg.org/#fullscreen-an-element
-pub(crate) fn hide_popovers_until_topmost_popover_ancestor(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn hide_popovers_until_topmost_popover_ancestor(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     // 1. Let document be element's node document.
     let document = element.document();
 
@@ -1528,7 +1530,7 @@ pub(crate) fn hide_popovers_until_topmost_popover_ancestor(main_thread: &mut Mai
 /// https://html.spec.whatwg.org/multipage/popover.html#the-popover-attribute:concept-element-attributes-change-ext
 /// https://whatpr.org/html/9457/popover.html#the-popover-attribute:concept-element-attributes-change-ext
 pub(crate) fn attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     old_value: Option<Utf16StringUnits<'_>>,
@@ -1560,7 +1562,7 @@ pub(crate) fn attribute_change_steps(
 /// The closeAction of the popover close watcher of `element`, which is to hide a popover given element, true, true,
 /// false, and null.
 /// https://html.spec.whatwg.org/multipage/popover.html#show-popover
-pub(crate) fn close_watcher_close_action(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn close_watcher_close_action(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     not_thrown(hide_popover(
         main_thread,
         element,
@@ -1596,13 +1598,13 @@ pub(crate) fn is_valid_popover(
 }
 
 /// Runs show popover given `element`, false, and `source`, for the activation behaviors of buttons.
-pub(crate) fn show_popover_from(main_thread: &mut MainThread<'_>, element: NodeRef, source: NodeRef) {
+pub(crate) fn show_popover_from(main_thread: &mut MayRunScript<'_>, element: NodeRef, source: NodeRef) {
     not_thrown(show_popover(main_thread, element, ThrowExceptions::No, Some(source)));
 }
 
 /// Runs the hide popover algorithm given `element`, true, true, false, and `source`, for the activation behaviors of
 /// buttons.
-pub(crate) fn hide_popover_from(main_thread: &mut MainThread<'_>, element: NodeRef, source: NodeRef) {
+pub(crate) fn hide_popover_from(main_thread: &mut MayRunScript<'_>, element: NodeRef, source: NodeRef) {
     not_thrown(hide_popover(
         main_thread,
         element,
@@ -1623,7 +1625,7 @@ pub(crate) fn popover(main_thread: &MainThread<'_>, this: NodeRef) -> Option<&'s
 
 /// Sets the popover IDL attribute of `this` to `value`.
 /// https://html.spec.whatwg.org/multipage/popover.html#dom-popover
-pub(crate) fn set_popover(main_thread: &mut MainThread<'_>, this: NodeRef, value: Option<ak::Utf16String>) {
+pub(crate) fn set_popover(main_thread: &mut MayRunScript<'_>, this: NodeRef, value: Option<ak::Utf16String>) {
     // The popover IDL attribute must reflect the popover attribute, limited to only known values.
     match value {
         Some(value) => set_an_attribute_value(main_thread, this, POPOVER, value, None, None),
@@ -1635,7 +1637,7 @@ pub(crate) fn set_popover(main_thread: &mut MainThread<'_>, this: NodeRef, value
 
 /// https://html.spec.whatwg.org/multipage/popover.html#dom-showpopover
 pub(crate) fn show_popover_method(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     this: NodeRef,
     source: Option<NodeRef>,
 ) -> Result<(), PopoverException> {
@@ -1646,7 +1648,7 @@ pub(crate) fn show_popover_method(
 
 /// https://html.spec.whatwg.org/multipage/popover.html#dom-hidepopover
 /// https://whatpr.org/html/9457/popover.html#dom-hidepopover
-pub(crate) fn hide_popover_method(main_thread: &mut MainThread<'_>, this: NodeRef) -> Result<(), PopoverException> {
+pub(crate) fn hide_popover_method(main_thread: &mut MayRunScript<'_>, this: NodeRef) -> Result<(), PopoverException> {
     // The hidePopover() method steps are to run the hide popover algorithm given this, true, true, true, false, and
     // null.
     hide_popover(

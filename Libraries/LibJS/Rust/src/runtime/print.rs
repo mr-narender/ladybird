@@ -302,14 +302,11 @@ fn print_map(print_context: &mut PrintContext<'_>, map: Gc<Map>, seen_objects: &
     print_type(print_context, "Map")?;
     js_out(print_context, " {")?;
     let mut first = true;
-    let iterator = map.begin();
-    while !iterator.is_end() {
-        let entry = iterator.current();
+    for (key, value) in map.entries() {
         print_separator(print_context, &mut first)?;
-        print_value(print_context, entry.key, seen_objects)?;
+        print_value(print_context, key, seen_objects)?;
         js_out(print_context, " => ")?;
-        print_value(print_context, entry.value, seen_objects)?;
-        iterator.advance();
+        print_value(print_context, value, seen_objects)?;
     }
     if !first {
         js_out(print_context, " ")?;
@@ -321,12 +318,9 @@ fn print_set(print_context: &mut PrintContext<'_>, set: Gc<Set>, seen_objects: &
     print_type(print_context, "Set")?;
     js_out(print_context, " {")?;
     let mut first = true;
-    let iterator = set.begin();
-    while !iterator.is_end() {
-        let value = iterator.current();
+    for value in set.values() {
         print_separator(print_context, &mut first)?;
         print_value(print_context, value, seen_objects)?;
-        iterator.advance();
     }
     if !first {
         js_out(print_context, " ")?;
@@ -579,10 +573,13 @@ fn print_proxy_object(
     seen_objects: &mut SeenObjects<'_>,
 ) -> io::Result<()> {
     print_type(print_context, "Proxy")?;
+    let Some((target, handler)) = proxy_object.target_and_handler() else {
+        return js_out(print_context, " (revoked)");
+    };
     js_out(print_context, "\n  target: ")?;
-    print_value(print_context, Value::from_object(proxy_object.target()), seen_objects)?;
+    print_value(print_context, Value::from_object(target), seen_objects)?;
     js_out(print_context, "\n  handler: ")?;
-    print_value(print_context, Value::from_object(proxy_object.handler()), seen_objects)
+    print_value(print_context, Value::from_object(handler), seen_objects)
 }
 
 fn print_string_property(
@@ -827,7 +824,12 @@ fn print_intl_segments(
     seen_objects: &mut SeenObjects<'_>,
 ) -> io::Result<()> {
     print_type(print_context, "Segments")?;
-    print_string_property(print_context, "\n  string: ", segments.segments_string(), seen_objects)
+    print_string_property(
+        print_context,
+        "\n  string: ",
+        segments.segments_string().utf16_string(),
+        seen_objects,
+    )
 }
 
 fn print_regexp_object(print_context: &mut PrintContext<'_>, regexp_object: Gc<RegExpObject>) -> io::Result<()> {

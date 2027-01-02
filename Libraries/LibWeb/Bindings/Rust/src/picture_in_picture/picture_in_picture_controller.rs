@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 use ak::Utf16String;
 use libgfx_rust::IntSize;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
+use libsnapshot_rust::field::AtRest;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::fullscreen;
 use libweb_rust::dom::node::NodeCell;
@@ -61,10 +62,18 @@ enum WindowIsOpenInUserInterface {
 
 #[derive(Default, Trace)]
 pub(crate) struct PictureInPictureController {
-    is_supported: Cell<bool>,
+    pub(crate) is_supported: Cell<bool>,
     pending_operations: GcRefCell<VecDeque<Operation>>,
     window_awaiting_open: GcRefCell<Option<WindowAwaitingOpen>>,
     open_window: GcRefCell<Option<Ref<PictureInPictureWindow>>>,
+}
+
+impl AtRest for PictureInPictureController {
+    fn is_at_rest(&self) -> bool {
+        self.pending_operations.borrow().is_empty()
+            && self.window_awaiting_open.borrow().is_none()
+            && self.open_window.borrow().is_none()
+    }
 }
 
 fn resolve_with_window(vm: &Vm, promise: StoredPromise, window: Option<Ref<PictureInPictureWindow>>) {
@@ -292,7 +301,7 @@ fn run_request_steps(vm: &Vm, page: PageStateRef, request: Request) {
     *page.picture_in_picture.window_awaiting_open.borrow_mut(vm) = Some(WindowAwaitingOpen { request, traversable });
 }
 
-fn did_open_window(vm: &Vm, page: PageStateRef, window_size: IntSize) {
+pub(crate) fn did_open_window(vm: &Vm, page: PageStateRef, window_size: IntSize) {
     let controller = &page.picture_in_picture;
     let Some(opened) = controller.window_awaiting_open.borrow_mut(vm).take() else {
         return;
@@ -513,23 +522,11 @@ pub(crate) fn run_unloading_cleanup_steps(vm: &Vm, document: &CppDocument) {
     enqueue(vm, PageState::of_document(document), Operation::CloseWindow(window));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_set_has_picture_in_picture_support(page: PageStateRef, has_support: bool) {
-    page.picture_in_picture.is_supported.set(has_support);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_did_open_picture_in_picture_window(page: PageStateRef, window_size: &IntSize) {
-    did_open_window(Vm::of_this_thread(), page, *window_size);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_picture_in_picture_window_did_resize(page: PageStateRef, window_size: &IntSize) {
-    let vm = Vm::of_this_thread();
+pub(crate) fn window_did_resize(vm: &Vm, page: PageStateRef, window_size: IntSize) {
     let Some(window) = page.picture_in_picture.open_window() else {
         return;
     };
-    window.set_size(*window_size);
+    window.set_size(window_size);
 
     // https://w3c.github.io/picture-in-picture/#interface-picture-in-picture-window
     // When the size of a Picture-in-Picture window pipWindow changes, the user agent MUST queue a task to fire an event
@@ -539,9 +536,7 @@ pub extern "C" fn web_page_picture_in_picture_window_did_resize(page: PageStateR
     queue_a_media_global_task(vm, &video, &settings, window, |_, window| window.fire_resize_event());
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_picture_in_picture_window_did_close(page: PageStateRef, pause_video: bool) {
-    let vm = Vm::of_this_thread();
+pub(crate) fn window_did_close(vm: &Vm, page: PageStateRef, pause_video: bool) {
     let Some(window) = page.picture_in_picture.open_window() else {
         return;
     };

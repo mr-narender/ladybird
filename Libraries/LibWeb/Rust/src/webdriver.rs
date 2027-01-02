@@ -11,7 +11,8 @@ use core::ptr::NonNull;
 use libcompositing_rust::css_pixels::CssPixelPoint;
 
 use crate::css::css_enums::{pointer_events, visibility};
-use crate::dom::bindings::{OnMainThread, main_thread_and_node, node};
+use crate::dom::bindings::main_thread_and_node;
+use crate::dom::bindings::{OnMainThread, may_run_script_and_node, node};
 use crate::dom::cssom_view::{forced_read, host_of, layout_node};
 use crate::dom::editability;
 use crate::dom::element_core::{
@@ -78,15 +79,14 @@ pub fn is_element_pointer_interactable(
 ) -> bool {
     // A pointer-interactable element is defined to be the first element, defined by the paint order found at the center
     // point of its rectangle that is inside the viewport, excluding the size of any rendered scrollbars.
-    pointer_input::hit_test(cx, document, center_point, None)
-        .is_some_and(|hit| hit.node == Some(NonNull::from(element)))
+    pointer_input::hit_test(cx, document, center_point).is_some_and(|hit| hit.node == Some(NonNull::from(element)))
 }
 
 /// https://w3c.github.io/webdriver/#dfn-keyboard-interactable
 pub fn is_element_keyboard_interactable(cx: impl OnMainThread, element: &NodeCell) -> bool {
     // A keyboard-interactable element is any element that has a focusable area, is a body element, or is the document
     // element.
-    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let (mut main_thread, element) = may_run_script_and_node(cx, element);
     focus::is_focusable(&mut main_thread, element)
         || element.class_id() == NodeClassId::HTMLBodyElement
         || element.parent().is_some_and(NodeRef::is_document)
@@ -140,17 +140,12 @@ pub fn is_element_mutable_form_control(cx: impl OnMainThread, element: &NodeCell
 pub fn is_element_non_typeable_form_control(cx: impl OnMainThread, element: &NodeCell) -> bool {
     // A non-typeable form control is an input element whose type attribute state causes the primary input mechanism not
     // to be through means of a keyboard, whether virtual or physical.
+    // INTEROP: Other engines send keys to buttons, checkboxes and radio buttons, which the keyboard can activate.
     let states = [
         INPUT_TYPE_STATE_HIDDEN,
         INPUT_TYPE_STATE_RANGE,
         INPUT_TYPE_STATE_COLOR,
-        INPUT_TYPE_STATE_CHECKBOX,
-        INPUT_TYPE_STATE_RADIO_BUTTON,
         INPUT_TYPE_STATE_FILE_UPLOAD,
-        INPUT_TYPE_STATE_SUBMIT_BUTTON,
-        INPUT_TYPE_STATE_IMAGE_BUTTON,
-        INPUT_TYPE_STATE_RESET_BUTTON,
-        INPUT_TYPE_STATE_BUTTON,
     ];
     is_input_in_state(node(cx, element), &states)
 }
@@ -212,20 +207,20 @@ pub fn container_for_element(cx: impl OnMainThread, element: &NodeCell) -> Optio
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
 pub fn run_the_focusing_steps(cx: impl OnMainThread, element: &NodeCell) {
-    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let (mut main_thread, element) = may_run_script_and_node(cx, element);
     focus::run_focusing_steps_for(&mut main_thread, element);
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#unfocusing-steps
 pub fn run_the_unfocusing_steps(cx: impl OnMainThread, element: &NodeCell) {
-    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let (mut main_thread, element) = may_run_script_and_node(cx, element);
     focus::run_unfocusing_steps(&mut main_thread, element);
 }
 
 /// Toggles the selectedness of the option element if its container has the multiple attribute, and selects it otherwise,
 /// and answers its previous selectedness. https://w3c.github.io/webdriver/#dfn-element-click
 pub fn select_option(cx: impl OnMainThread, option: &NodeCell, container_has_multiple: bool) -> bool {
-    let (mut main_thread, option) = main_thread_and_node(cx, option);
+    let (mut main_thread, option) = may_run_script_and_node(cx, option);
 
     // 2. Let previous selectedness be equal to element selectedness.
     let previous_selectedness = option::selectedness(option);
@@ -252,7 +247,7 @@ pub fn is_actually_disabled(cx: impl OnMainThread, element: &NodeCell) -> bool {
 
 /// https://w3c.github.io/webdriver/#dfn-clear-a-resettable-element
 pub fn clear_a_resettable_element(cx: impl OnMainThread, element: &NodeCell) {
-    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let (mut main_thread, element) = may_run_script_and_node(cx, element);
 
     // 1. Let empty be the result of the first matching condition:
     // -> element is an input element whose type attribute is in the File Upload state
@@ -296,7 +291,7 @@ pub fn has_focus(cx: impl OnMainThread, element: &NodeCell) -> bool {
 /// before Element Send Keys focused it. An element that had focus keeps its caret and selection.
 /// https://w3c.github.io/webdriver/#dfn-element-send-keys
 pub fn set_the_text_insertion_caret(cx: impl OnMainThread, element: &NodeCell) {
-    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let (mut main_thread, element) = may_run_script_and_node(cx, element);
     let class = element.class_id();
 
     // -> element is content editable

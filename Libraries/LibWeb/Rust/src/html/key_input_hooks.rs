@@ -11,13 +11,15 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 
-use super::key_input::{ClipboardAction, EventHandlerRef, KeyScroll};
+use super::key_input::{ClipboardAction, EventHandlerRef, EventResult, KeyScroll, PasteMode};
 use crate::bindings_hooks::bindings_hooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
-use crate::stage::MainThread;
+use crate::stage::{MainThread, ScriptHook};
 
 /// None of these runs script.
+///
+/// Only a ScriptHook can run script, or update style or layout.
 pub struct PointersHooks {
     /// The active document of the navigable of the event handler.
     pub active_document: fn(EventHandlerRef) -> Option<NonNull<NodeCell>>,
@@ -37,19 +39,30 @@ pub struct PointersHooks {
     pub take_key_kept_by_media_controls: fn(EventHandlerRef, key: u32) -> bool,
     /// Scrolls the active document as the key does where nothing else takes it, which keeps the gesture of each box it
     /// scrolls in progress until the key is released.
-    pub scroll_for_key: fn(EventHandlerRef, document: &NodeCell, key: u32, KeyScroll),
+    pub scroll_for_key: ScriptHook<fn(EventHandlerRef, document: &NodeCell, key: u32, KeyScroll)>,
 }
 
+/// Only a ScriptHook can run script, or update style or layout.
+#[expect(clippy::type_complexity, reason = "the types name the arguments")]
 pub struct ClipboardHooks {
     /// Fires the event of the copy or cut action at `target`, a node of `document`, with a data store of its own. Where
     /// the event is canceled, the script may access the clipboard, and the document is still fully active, writes the
     /// content that the listeners left to the clipboard. Answers whether the event was not canceled. Runs script.
     /// https://w3c.github.io/clipboard-apis/#fire-a-clipboard-event
     pub fire_copy_or_cut_event:
-        fn(target: &NodeCell, document: &NodeCell, ClipboardAction, may_access_clipboard: bool) -> bool,
+        ScriptHook<fn(target: &NodeCell, document: &NodeCell, ClipboardAction, may_access_clipboard: bool) -> bool>,
     /// Writes what is selected in the document, which is fully active, to the clipboard, as markup and as text, each
     /// unless it is empty.
     pub write_selected_contents: fn(document: &NodeCell, html: &Utf16String, text: &Utf16String),
+    /// Writes the text to the clipboard for the user of a control of the user agent in the document. It is not the page's
+    /// to read back, so the copy is not attributed to it.
+    pub copy_text: fn(document: &NodeCell, text: String),
+    /// Starts the paste action in the navigable of `document`, which goes on once the system clipboard's contents arrive.
+    /// https://w3c.github.io/clipboard-apis/#paste-action
+    pub request_paste: fn(document: &NodeCell, PasteMode) -> EventResult,
+    /// Has the page of `document` update the primary selection to the text selected in its focused navigable. Can run
+    /// layout, and leaves the tree as it is.
+    pub update_primary_selection: ScriptHook<fn(document: &NodeCell)>,
 }
 
 /// Some of the hooks change the state of elements and scroll, so nothing borrowed from the tree may be held across a

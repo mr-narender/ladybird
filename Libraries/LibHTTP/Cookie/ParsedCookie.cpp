@@ -7,8 +7,6 @@
 #include <AK/Time.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibHTTP/RustFFI.h>
-#include <LibIPC/Decoder.h>
-#include <LibIPC/Encoder.h>
 #include <LibURL/URL.h>
 
 namespace HTTP::Cookie {
@@ -90,49 +88,10 @@ ErrorOr<ParsedCookie> parse_cookie(Cookie const& cookie)
     return result.release_value();
 }
 
-// https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.6.2
-void on_max_age_attribute(ParsedCookie& parsed_cookie, StringView attribute_value)
-{
-    if (auto expiry_time = time_from_ffi(FFI::http_cookie_expiry_time_from_max_age_attribute(attribute_value.bytes())); expiry_time.has_value())
-        parsed_cookie.expiry_time_from_max_age_attribute = expiry_time;
-}
-
 // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.1.1
 Optional<UnixDateTime> parse_cookie_date(StringView date_string)
 {
     return time_from_ffi(FFI::http_parse_cookie_date(date_string.bytes()));
 }
 
-}
-
-template<>
-ErrorOr<void> IPC::encode(Encoder& encoder, HTTP::Cookie::ParsedCookie const& cookie)
-{
-    TRY(encoder.encode(cookie.name));
-    TRY(encoder.encode(cookie.value));
-    TRY(encoder.encode(cookie.expiry_time_from_expires_attribute));
-    TRY(encoder.encode(cookie.expiry_time_from_max_age_attribute));
-    TRY(encoder.encode(cookie.domain));
-    TRY(encoder.encode(cookie.path));
-    TRY(encoder.encode(cookie.secure_attribute_present));
-    TRY(encoder.encode(cookie.http_only_attribute_present));
-    TRY(encoder.encode(cookie.same_site_attribute));
-
-    return {};
-}
-
-template<>
-ErrorOr<HTTP::Cookie::ParsedCookie> IPC::decode(Decoder& decoder)
-{
-    auto name = TRY(decoder.decode<String>());
-    auto value = TRY(decoder.decode<String>());
-    auto expiry_time_from_expires_attribute = TRY(decoder.decode<Optional<UnixDateTime>>());
-    auto expiry_time_from_max_age_attribute = TRY(decoder.decode<Optional<UnixDateTime>>());
-    auto domain = TRY(decoder.decode<Optional<String>>());
-    auto path = TRY(decoder.decode<Optional<String>>());
-    auto secure_attribute_present = TRY(decoder.decode<bool>());
-    auto http_only_attribute_present = TRY(decoder.decode<bool>());
-    auto same_site_attribute = TRY(decoder.decode<HTTP::Cookie::SameSite>());
-
-    return HTTP::Cookie::ParsedCookie { move(name), move(value), same_site_attribute, move(expiry_time_from_expires_attribute), move(expiry_time_from_max_age_attribute), move(domain), move(path), secure_attribute_present, http_only_attribute_present };
 }

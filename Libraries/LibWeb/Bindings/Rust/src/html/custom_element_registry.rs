@@ -14,7 +14,8 @@
 //! Rust/src/html/custom_element_registry.rs.
 
 use core::cell::{Cell, RefCell};
-use core::ffi::c_void;
+use libsnapshot_rust::SnapshotInParts;
+use libweb_rust::dom::bindings::ScriptHook;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::NAMES;
@@ -25,9 +26,9 @@ use libjs_rust::api::{
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{CppInterface, sequence_from_js, to_dom_string};
-use crate::bindings::cpp_cell::{CppCell, vm_of_cell};
+use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi};
 use crate::bindings::realm_data::{is_of_another_world, wrapper_world_of};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
@@ -192,15 +193,17 @@ struct WhenDefinedPromise {
 }
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#customelementregistry
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 pub(crate) struct CustomElementRegistry {
     /// The Document whose custom element registry this is, for a global registry, whose relevant global object is the
     /// Window of the Document.
+    #[snapshot(made_again = "with the document")]
     global_document: Option<CppDocument>,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#is-scoped
     // Every CustomElementRegistry has an is scoped, a boolean, initially false.
     #[gc(untraced)]
+    #[snapshot(refused = "a scoped custom element registry")]
     is_scoped: bool,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#scoped-document-set
@@ -208,22 +211,26 @@ pub(crate) struct CustomElementRegistry {
     // NB: This is a "weak set", see https://github.com/whatwg/html/issues/12092#issuecomment-3769252677
     // NB: Keep association order when defining elements across documents.
     #[gc(untraced)]
+    #[snapshot(refused = "a scoped custom element registry")]
     scoped_documents: RefCell<Vec<WeakCppDocument>>,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-definition-set
     // Every CustomElementRegistry has a custom element definition set, a set of custom element definitions,
     // initially « ». Lookup of items in this set uses their name, local name, or constructor.
+    #[snapshot(refused = "a custom element that the page has defined")]
     custom_element_definitions: GcRefCell<Vec<DefinitionRef>>,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#element-definition-is-running
     // Every CustomElementRegistry also has an element definition is running boolean which is used to prevent
     // reentrant invocations of element definition. It is initially false.
     #[gc(untraced)]
+    #[snapshot(waits_for = "a custom element that is being defined")]
     element_definition_is_running: Cell<bool>,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#when-defined-promise-map
     // Every CustomElementRegistry also has a when-defined promise map, mapping valid custom element names to
     // promises. It is used to implement the whenDefined() method.
+    #[snapshot(refused = "a promise of customElements.whenDefined()")]
     when_defined_promise_map: GcRefCell<Vec<WhenDefinedPromise>>,
 }
 
@@ -772,9 +779,9 @@ pub(crate) const HOOKS: engine::CustomElementHooks = engine::CustomElementHooks 
             .map(CallbackFunction::handle)
     },
     definition_observes_attribute,
-    upgrade_an_element_and_report,
+    upgrade_an_element_and_report: ScriptHook::new(upgrade_an_element_and_report),
     construct_autonomous_custom_element_and_report,
-    invoke_callback_reaction,
+    invoke_callback_reaction: ScriptHook::new(invoke_callback_reaction),
 };
 
 /// See [`engine::CustomElementHooks::append_scoped_document`].
@@ -825,18 +832,4 @@ fn definition_observes_attribute(
         .observed_attributes
         .iter()
         .any(|observed| observed.raw_identity() == attribute_name.raw())
-}
-
-/// A new global custom element registry of the Document.
-///
-/// # Safety
-///
-/// `document` must be a live Document.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_custom_element_registry_create_global(document: *mut c_void) -> *mut c_void {
-    // SAFETY: The caller passes a live Document.
-    let vm = unsafe { vm_of_cell(document) };
-    // SAFETY: The caller passes a live Document.
-    let document = unsafe { CppDocument::from_raw(document) };
-    cell_into_abi(CustomElementRegistry::create(vm, Some(document), false))
 }

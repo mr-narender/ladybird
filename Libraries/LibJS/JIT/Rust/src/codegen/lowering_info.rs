@@ -262,6 +262,12 @@ impl LoweringInfo {
         self
     }
 
+    /// Takes input `index` where it is, including in memory.
+    fn with_anywhere(mut self, index: usize) -> Self {
+        self.inputs.set(index, InputConstraint::Anywhere);
+        self
+    }
+
     /// When input `address_input` supplies the object's CellAddress, code generation reads
     /// that address instead of decoding the tagged object in input 0 (see Codegen::cell_address_of()).
     /// Keep the object live without loading it into another register.
@@ -334,11 +340,6 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         | Op::GetPrototypeOf { .. } => plain,
         // The function, besides the scratch register.
         Op::KeepOwnEnvironments => plain.with_temps(1),
-        Op::ToBoolean => LoweringInfo {
-            inputs: InputConstraints::all(InputConstraint::Fixed(FixedRegister::Argument(0)), 1),
-            output: OutputConstraint::Return,
-            ..plain
-        },
         // NB: The VM is the first argument. The values of a last
         //     `HelperOperand::Values` go on the native stack from wherever
         //     they are, so their count needs no registers.
@@ -349,7 +350,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             }
             info
         }
-        Op::PrimitiveToString | Op::ToObject | Op::ArrayCreate => LoweringInfo::runtime_call(node),
+        Op::TryAwait | Op::PrimitiveToString | Op::ToObject | Op::ArrayCreate => LoweringInfo::runtime_call(node),
         // NB: The inserted values go on the native stack from wherever they
         //     are.
         Op::CallArraySplice { .. } => {
@@ -400,9 +401,13 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             if node.inputs.is_empty() {
                 info
             } else {
-                // NB: Calls in inlined callees return their result. Constants go straight to the callee's frame.
+                // Copy arguments to the frame one at a time, from wherever the allocator left them.
+                let temps = match node.op {
+                    Op::CallNative { .. } => 2,
+                    _ => DIRECT_CALL_TEMPS,
+                };
                 LoweringInfo {
-                    inputs: InputConstraints::all(InputConstraint::RegisterOrConstant, node.inputs.len()),
+                    inputs: InputConstraints::all(InputConstraint::Anywhere, node.inputs.len()),
                     output: if node.repr.is_some() {
                         OutputConstraint::Return
                     } else {
@@ -412,7 +417,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
                         Op::CallDirect { is_proxy_get: true, .. } => Record::Bytes(PROXY_GET_RECORD_BYTES),
                         _ => Record::None,
                     },
-                    ..info.with_temps(DIRECT_CALL_TEMPS)
+                    ..info.with_temps(temps)
                 }
             }
         }
@@ -481,8 +486,9 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             ..plain.with_immediate(0)
         },
         Op::CheckTypedArrayStorage => plain,
-        Op::CheckBounds | Op::CheckLoopLimit => plain.with_immediate(0).with_immediate(1),
-        Op::CheckBothBounds => plain.with_immediate(0),
+        Op::CheckBounds | Op::CheckLoopLimit | Op::CheckSliceLimit => plain.with_immediate(0).with_anywhere(1),
+        Op::CheckBothBounds | Op::CheckTypedArrayBounds => plain.with_immediate(0),
+        Op::LoadElementOrEmpty | Op::LoadElementChecked => plain,
         Op::LoadElementAt { kind } => plain.with_immediate(1).keeping_typed_array_alive(*kind),
         // The elements or the element address. Stores of integer and tagged constants store immediates.
         Op::StoreElementAt { kind } => {
@@ -524,18 +530,24 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::AllocateFunction { .. } => plain.with_temps(2).saving_registers(),
         // The environment and a value.
         Op::AllocateEnvironment { .. } => plain.with_temps(2).saving_registers(),
+        Op::AllocateFunctionEnvironment { .. } => plain.with_immediate(1).with_temps(2).saving_registers(),
         Op::SliceArguments => LoweringInfo {
             inputs: InputConstraints::all(InputConstraint::Fixed(FixedRegister::Argument(2)), 1),
             output: OutputConstraint::Return,
             ..plain
         },
-        Op::CheckNoAlias => plain,
+        // The guarded object is loop invariant and may be spilled. The store target is also used by the store.
+        Op::CheckNoAlias => plain.with_anywhere(0),
         Op::CheckIdentityComparable => plain,
         Op::CheckString | Op::CheckObject | Op::CheckObjectOrNull => plain,
         // The function object.
         Op::CheckClosure { .. } => plain.with_temps(1),
         Op::LoadFunctionEnvironment { .. } | Op::CheckValue { .. } => plain,
-        Op::EmptyToUndefined | Op::Typeof | Op::TypeofIs { .. } => plain,
+        Op::EmptyToUndefined => LoweringInfo {
+            in_place: InPlace::FirstInput,
+            ..plain
+        },
+        Op::Typeof | Op::TypeofIs { .. } => plain,
         Op::CheckShape { .. } | Op::ShapeSwitch { .. } => plain.with_object_address(1),
         Op::CheckPrototypeChainValid { .. } => plain,
         // The object whose prototype comes next.
@@ -552,7 +564,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::AddNamed { .. } | Op::StoreNamed { .. } => plain.with_immediate(1).with_object_address(2).with_temps(1),
         Op::Jump { .. } => plain,
         Op::Branch { condition, .. } => branch_lowering_info(*condition, plain),
-        Op::BranchTruthy { .. } | Op::BranchOnPc { .. } | Op::Int32Switch { .. } => plain,
+        Op::BranchOnPc { .. } | Op::Int32Switch { .. } => plain,
         Op::Return => LoweringInfo {
             inputs: InputConstraints::all(InputConstraint::Fixed(FixedRegister::Return), 1),
             ..plain
@@ -639,7 +651,8 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::CheckAppendableArray => plain,
         Op::LoadElementsLength => plain,
         // The object's elements.
-        Op::LoadElementsCapacity | Op::PopElement => plain.with_temps(1),
+        Op::LoadElementsCapacity => plain,
+        Op::PopElement => plain.with_temps(1),
         Op::AppendElement => plain.with_immediate(2).with_temps(1),
         Op::CallArrayPush | Op::CallStoreIndexedElement | Op::OpenArrayIteration => plain.saving_registers(),
         // The receiver, its shape or an object of its prototype chain, and the keys.
@@ -700,7 +713,8 @@ pub(super) fn zero_extends_int32_output(op: &Op) -> bool {
 #[inline(always)]
 fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> LoweringInfo {
     match condition {
-        BranchCondition::Bool
+        BranchCondition::Truthy
+        | BranchCondition::Bool
         | BranchCondition::IdentityComparable
         | BranchCondition::Nullish
         | BranchCondition::Undefined
@@ -727,9 +741,8 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         | BranchCondition::String
         | BranchCondition::HtmlDdaObject => plain,
         // NB: Comparisons take a constant right-hand side as an immediate.
-        BranchCondition::Int32(_) | BranchCondition::Int32Test { .. } | BranchCondition::TaggedEquals { .. } => {
-            plain.with_immediate(1)
-        }
+        BranchCondition::Int32(_) | BranchCondition::Int32Test { .. } => plain.with_immediate(1),
+        BranchCondition::TaggedEquals { .. } => plain.with_anywhere(1),
         // The address of the object.
         BranchCondition::Date => plain.with_temps(1),
         BranchCondition::HoleFillableArray => plain,

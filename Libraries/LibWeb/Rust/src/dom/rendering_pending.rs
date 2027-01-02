@@ -33,6 +33,7 @@ pub enum RenderingPendingReason {
 }
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     fn web_dom_document_set_rendering_pending(document: RawNodeRef, reason: RenderingPendingReason, count: usize);
 }
 
@@ -79,6 +80,15 @@ pub(crate) fn readiness_changed(document: NodeRef) {
             tell_fonts_environment_changed(document);
         }
     }
+}
+
+/// The Window of `document` has `count` animation frame callbacks.
+pub fn number_of_animation_frame_callbacks_changed(cx: impl OnMainThread, document: &NodeCell, count: usize) {
+    set_rendering_pending(
+        node(cx, document),
+        RenderingPendingReason::ScheduledAnimationFrameCallbacks,
+        count,
+    );
 }
 
 /// The FontFaceSet of `document` waits for `count` fonts.

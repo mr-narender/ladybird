@@ -69,6 +69,9 @@ public:
     // Pump the event loop until some condition is met.
     void spin_until(Function<bool()>);
 
+    // Runs the steps once, before the next pump of the outermost exec().
+    void run_between_pumps(ESCAPING Function<void()>);
+
     void deferred_invoke(ESCAPING Function<void()>);
 
     void wake();
@@ -129,7 +132,6 @@ public:
 
     bool is_alive() const;
     operator bool() const;
-    EventLoop* operator*() const;
     EventLoop* operator->() const;
 
 private:

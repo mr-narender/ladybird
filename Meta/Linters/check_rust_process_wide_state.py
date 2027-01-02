@@ -92,6 +92,9 @@ ALLOWED = {
     "Libraries/LibWeb/HTML/Parser/Rust/src/parser/test_host.rs:FAKE_DOM": "the fake DOM of tree builder unit tests, in the cargo test binary that has no C++ side",
     "Libraries/LibWeb/HTML/Parser/Rust/src/token.rs:SPARE_ATTRIBUTE_LISTS": "per-thread allocation pool; a second copy costs memory, never an answer",
     "Libraries/LibWeb/HTML/Parser/Rust/src/token.rs:SPARE_ATTRIBUTE_VALUES": "per-thread allocation pool; a second copy costs memory, never an answer",
+    "Libraries/LibSnapshot/Rust/src/tests/graph.rs:PERSON": "what the tests say about a kind of cells, which never changes, in the cargo test binary",
+    "Libraries/LibSnapshot/Rust/src/tests/graph.rs:PET": "what the tests say about a kind of cells, which never changes, in the cargo test binary",
+    "Libraries/LibSnapshot/Rust/src/tests/heap.rs:HEAP": "the cells that the tests make, in the cargo test binary",
 }
 
 # The crates that another crate depends on by path but that are in one library of a process all the same: the crates
@@ -186,7 +189,6 @@ RENDER_STATE_ALLOWED = {
         DIAGNOSTIC,
         [
             "css/deferred_string_releases.rs:COMPLETE_STYLE_UPDATE_STATE",
-            "css/parser/syntax_parser/error_reporter.rs:REPORTED_ERRORS",
         ],
         CSS_PARSER_CRATE,
     ),
@@ -218,6 +220,7 @@ RENDER_STATE_ALLOWED = {
             "css/style_compute/working_set.rs:NEXT_OVERLAY_IDENTITY",
             "css/style_sheet.rs:NEXT_SHEET_IDENTITY",
             "dom/element.rs:LAST_ANIMATION_STYLE_GENERATION",
+            "html/keyboard_scroll.rs:LAST",
             "html/option.rs:SELECTEDNESS_UPDATES",
             "layout/fragment_tree.rs:NEXT_UNRESERVED_IDENTITY",
             "layout/tree_update_marks.rs:LAST_GENERATION",
@@ -276,10 +279,8 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/html/document_lifecycle.rs:TERMINATION_NESTING_LEVEL": "the termination nesting level of the event loop, which only the main thread, which unloads every document, reads and writes",
     f"{RENDER_STATE_CRATE}/src/html/title.rs:TITLE_TEXT_REPLACEMENT": "the title element whose text the text attribute's setter is replacing, which only the main thread, which owns the DOM, reads and writes, as its token proves",
     f"{RENDER_STATE_CRATE}/src/dom/node_directory.rs:DIRECTORY": "the node directory, which only the main thread, which owns the DOM, reads and writes, as its token proves",
-    f"{RENDER_STATE_CRATE}/src/dom/pending_removing_steps.rs:INNERMOST": "the innermost removal whose removing steps wait to run, which only the main thread, which owns the DOM and alone removes nodes, reads and writes; the unit tests keep one per thread",
     f"{RENDER_STATE_CRATE}/src/dom/tree_version.rs:LAST_STAMP": "the last stamp of the DOM's tree versions, which only the main thread, which owns the DOM, reads and writes, as its token proves; the unit tests keep one per thread",
     f"{RENDER_STATE_CRATE}/src/dom/tree_version.rs:LAST_GARBAGE_COLLECTION_STAMP": "the stamp of the last garbage collection of the main thread's heap, which only the main thread, which owns the DOM, reads and writes, as its token proves; the unit tests keep one per thread",
-    f"{RENDER_STATE_CRATE}/src/dom/tree_version.rs:WATCHED": "the parent whose list of children is being watched for changes, which only the main thread, which owns the DOM, reads and writes; the unit tests keep one per thread",
     f"{RENDER_STATE_CRATE}/src/dom/node_interface.rs:CONSTANT_NODE_NAMES": "the strings nodeName answers for the nodes of the types that have one name each, which only the main thread, which owns the DOM, makes and hands out, as its token proves",
     f"{RENDER_STATE_CRATE}/src/dom/rooted_nodes.rs:RUST_ROOTED_NODE_LISTS": "the stack of the lists of nodes that Rust code makes in frames of its own, which only the main thread, which owns the DOM, pushes and pops, and whose heap alone reads it",
     f"{RENDER_STATE_CRATE}/src/dom/node.rs:HEAP_REGION_BASE": "the copy of the heap region base that LibGC fills in before any cell exists and never changes after; every thread reads the same value",
@@ -288,6 +289,7 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/layout/parallel_layout.rs:SUBTREE_LEASE_OF_THIS_THREAD": "per-thread lease of the subtree the layout task running on the thread may write, held only while LIBWEB_VERIFY_LAYOUT_FORK_SCOPE checks it and only for that task",
     f"{RENDER_STATE_CRATE}/src/layout/layout_pass.rs:WORKER_SCRATCH_OF_THIS_THREAD": "per-thread spare layout buffers and the fragment identities the thread reserved; a thread without one only allocates more and reserves another range",
     f"{RENDER_STATE_CRATE}/src/thread_pool.rs:COMPLETIONS": "what the thread waits for from the thread pool, which only the threads that run script use; the results come back on their own event loops",
+    f"{RENDER_STATE_CRATE}/src/stage.rs:TREE_IS_CHANGING": "whether the DOM tree is being changed, which only debug builds note, to check that no script runs meanwhile; only the main thread, which owns the DOM, reads and writes it, as its token proves",
     f"{RENDER_STATE_CRATE}/src/stage_thread.rs:UNFINISHED_HANDED": "per-thread count of the jobs the thread made for each stage thread that have yet to run",
     f"{CSS_PARSER_CRATE}/src/css/static_data.rs:PREPARSED_UA_STYLESHEETS": "the user agent style sheets LibWeb was built with, which a static initializer of the library registers before main() and which never change after; every thread reads the same immutable tables",
     f"{CSS_PARSER_CRATE}/src/platform/font_plugin.rs:PLUGIN": "the generic font families and the default font of the platform, which the process installs once before it resolves a font; the choices it remembers are behind a lock, as threads of a style pass ask for them",

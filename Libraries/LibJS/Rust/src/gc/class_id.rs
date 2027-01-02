@@ -7,7 +7,7 @@
 macro_rules! define_class_ids {
     ($($name:ident,)*) => {
         /// Every class of cell the runtime defines, which indexes each heap's table of allocators. A class derived at
-        /// run time has the id of the class it extends.
+        /// run time has the id of the class it extends. Saving a page needs a line in `snapshot::kinds` for a new one.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         #[repr(u16)]
         pub enum ClassId {
@@ -174,13 +174,8 @@ define_class_ids! {
     ResolvingFunctions,
     PromiseReaction,
     PromiseResolvingFunction,
-    RemainingElements,
-    PromiseValueList,
+    PromiseCombinator,
     PromiseResolvingElementFunction,
-    PromiseAllResolveElementFunction,
-    PromiseAllSettledResolveElementFunction,
-    PromiseAllSettledRejectElementFunction,
-    PromiseAnyRejectElementFunction,
     AsyncFunctionDriverWrapper,
     AsyncGenerator,
     AsyncFromSyncIterator,

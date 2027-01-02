@@ -161,3 +161,37 @@ describe("normal behavior", () => {
         expectSameElements(bytes.subarray(0, 8), [1, 0, 2, 0, 3, 0, 4, 0]);
     });
 });
+
+test("integer conversions truncate before wrapping, including outside the i64 range", () => {
+    const source = new Float64Array([
+        NaN,
+        -Infinity,
+        Infinity,
+        -0,
+        -0.75,
+        -1.75,
+        255.5,
+        65537.75,
+        2 ** 32 - 0.5,
+        -(2 ** 32 - 0.5),
+        2 ** 63 + 2048,
+        -(2 ** 83 + 2 ** 31),
+        Number.MAX_VALUE,
+    ]);
+    expect([...new Int32Array(source)]).toEqual([0, 0, 0, 0, 0, -1, 255, 65537, -1, 1, 2048, -(2 ** 31), 0]);
+    expect([...new Uint16Array(source)]).toEqual([0, 0, 0, 0, 0, 65535, 255, 1, 65535, 1, 2048, 0, 0]);
+    expect([...new Int8Array(source)]).toEqual([0, 0, 0, 0, 0, -1, -1, 1, -1, 1, 0, 0, 0]);
+});
+
+test("clamped array conversions round halfway cases to even", () => {
+    const source = new Float64Array([NaN, -Infinity, -0.5, 0.5, 1.5, 2.5, 3.5, 253.5, 254.5, 255.5, Infinity]);
+    expect([...new Uint8ClampedArray(source)]).toEqual([0, 0, 0, 0, 2, 2, 4, 254, 254, 255, 255]);
+});
+
+test("widening Float16 elements preserves the normal and subnormal boundaries", () => {
+    const bits = new Uint16Array([0x8000, 0x0001, 0x03ff, 0x0400, 0xbc01, 0x7bff, 0xfc00, 0x7c01]);
+    const source = new Float16Array(bits.buffer);
+    const expected = [-0, 2 ** -24, 1023 * 2 ** -24, 2 ** -14, -1 - 2 ** -10, 65504, -Infinity, NaN];
+    expectSameElements(new Float64Array(source), expected);
+    expectSameElements(new Float32Array(source), expected);
+});

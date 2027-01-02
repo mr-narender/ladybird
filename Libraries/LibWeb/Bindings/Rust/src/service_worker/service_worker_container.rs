@@ -304,7 +304,6 @@ impl ServiceWorkerContainer {
             realm,
             ready_promises: GcRefCell::new(Vec::new()),
         });
-        container.event_target.set_owner(container);
         data.service_worker_container.set(Some(container));
         container
     }
@@ -847,6 +846,13 @@ pub(crate) struct ClientMessage {
 pub(crate) struct ClientMessageQueue {
     enabled: Cell<bool>,
     messages: RefCell<std::collections::VecDeque<ClientMessage>>,
+}
+
+impl libsnapshot_rust::field::AtRest for ClientMessageQueue {
+    fn is_at_rest(&self) -> bool {
+        // NB: Once the loaded document has loaded, it takes messages as well.
+        self.messages.borrow().is_empty()
+    }
 }
 
 pub(crate) fn enable_client_message_queue(vm: &Vm, realm: Gc<Realm>) {

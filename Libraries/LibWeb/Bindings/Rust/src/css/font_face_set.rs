@@ -28,14 +28,12 @@ use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
-    Ref, Wrappable, allocate, implementation_of, with_temporary_execution_context,
-    with_temporary_execution_context_and_callbacks,
+    Ref, Wrappable, allocate, implementation_of, with_temporary_execution_context_and_callbacks,
 };
 use crate::bindings::promise::{TaskSource, get_promise_for_wait_for_all, queue_a_task};
-use crate::bindings::setlike::with_context_of_set;
 use crate::bindings::setlike::{Setlike, WorldEntries};
 use crate::bindings::world::with_call_context;
-use crate::bindings::world::{self, BrandedCallContext, StoredPromise, on_main_thread};
+use crate::bindings::world::{self, BrandedCallContext, PromiseSteps, StoredPromise, StoredValue, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::CppDocument;
 use crate::dom::event::EventInit;
@@ -106,12 +104,7 @@ impl FontFaceSet {
             ready_promise_is_resolved: Cell::new(false),
         });
         object.this.set(Some(object));
-        object.event_target.set_owner(object);
-        object
-            .ready_promise
-            .set(Some(with_temporary_execution_context(realm, || {
-                StoredPromise::create(vm, realm)
-            })));
+        object.ready_promise.set(Some(StoredPromise::create(vm, realm)));
         object
     }
 
@@ -122,6 +115,13 @@ impl FontFaceSet {
     /// The document whose fonts these are, if they are those of one.
     fn document(&self) -> Option<CppDocument> {
         Some(window_from_global_object(self.environment.global_object())?.associated_document())
+    }
+
+    /// Settles a style change that a geometry read put off, before script changes the fonts.
+    fn flush_deferred_style_change_event(&self, vm: &Vm) {
+        if let Some(document) = self.document() {
+            document.font_computer().flush_deferred_style_change_event(vm);
+        }
     }
 
     fn ready_promise(&self) -> StoredPromise {
@@ -183,6 +183,8 @@ impl FontFaceSet {
             ));
         }
 
+        self.flush_deferred_style_change_event(cx.vm());
+
         // NB: This method implements steps 3 and 4.
         self.add_css_connected_font(cx.vm(), font);
 
@@ -199,10 +201,8 @@ impl FontFaceSet {
 
         self.font_faces.borrow_mut(vm).push(font);
         if !font.is_hidden() {
-            with_call_context(vm, self.realm, |cx| {
-                self.set_entries.for_each_live(vm, |set| {
-                    set.set_add(vm, with_context_of_set(cx, set, |cx| font.wrapper(cx)));
-                });
+            self.set_entries.for_each_live(vm, |cx, set| {
+                set.set_add(vm, font.wrapper(cx));
             });
         }
         font.did_join_set(vm, self.this());
@@ -317,17 +317,13 @@ impl FontFaceSet {
                 .any(|(ordered, entry)| ordered != entry);
         if order_changed {
             *self.font_faces.borrow_mut(vm) = ordered_font_faces.to_vec();
-            with_call_context(vm, self.realm, |cx| {
-                self.set_entries.for_each_live(vm, |set| {
-                    set.set_clear(vm);
-                    with_context_of_set(cx, set, |cx| {
-                        for font_face in ordered_font_faces.values().iter() {
-                            if !font_face.is_hidden() {
-                                set.set_add(vm, font_face.wrapper(cx));
-                            }
-                        }
-                    });
-                });
+            self.set_entries.for_each_live(vm, |cx, set| {
+                set.set_clear(vm);
+                for font_face in ordered_font_faces.values().iter() {
+                    if !font_face.is_hidden() {
+                        set.set_add(vm, font_face.wrapper(cx));
+                    }
+                }
             });
         }
         // Layer precedence affects rendering. FontFaceSet iteration keeps its document order.
@@ -347,6 +343,7 @@ impl FontFaceSet {
 
     // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-delete
     pub(crate) fn delete(&self, cx: &BrandedCallContext<'_>, font: Ref<FontFace>) -> WebIdlResult<bool> {
+        self.flush_deferred_style_change_event(cx.vm());
         Ok(self.remove_font_face(cx.vm(), font, AllowCSSConnected::No))
     }
 
@@ -386,10 +383,8 @@ impl FontFaceSet {
 
     fn did_remove_from_set_entries(&self, vm: &Vm, font: Ref<FontFace>) {
         if !font.is_hidden() {
-            with_call_context(vm, self.realm, |cx| {
-                self.set_entries.for_each_live(vm, |set| {
-                    set.set_remove(vm, with_context_of_set(cx, set, |cx| font.wrapper(cx)));
-                });
+            self.set_entries.for_each_live(vm, |cx, set| {
+                set.set_remove(vm, font.wrapper(cx));
             });
         }
         font.did_leave_set(vm, self.this());
@@ -398,6 +393,7 @@ impl FontFaceSet {
     // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-clear
     pub(crate) fn clear(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         let vm = cx.vm();
+        self.flush_deferred_style_change_event(vm);
 
         // 1. Remove all non-CSS-connected items from the FontFaceSet's set entries,
         //    its [[LoadedFonts]] list, and its [[FailedFonts]] list.
@@ -542,15 +538,10 @@ impl FontFaceSet {
                 //    the font face list, in order.
                 StoredPromise::from(get_promise_for_wait_for_all(vm, realm, &promises.values())).react(
                     vm,
-                    (promise, font_face_list),
-                    Some(|cx, (promise, font_face_list), _| {
-                        promise.resolve(cx.vm(), Value::from_object(font_face_list.upcast::<Object>()));
-                        Ok(world::Value::UNDEFINED)
-                    }),
-                    Some(|cx, (promise, _), reason| {
-                        promise.reject(cx.vm(), reason);
-                        Ok(world::Value::UNDEFINED)
-                    }),
+                    FontFacesLoaded {
+                        promise,
+                        font_face_list: Value::from_object(font_face_list.upcast::<Object>()).into(),
+                    },
                 );
             });
         }
@@ -651,10 +642,7 @@ impl FontFaceSet {
         // AD-HOC: A promise that was resolved with a set whose "then" lookup may run script is fulfilled later, so
         //         we check whether the promise was resolved instead.
         if self.ready_promise_is_resolved.replace(false) {
-            let realm = self.realm;
-            self.ready_promise.set(Some(with_temporary_execution_context(realm, || {
-                StoredPromise::create(vm, realm)
-            })));
+            self.ready_promise.set(Some(StoredPromise::create(vm, self.realm)));
         }
 
         // 4. Queue a task to fire a font load event named loading at font face set.
@@ -765,5 +753,29 @@ impl Setlike for FontFaceSet {
     fn set_entries_contain(&self, value: Value) -> bool {
         let font_face = implementation_of::<FontFace>(value.as_object());
         !font_face.is_hidden() && self.font_faces.borrow().contains(&font_face)
+    }
+}
+
+/// When the font faces of load() have loaded or failed to,
+/// https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-load
+#[derive(Clone, Copy, Trace)]
+struct FontFacesLoaded {
+    promise: StoredPromise,
+    font_face_list: StoredValue,
+}
+
+impl PromiseSteps for FontFacesLoaded {
+    fn fulfilled<'p>(self, cx: &BrandedCallContext<'p>, _: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self {
+            promise,
+            font_face_list,
+        } = self;
+        promise.resolve(cx.vm(), font_face_list);
+        Ok(world::Value::UNDEFINED)
+    }
+
+    fn rejected<'p>(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        self.promise.reject(cx.vm(), reason);
+        Ok(world::Value::UNDEFINED)
     }
 }

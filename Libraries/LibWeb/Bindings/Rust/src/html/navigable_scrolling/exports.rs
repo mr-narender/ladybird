@@ -18,7 +18,7 @@ use libweb_rust::compositor::connection::{AsyncScrollUpdateFreshness, Compositor
 
 use super::{
     CompositorScrollRequest, NavigableScrolling, NodeCell, NodeSlotId, ScrollBox, ScrollRequestState, ScrollTrigger,
-    ScrollingWork, SnapPositionSelection, StableId, create, on_main_thread,
+    ScrollingWork, SnapPositionSelection, StableId, create,
 };
 use crate::bindings::cpp_cell::{CppCell, vm_of_cell};
 
@@ -76,34 +76,11 @@ pub unsafe extern "C" fn web_navigable_scrolling_set_active_document(scrolling: 
     *scrolling.active_document.borrow_mut(scrolling.vm()) = unsafe { self::document(document) };
 }
 
+/// Called as `document`, a document of the navigable, has loaded.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_navigable_scrolling_store_scroll_offset(
-    scrolling: &Scrolling,
-    id: StableId,
-    offset: FfiCssPixelPoint,
-    request: CompositorScrollRequest,
-) -> bool {
+pub extern "C" fn web_navigable_scrolling_restore_pending_persisted_state(scrolling: &Scrolling, document: &NodeCell) {
     let _call_in = scrolling.call_in();
-    scrolling.store_scroll_offset(id, offset.into(), request)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_navigable_scrolling_did_store_viewport_scroll_offset(
-    scrolling: &Scrolling,
-    id: StableId,
-    request: CompositorScrollRequest,
-    moved: bool,
-) {
-    let _call_in = scrolling.call_in();
-    if moved {
-        let request = match request {
-            CompositorScrollRequest::ProgrammaticJumpEvenIfUnmoved => CompositorScrollRequest::ProgrammaticJump,
-            request => request,
-        };
-        scrolling.did_store_scroll_offset(id, request);
-    } else if request == CompositorScrollRequest::ProgrammaticJumpEvenIfUnmoved && scrolling.has_compositor_context() {
-        scrolling.request_scroll_jump(id, ScrollTrigger::Programmatic);
-    }
+    scrolling.restore_pending_persisted_state(document);
 }
 
 #[unsafe(no_mangle)]
@@ -241,6 +218,13 @@ pub extern "C" fn web_navigable_scrolling_tear_down(scrolling: &Scrolling, teard
             state.scroll_request_states.clear();
             state.compositor_user_input_scroll_counts.clear();
             state.compositor_context_user_input_scroll_count = 0;
+            // Nor does it know of a gesture of the user that the old one had yet to report the end of. It takes the next
+            // step of that for the start of another gesture.
+            state.compositor_wheel_latched_scroller = None;
+            let hold = state.compositor_user_scroll_gesture_hold.take();
+            drop(state);
+            drop(hold);
+            scrolling.release_wheel_user_scroll_gesture_hold();
         }
     }
 }
@@ -311,12 +295,6 @@ pub unsafe extern "C" fn web_navigable_scrolling_give_back_unsent_scroll_request
     if gave_back_any && let Some(document) = scrolling.active_document() {
         scrolling.request_frame(Some(&document));
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_navigable_scrolling_viewport_page_step(document: &NodeCell) -> f64 {
-    ScrollBox::of_node(on_main_thread(), document, document)
-        .map_or(0.0, |viewport| viewport.page_scroll_distance().to_double())
 }
 
 #[unsafe(no_mangle)]

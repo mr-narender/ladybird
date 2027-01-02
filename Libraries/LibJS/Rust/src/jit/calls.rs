@@ -56,6 +56,8 @@ use crate::runtime::function_prototype::{self, with_list_from_array_like};
 use crate::runtime::iterator::get_iterator_values;
 use crate::runtime::math_object;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
+use crate::runtime::promise::{FastPathCaller, PromiseResolution};
+use crate::runtime::promise_resolving_function::PromiseResolvingFunction;
 use crate::runtime::property_attributes::DEFAULT_ATTRIBUTES;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::proxy_object::ProxyObject;
@@ -727,10 +729,18 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
                 let (apply, function) = (load(call.callee), load(call.this_value));
                 return apply_forwarding_arguments_from_jit(vm, &site, apply, function, load(*this_argument)).to_bits();
             }
+            // OPTIMIZATION: A promise resolve function only needs the first argument.
+            let callee = load(call.callee);
+            if callee.is_object()
+                && let Some(resolve) = callee.as_object().downcast::<PromiseResolvingFunction>()
+                && let Some(value) =
+                    resolve.try_resolve_primitive(vm, operands.first().copied().map(load).unwrap_or(Value::UNDEFINED))
+            {
+                return site.store_result(value).to_bits();
+            }
             let mut storage = ArgumentStorage::empty();
             storage.fill_from(vm, operands.iter().map(|operand| load(*operand)));
             let arguments = storage.values();
-            let callee = load(call.callee);
             let this_value = load(call.this_value);
             if let Some(control) = call_from_jit(vm, &site, callee, this_value, &arguments, 0) {
                 return control.to_bits();
@@ -811,7 +821,7 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
         }
         _ if opcode == OpCode::CallWithRestArguments as u8 => {
             let call = instruction!(CallWithRestArguments);
-            let site = site(call.dst, op::CallWithRestArguments::LENGTH);
+            let site = site(call.dst, call.length());
             let callee = load(call.callee);
             let this_value = load(call.this_value);
             slow_paths::feedback::record_call(
@@ -820,7 +830,8 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
                 callee,
                 crate::bytecode::feedback::call_feedback_flags::NONE,
             );
-            call_with_spread_of_rest_parameter(vm, pc, call.rest_index, load(call.rest), |arguments| {
+            let prefix = call.arguments().iter().copied().map(load);
+            call_with_spread_of_rest_parameter(vm, pc, call.rest_index, load(call.rest), prefix, |arguments| {
                 if let Err(throw) = throw_if_needed_for_call(vm, callee, CallType::Call) {
                     return handle_asm_exception(vm, pc, throw.value());
                 }
@@ -1005,7 +1016,7 @@ pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     let opcode = executable.bytecode()[pc as usize];
     let (length, dst) = if opcode == OpCode::CallWithRestArguments as u8 {
         let call = instruction_at::<op::CallWithRestArguments>(&executable, pc);
-        (op::CallWithRestArguments::LENGTH, call.dst.0.into())
+        (call.length(), call.dst.0.into())
     } else if opcode == OpCode::CallWithArgumentArray as u8 {
         let call = instruction_at::<op::CallWithArgumentArray>(&executable, pc);
         (op::CallWithArgumentArray::LENGTH, call.dst.0.into())
@@ -1527,6 +1538,22 @@ pub extern "C" fn libjs_jit_store_indexed_element(object: &Object, index: u32, v
     ));
     assert!(index < object.indexed_array_like_size());
     object.indexed_put(index, Value::from_bits(value), DEFAULT_ATTRIBUTES);
+}
+
+/// Continue a resumed async function in place when the value is fulfilled and no other job is waiting.
+#[jit_abi]
+pub extern "C" fn libjs_jit_try_await(vm: &Vm, value: u64) -> u64 {
+    if !vm.running_execution_context_ref().is_resumed_async_function.get() || vm.interrupt_requested() {
+        return Value::EMPTY.0;
+    }
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    let caller = FastPathCaller::JitHelper;
+    match PromiseResolution::try_resolve(vm, realm, Value::from_bits(value), caller)
+        .and_then(|promise| promise.try_resume(vm, caller))
+    {
+        Some((value, true)) => value.0,
+        _ => Value::EMPTY.0,
+    }
 }
 
 /// Code unit order of two strings whose tags the JIT has checked.

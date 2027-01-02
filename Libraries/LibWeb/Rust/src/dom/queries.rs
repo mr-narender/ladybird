@@ -20,9 +20,9 @@ use super::strings::BorrowedString;
 use super::strings::FlyStringField;
 use super::strings::units_equal;
 use super::strings::units_equal_ascii;
-use crate::dom::entry_node::EntryNode;
 use crate::editing::algorithms::is_text;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use ak::Utf16StringUnits;
 use smallvec::SmallVec;
 
@@ -221,19 +221,6 @@ pub(super) fn shadow_including_root(node: NodeRef) -> NodeRef {
     root
 }
 
-/// The shadow-including root of the node.
-/// https://dom.spec.whatwg.org/#concept-shadow-including-root
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_shadow_including_root(node: EntryNode<'_>) -> &NodeCell {
-    let (_, node) = node.enter();
-    // SAFETY: The root is live as long as the node is.
-    unsafe { &*core::ptr::from_ref(shadow_including_root(node).cell()) }
-}
-
 /// The element that the mouse hovers with `node`: a node that is no element hovers the element it is inside of.
 pub(crate) fn hovered_element_of(node: NodeRef) -> Option<NodeRef> {
     if node.is_element() {
@@ -321,22 +308,6 @@ pub(crate) fn is_shadow_including_inclusive_descendant_of(node: NodeRef, other: 
     }
 }
 
-/// Whether `node` is a shadow-including descendant of `other`, or an inclusive one where `inclusive` says so.
-/// https://dom.spec.whatwg.org/#concept-shadow-including-descendant
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_is_shadow_including_descendant_of(
-    node: EntryNode<'_>,
-    other: &NodeCell,
-    inclusive: bool,
-) -> bool {
-    let (main_thread, node) = node.enter();
-    let other = NodeRef::from_cell(other, &main_thread);
-    if node == other {
-        return inclusive;
-    }
-    is_shadow_including_inclusive_descendant_of(node, other)
-}
-
 /// https://dom.spec.whatwg.org/#concept-closed-shadow-hidden
 pub(crate) fn is_closed_shadow_hidden_from(a: NodeRef, b: NodeRef) -> bool {
     // A node A is closed-shadow-hidden from a node B if all of the following conditions are true:
@@ -381,18 +352,6 @@ pub(crate) fn containing_shadow_root(node: NodeRef) -> Option<NodeRef> {
         node = node.host()?;
     }
     Some(node.root()).filter(|root| root.is_shadow_root())
-}
-
-/// The shadow root that holds the node, see containing_shadow_root(), for DOM::Node.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_containing_shadow_root(node: EntryNode<'_>) -> Option<&NodeCell> {
-    let (_, node) = node.enter();
-    // SAFETY: The shadow root is live as long as the node is.
-    containing_shadow_root(node).map(|root| unsafe { &*core::ptr::from_ref(root.cell()) })
 }
 
 /// A string built from appended code units, one byte per code unit until a code unit above U+00FF comes along.
@@ -499,7 +458,6 @@ pub(crate) fn child_text_content(main_thread: &MainThread<'_>, node: NodeRef) ->
 }
 
 /// What locating a namespace answers, as C++ reads it.
-#[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LocatedNamespaceKind {
     Null,
@@ -512,8 +470,7 @@ pub enum LocatedNamespaceKind {
 }
 
 /// What locating a namespace or a namespace prefix answers: a kind, and for LocatedNamespaceKind::String, the raw word
-/// of a string the node keeps, which C++ takes a reference of its own to.
-#[repr(C)]
+/// of a string the node keeps, which the caller takes a reference of its own to.
 pub struct LocatedNamespace {
     pub kind: LocatedNamespaceKind,
     pub string: usize,
@@ -757,25 +714,6 @@ pub(crate) fn for_each_namespace_declaration_in_scope(
     }
 }
 
-/// Locates a namespace for the node using the prefix `prefix`, which is null where `prefix_is_null` says so.
-/// https://dom.spec.whatwg.org/#locate-a-namespace
-///
-/// # Safety
-///
-/// The node must be live, `prefix` the raw word of a live string unless `prefix_is_null`, and the
-/// call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_locate_a_namespace(
-    node: EntryNode<'_>,
-    prefix: usize,
-    prefix_is_null: bool,
-) -> LocatedNamespace {
-    let (_, node) = node.enter();
-    // SAFETY: The prefix is live for the call.
-    let prefix = (!prefix_is_null).then(|| unsafe { BorrowedString::from_raw(prefix) });
-    locate_a_namespace(node, prefix)
-}
-
 /// The result of lookupPrefix(namespace) on the node, for a namespace that is neither null nor the empty string.
 /// https://dom.spec.whatwg.org/#dom-node-lookupprefix
 pub(super) fn lookup_prefix(node: NodeRef, namespace: BorrowedString) -> LocatedNamespace {
@@ -791,7 +729,7 @@ pub(super) fn lookup_prefix(node: NodeRef, namespace: BorrowedString) -> Located
 
 /// Whether `a` equals `b`.
 /// https://dom.spec.whatwg.org/#concept-node-equals
-pub(super) fn equals(main_thread: &mut MainThread<'_>, a: NodeRef, b: NodeRef) -> bool {
+pub(super) fn equals(main_thread: &mut MayRunScript<'_>, a: NodeRef, b: NodeRef) -> bool {
     if a == b {
         return true;
     }

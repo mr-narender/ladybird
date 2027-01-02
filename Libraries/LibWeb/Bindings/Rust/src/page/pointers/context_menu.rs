@@ -13,6 +13,7 @@ use ak::Utf16String;
 use libcompositing_rust::css_pixels::FfiCssPixelPoint;
 use libjs_rust::api::Vm;
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::editing::clipboard;
 use libweb_rust::html::context_menu::{self, ContextMenuPosition};
 use libweb_rust::html::mouse_selection::{MouseSelectionInput, MouseSelectionStep};
 
@@ -53,10 +54,10 @@ pub(crate) struct ContextMenuTarget {
 pub(crate) struct ContextMenuText {
     /// The raw word of the misspelled word at the mouse, whose reference passes to C++, or 0 for none.
     misspelled_word: usize,
-    /// The range of the selection where the menu opens, or null.
-    selected_range: *mut c_void,
-    /// Whether something is selected where the menu opens, which has no range where it spans shadow roots.
-    has_selection: bool,
+    /// A range of the selection where the menu opens, which a text fragment can be generated for, or null.
+    range_for_text_fragment: *mut c_void,
+    /// The raw word of the selected text if the menu of a link opens in the selection, whose reference passes to C++, or 0.
+    selected_text: usize,
 }
 
 impl ContextMenu {
@@ -167,8 +168,8 @@ impl Pointers {
     ) -> ContextMenuText {
         let mut text = ContextMenuText {
             misspelled_word: 0,
-            selected_range: null_mut(),
-            has_selection: false,
+            range_for_text_fragment: null_mut(),
+            selected_text: 0,
         };
         let Some(document) = self.active_document.get() else {
             return text;
@@ -203,11 +204,14 @@ impl Pointers {
         } else if !selection_contains_mouse {
             // NB: The rects of the selected range contain the mouse even where the link covers the selected text.
             return text;
+        } else if context_menu::has_selection(on_main_thread(vm), document.cell(), position) {
+            text.selected_text = clipboard::selected_text_of_document(on_main_thread(vm), document.cell()).into_raw();
         }
-        text.has_selection = context_menu::has_selection(on_main_thread(vm), document.cell(), position);
         let viewport_position = position.map(|position| position.in_layout_viewport);
-        if let Some(range) = context_menu::selected_range(on_main_thread(vm), document.cell(), viewport_position) {
-            text.selected_range = range.as_ptr().cast();
+        if let Some(range) =
+            context_menu::range_for_text_fragment(on_main_thread(vm), document.cell(), viewport_position)
+        {
+            text.range_for_text_fragment = range.as_ptr().cast();
         }
         text
     }

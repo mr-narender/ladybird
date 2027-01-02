@@ -11,10 +11,12 @@ use core::cell::{Cell, RefCell};
 use ak::Utf16String;
 use libcompositing_rust::css_pixels::CssPixelRect;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::html::decoded_image::DecodedImageDataRef;
 use libweb_rust::paint_timing::{
-    PaintedContent, paint_timing_frame, root_is, stop_noting_text_for_first_paint, text_may_await_first_paint,
+    BoxShowingImage, ImageElement, PaintedContent, paint_timing_frame, root_is, stop_noting_text_for_first_paint,
+    text_may_await_first_paint,
 };
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
@@ -47,10 +49,22 @@ pub(crate) struct ImageRequestInfo {
 pub(crate) struct PendingImageRecord {
     /// element, an Element
     pub(crate) element: CppCell,
+    /// NB: Which box of the element shows the image.
+    #[gc(untraced = "holds no cells")]
+    pub(crate) shown_by: BoxShowingImage,
     /// request, an image request
     pub(crate) request: ImageRequestInfo,
     /// loadTime, a DOMHighResTimeStamp
     pub(crate) load_time: f64,
+}
+
+impl PendingImageRecord {
+    pub(crate) fn image_element(&self) -> ImageElement<'_> {
+        ImageElement {
+            element: element_node_cell(&self.element),
+            shown_by: self.shown_by,
+        }
+    }
 }
 
 /// An element whose first owned text nodes were painted, and the union of the client rects of those.
@@ -62,21 +76,26 @@ pub(crate) struct PaintedTextNode {
 }
 
 /// The paint timing state of a document.
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 pub(crate) struct DocumentPaintTimingState {
     /// NB: The state lives with the realm of the document's Window, which a new document can take over.
+    #[snapshot(made_again = "with the document")]
     document: WeakCppDocument,
     /// https://w3c.github.io/paint-timing/#set-of-previously-reported-paints
     /// Each Document has a set of previously reported paints, which is an ordered set of strings, initially empty.
     /// NB: Only "first-paint" and "first-contentful-paint" are ever appended to it.
+    #[snapshot(made_again = "as the loaded page is painted, and the performance object is refused")]
     reported_first_paint: Cell<bool>,
+    #[snapshot(made_again = "as the loaded page is painted, and the performance object is refused")]
     reported_first_contentful_paint: Cell<bool>,
     /// https://w3c.github.io/paint-timing/#images-pending-rendering
     /// Each Document has an images pending rendering, which is a list of pending image records, initially empty.
+    #[snapshot(waits_for = "an image that is to be painted")]
     images_pending_rendering: GcRefCell<Vec<PendingImageRecord>>,
     /// https://w3c.github.io/largest-contentful-paint/#current-largest-contentful-paint-candidate
     /// A current largest contentful paint candidate, a largest contentful paint candidate or null, initially null.
     #[gc(untraced = "the reference to the element is weak")]
+    #[snapshot(made_again = "as the loaded page is painted, and the performance object is refused")]
     pub(crate) current_largest_contentful_paint_candidate: RefCell<Option<LargestContentfulPaintCandidate>>,
 }
 
@@ -136,6 +155,7 @@ fn window_tracking_painted_images_and_text(vm: &Vm, document: &CppDocument) -> O
 /// https://w3c.github.io/paint-timing/#process-an-image-that-finished-loading
 pub(crate) fn process_an_image_that_finished_loading(
     element: &NodeCell,
+    shown_by: BoxShowingImage,
     url: Utf16String,
     image_data: Option<DecodedImageDataRef>,
 ) {
@@ -165,6 +185,7 @@ pub(crate) fn process_an_image_that_finished_loading(
         .borrow_mut(vm)
         .push(PendingImageRecord {
             element: CppCell::of_node(element),
+            shown_by,
             request: ImageRequestInfo { url, natural_size },
             load_time: now,
         });
@@ -233,10 +254,7 @@ pub(crate) fn mark_paint_timing(vm: &Vm, document: &CppDocument) {
     let records = MarkedVec::new(vm);
     records.extend_from_slice(&state.images_pending_rendering.borrow());
     let records = records.values();
-    let image_elements: Vec<&NodeCell> = records
-        .iter()
-        .map(|record| element_node_cell(&record.element))
-        .collect();
+    let image_elements: Vec<ImageElement<'_>> = records.iter().map(PendingImageRecord::image_element).collect();
     let frame = paint_timing_frame(
         cx,
         document_cell,

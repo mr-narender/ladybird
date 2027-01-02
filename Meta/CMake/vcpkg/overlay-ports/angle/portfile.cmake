@@ -38,9 +38,9 @@ if ("metal" IN_LIST FEATURES)
 endif()
 
 # chromium/8154
-set(ANGLE_COMMIT f55978a48d1c79fb70bea6c60cdf6f20d06ebb8a)
+set(ANGLE_COMMIT a7c669049dfa4981aa817c3132148d7e765645e2)
 set(ANGLE_VERSION 8154)
-set(ANGLE_SHA512 cbce113a8c6387ea10bebe3a6e45e15b0c010dbf5d983745b017f4caac33cb2c521a1fcfaae93e3fcee49e808cb99c3675af23b5c814979ea3e1de9d37849947)
+set(ANGLE_SHA512 7be5b40e9cf36cc655eab1c5f5bab144c63ffb02c7c8b18223ce5481fada2dec253a655e02ede858846e89b28e1d71be0b93bcfff7733b2f181a22b7602c9894)
 set(ANGLE_THIRDPARTY_ZLIB_COMMIT 9f9f52c60a14e8e772fb561029ae0a121fef7609)
 
 vcpkg_from_github(
@@ -53,6 +53,13 @@ vcpkg_from_github(
         001-fix-builder-error.patch
         002-bsd-support.patch
         003-keep-the-gpu-errors-of-contexts-apart.patch
+        004-metal-obscure-dynamic-indices.patch
+        005-metal-obscure-dynamic-indices-on-amd.patch
+        006-metal-obscure-clip-and-cull-distance-indices.patch
+        007-struct-samplers-with-index-side-effects.patch
+        008-struct-samplers-with-a-field-as-the-index.patch
+        009-struct-samplers-with-a-comma-before-the-index.patch
+        010-metal-texture-size-of-a-missing-level.patch
 )
 
 # Generate angle_commit.h

@@ -12,8 +12,8 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, PrimitiveString, Realm, Trace, Value, Vm,
-    is_host_instance_of,
+    CellRoot, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, PrimitiveString, Realm, Trace,
+    Value, Vm, is_host_instance_of,
 };
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
@@ -27,43 +27,17 @@ use crate::bindings::interface::{
 use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task, wait_for_all};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
-use crate::bindings::world::{self, StoredPromise};
+use crate::bindings::world::{self, PromiseSteps, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::clipboard::clipboard_item::{ClipboardItem, Representation};
+use crate::clipboard::system_clipboard::{self, Data};
 use crate::file_api::blob::{AnyBlob, Blob};
 use crate::file_api::file::File;
 
-#[repr(C)]
-struct SystemClipboardRepresentationAbi<'a> {
-    name: ak::Span<'a, u8>,
-    data: ak::Span<'a, u8>,
-}
-
 unsafe extern "C" {
-    /// Calls the steps with the request and the system clipboard data, a Vector<SystemClipboardItem>, once the UI
-    /// process hands it over, or with null if the Window may not read the system clipboard.
-    fn web_clipboard_request_system_clipboard_data(
-        window: *mut c_void,
-        request: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *const c_void),
-    );
-
-    fn web_clipboard_for_each_system_clipboard_item(
-        system_clipboard_data: *const c_void,
-        data: *mut c_void,
-        on_item: unsafe extern "C" fn(*mut c_void),
-        on_representation: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>, ak::Span<'_, u8>),
-    );
-
-    fn web_clipboard_insert_clipboard_item(
-        window: *mut c_void,
-        representations: ak::Span<'_, SystemClipboardRepresentationAbi<'_>>,
-        presentation_style: ak::Span<'_, u8>,
-    );
-
-    /// Whether the embedder lets the associated Document of the Window read the system clipboard, or write it if
+    /// Whether the embedder lets the document read the system clipboard, or write it if
     /// `write`, without the user's activation.
-    fn web_clipboard_access_granted_by_embedder(window: *mut c_void, write: bool) -> bool;
+    fn web_clipboard_access_granted_by_embedder(document: *mut c_void, write: bool) -> bool;
 }
 
 // https://w3c.github.io/clipboard-apis/#system-clipboard-representation
@@ -76,55 +50,36 @@ pub(crate) struct SystemClipboardRepresentation {
 }
 
 // https://w3c.github.io/clipboard-apis/#system-clipboard-item
-#[derive(Clone, Default, Trace)]
+#[derive(Clone, Trace)]
 pub(crate) struct SystemClipboardItem {
     pub(crate) system_clipboard_representations: Vec<SystemClipboardRepresentation>,
 }
 
-unsafe extern "C" fn on_system_clipboard_item(data: *mut c_void) {
-    // SAFETY: The data is the list of the caller.
-    unsafe { &mut *data.cast::<Vec<SystemClipboardItem>>() }.push(SystemClipboardItem::default());
-}
-
-unsafe extern "C" fn on_system_clipboard_representation(
-    data: *mut c_void,
-    name: ak::Span<'_, u8>,
-    representation_data: ak::Span<'_, u8>,
-) {
-    // SAFETY: The data is the list of the caller, and LibWeb lends the name and the data for the call.
-    let data = unsafe { &mut *data.cast::<Vec<SystemClipboardItem>>() };
-    data.last_mut()
-        .expect("LibWeb hands over an item before its representations")
-        .system_clipboard_representations
-        .push(SystemClipboardRepresentation {
-            name: String::from_utf8_lossy(name.as_slice()).into_owned(),
-            data: representation_data.as_slice().to_vec(),
-        });
-}
-
-/// # Safety
-///
-/// `system_clipboard_data` must be null or a live Vector<SystemClipboardItem>.
-unsafe fn system_clipboard_items(system_clipboard_data: *const c_void) -> Option<Vec<SystemClipboardItem>> {
-    if system_clipboard_data.is_null() {
-        return None;
-    }
-    let mut data = Vec::new();
-    // SAFETY: Guaranteed by the caller, and the list outlives the call.
-    unsafe {
-        web_clipboard_for_each_system_clipboard_item(
-            system_clipboard_data,
-            (&raw mut data).cast(),
-            on_system_clipboard_item,
-            on_system_clipboard_representation,
-        );
-    }
-    Some(data)
+/// What scripts may read of the items.
+pub(super) fn items_readable_by_scripts(items: Vec<system_clipboard::Item>) -> Vec<SystemClipboardItem> {
+    let readable = |representation: system_clipboard::Representation| match representation.data {
+        Data::Bytes(data) => Some(SystemClipboardRepresentation {
+            name: String::from_utf8_lossy(representation.name.as_bytes()).into_owned(),
+            data: data.0,
+        }),
+        // AD-HOC: We do not expose file-backed clipboard entries to scripts.
+        Data::File(_) => None,
+    };
+    items
+        .into_iter()
+        .map(|item| SystemClipboardItem {
+            system_clipboard_representations: item
+                .system_clipboard_representations
+                .into_iter()
+                .filter_map(readable)
+                .collect(),
+        })
+        .collect()
 }
 
 fn system_clipboard_data_being_pasted(window: &CppWindow) -> Option<Vec<SystemClipboardItem>> {
-    // SAFETY: The window holds null or the data that it is pasting, which is live meanwhile.
-    unsafe { system_clipboard_items(window.state().system_clipboard_data_being_pasted()) }
+    let data = window.state().system_clipboard_data_being_pasted();
+    data.map(|data| data.to_vec())
 }
 
 pub(crate) fn string_to_code_points(string: &Utf16String) -> Vec<char> {
@@ -234,7 +189,7 @@ fn write_blobs_and_option_to_clipboard(window: &CppWindow, items: &[AnyBlob], pr
         });
     }
 
-    insert_system_clipboard_item(window, &representations, presentation_style);
+    insert_system_clipboard_item(window, representations, presentation_style);
 
     // FIXME: 3. Write web custom formats given webCustomFormats.
 }
@@ -242,24 +197,16 @@ fn write_blobs_and_option_to_clipboard(window: &CppWindow, items: &[AnyBlob], pr
 /// Has the system clipboard hold the representations, as its one item.
 pub(super) fn insert_system_clipboard_item(
     window: &CppWindow,
-    representations: &[SystemClipboardRepresentation],
+    representations: Vec<SystemClipboardRepresentation>,
     presentation_style: &str,
 ) {
-    let representations: Vec<SystemClipboardRepresentationAbi<'_>> = representations
-        .iter()
-        .map(|representation| SystemClipboardRepresentationAbi {
-            name: ak::Span::new(representation.name.as_bytes()),
-            data: ak::Span::new(&representation.data),
-        })
+    let representations = representations
+        .into_iter()
+        .map(|representation| system_clipboard::Representation::of_bytes(&representation.name, representation.data))
         .collect();
-    // SAFETY: The Window is live, and the representations and the presentation style are lent for the call.
-    unsafe {
-        web_clipboard_insert_clipboard_item(
-            window.as_ptr(),
-            ak::Span::new(&representations),
-            ak::Span::new(presentation_style.as_bytes()),
-        );
-    }
+    let writing_document_id = window.associated_document().cross_process_id();
+    let client = window.page_client();
+    client.did_insert_clipboard_item(representations, presentation_style, Some(writing_document_id));
 }
 
 // AD-HOC: Besides true and false, checking the clipboard read permission can allow reading only data that the reader's
@@ -285,8 +232,8 @@ fn check_clipboard_read_permission(realm: Gc<Realm>, is_running_from_paste: bool
 
     // INTEROP: A document that the embedder grants clipboard access, as other browsers grant the pages of an extension
     //          with the permission to read the clipboard, reads it with no gesture and no "Paste" element.
-    // SAFETY: The Window is live.
-    if unsafe { web_clipboard_access_granted_by_embedder(window.as_ptr(), false) } {
+    // SAFETY: The document is live.
+    if unsafe { web_clipboard_access_granted_by_embedder(window.associated_document().as_ptr(), false) } {
         return ClipboardReadPermission::Granted;
     }
 
@@ -327,8 +274,8 @@ fn check_clipboard_write_permission(realm: Gc<Realm>) -> bool {
 
     // INTEROP: A document that the embedder grants clipboard access, as other browsers grant the pages of an extension
     //          with the permission to write the clipboard, writes it with no gesture.
-    // SAFETY: The Window is live.
-    if unsafe { web_clipboard_access_granted_by_embedder(window.as_ptr(), true) } {
+    // SAFETY: The document is live.
+    if unsafe { web_clipboard_access_granted_by_embedder(window.associated_document().as_ptr(), true) } {
         return true;
     }
 
@@ -458,12 +405,10 @@ impl Wrappable for Clipboard {
 
 impl Clipboard {
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>) -> Ref<Clipboard> {
-        let clipboard = allocate(vm, |_| Clipboard {
+        allocate(vm, |_| Clipboard {
             event_target: CppEventTarget::new(),
             realm,
-        });
-        clipboard.event_target.set_owner(clipboard);
-        clipboard
+        })
     }
 
     // https://w3c.github.io/clipboard-apis/#dom-clipboard-read
@@ -675,51 +620,43 @@ impl Clipboard {
     }
 }
 
+/// Runs the steps with the request and the system clipboard data, once the Browser hands it over, or with None if the
+/// page may not read it.
 fn request_system_clipboard_data<T: EmbedderValue>(
     realm: Gc<Realm>,
     request: Gc<EmbedderCell<T>>,
-    steps: unsafe extern "C" fn(*mut c_void, *const c_void),
+    steps: impl FnOnce(&Vm, Gc<EmbedderCell<T>>, Option<Vec<SystemClipboardItem>>) + 'static,
 ) {
     let window = relevant_window(realm);
-    // SAFETY: The Window and the request are live.
-    unsafe { web_clipboard_request_system_clipboard_data(window.as_ptr(), request.as_ptr().cast(), steps) };
+    let request = CellRoot::new(request);
+    let reading_document_id = window.associated_document().cross_process_id();
+    window
+        .page_client()
+        .request_clipboard_entries(reading_document_id, move |items| {
+            steps(
+                Vm::of_this_thread(),
+                request.cell(),
+                items.map(items_readable_by_scripts),
+            );
+        });
 }
 
-/// # Safety
-///
-/// The pointers must be a live request of the type and a live Vector<SystemClipboardItem>.
-unsafe fn requested_data_arguments<'a, T: EmbedderValue>(
-    request: *mut c_void,
-    system_clipboard_data: *const c_void,
-) -> (&'a Vm, Gc<EmbedderCell<T>>, Option<Vec<SystemClipboardItem>>) {
-    // SAFETY: The caller passes live pointers or a null list.
-    unsafe {
-        (
-            crate::bindings::cpp_cell::vm_of_cell(request),
-            Gc::from_non_null(NonNull::new(request.cast()).expect("LibWeb passes the request")),
-            system_clipboard_items(system_clipboard_data),
-        )
+fn read_with_requested_data(vm: &Vm, request: Gc<EmbedderCell<ReadRequest>>, data: Option<Vec<SystemClipboardItem>>) {
+    match data {
+        Some(data) => read_steps_with_data(vm, request, data),
+        None => queue_a_permission_denial(vm, request.realm, request.promise, READING_IS_NOT_ALLOWED),
     }
 }
 
-unsafe extern "C" fn read_with_requested_data(request: *mut c_void, data: *const c_void) {
-    // SAFETY: LibWeb passes the request that read() made and the data.
-    let (vm, request, data) = unsafe { requested_data_arguments::<ReadRequest>(request, data) };
-    let Some(data) = data else {
-        queue_a_permission_denial(vm, request.realm, request.promise, READING_IS_NOT_ALLOWED);
-        return;
-    };
-    read_steps_with_data(vm, request, data);
-}
-
-unsafe extern "C" fn read_text_with_requested_data(request: *mut c_void, data: *const c_void) {
-    // SAFETY: LibWeb passes the request that readText() made and the data.
-    let (vm, request, data) = unsafe { requested_data_arguments::<ReadTextRequest>(request, data) };
-    let Some(data) = data else {
-        queue_a_permission_denial(vm, request.realm, request.promise, READING_IS_NOT_ALLOWED);
-        return;
-    };
-    read_text_steps_with_data(vm, request, data);
+fn read_text_with_requested_data(
+    vm: &Vm,
+    request: Gc<EmbedderCell<ReadTextRequest>>,
+    data: Option<Vec<SystemClipboardItem>>,
+) {
+    match data {
+        Some(data) => read_text_steps_with_data(vm, request, data),
+        None => queue_a_permission_denial(vm, request.realm, request.promise, READING_IS_NOT_ALLOWED),
+    }
 }
 
 // NB: The steps of read() after step 3 run once the system clipboard data is in hand.
@@ -937,59 +874,11 @@ fn write_task(vm: &Vm, data: Gc<EmbedderCell<WriteData>>, item_index: usize) {
             // 2. React to representationDataPromise:
             let reaction = representation_data_promise.react(
                 vm,
-                (item_list, clipboard_item, index),
-                // 1. If representationDataPromise was fulfilled with value v, then:
-                Some(|cx, (item_list, clipboard_item, index), value| {
-                    let vm = cx.vm();
-
-                    // 1. If v is a DOMString, then follow the below steps:
-                    if value.raw().is_string() {
-                        // 1. Let dataAsBytes be the result of UTF-8 encoding v.
-                        let data_as_bytes =
-                            String::from_utf16_lossy(&value.raw().as_string().utf16_string().to_utf16()).into_bytes();
-
-                        // 2. Let blobData be a Blob created using dataAsBytes with its type set to representation’s MIME type.
-                        let mime_type = clipboard_item
-                            .representations(vm)
-                            .get(index)
-                            .expect("the representation exists")
-                            .mime_type;
-                        let blob_data = allocate(vm, |_| Blob::new(data_as_bytes, mime_type));
-
-                        // 3. Add blobData to itemList.
-                        item_list.blobs.borrow_mut(vm)[index] = Some(AnyBlob::Blob(blob_data));
-                    }
-                    // 2. If v is a Blob, then add v to itemList.
-                    else if value.raw().is_object()
-                        && let Some(blob) = clipboard_item_data_blob(value.raw())
-                    {
-                        item_list.blobs.borrow_mut(vm)[index] = Some(blob);
-                    }
-
-                    Ok(world::Value::UNDEFINED)
-                }),
-                // 2. If representationDataPromise was rejected, then:
-                Some(|cx, (item_list, _, _), reason| {
-                    let vm = cx.vm();
-                    let message = reason.raw().to_utf16_string_without_side_effects();
-                    with_temporary_execution_context(item_list.realm, || {
-                        // 1. Reject p with "NotAllowedError" DOMException in realm.
-                        item_list.promise.reject_with_exception(
-                            vm,
-                            Exception::dom(
-                                "NotAllowedError",
-                                &format!(
-                                    "Writing to the clipboard failed: {}",
-                                    String::from_utf16_lossy(&message.to_utf16())
-                                ),
-                            ),
-                        );
-                    });
-
-                    // 2. Abort these steps.
-                    // NB: The steps below only run once every reaction is fulfilled.
-                    Err(Exception::type_error("Writing to the clipboard failed"))
-                }),
+                AddRepresentationToItemList {
+                    item_list,
+                    clipboard_item,
+                    index,
+                },
             );
             reactions.push(reaction.raw());
         }
@@ -1055,4 +944,74 @@ fn write_task(vm: &Vm, data: Gc<EmbedderCell<WriteData>>, item_index: usize) {
 
     // 5. Resolve p.
     promise.resolve(vm, world::Value::UNDEFINED);
+}
+
+/// When representationDataPromise settles in write(), https://w3c.github.io/clipboard-apis/#dom-clipboard-write
+#[derive(Clone, Copy, Trace)]
+struct AddRepresentationToItemList {
+    item_list: Gc<EmbedderCell<ItemList>>,
+    clipboard_item: Ref<ClipboardItem>,
+    index: usize,
+}
+
+impl PromiseSteps for AddRepresentationToItemList {
+    // 1. If representationDataPromise was fulfilled with value v, then:
+    fn fulfilled<'p>(self, cx: &BrandedCallContext<'p>, value: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self {
+            item_list,
+            clipboard_item,
+            index,
+        } = self;
+        let vm = cx.vm();
+
+        // 1. If v is a DOMString, then follow the below steps:
+        if value.raw().is_string() {
+            // 1. Let dataAsBytes be the result of UTF-8 encoding v.
+            let data_as_bytes =
+                String::from_utf16_lossy(&value.raw().as_string().utf16_string().to_utf16()).into_bytes();
+
+            // 2. Let blobData be a Blob created using dataAsBytes with its type set to representation’s MIME type.
+            let mime_type = clipboard_item
+                .representations(vm)
+                .get(index)
+                .expect("the representation exists")
+                .mime_type;
+            let blob_data = allocate(vm, |_| Blob::new(data_as_bytes, mime_type));
+
+            // 3. Add blobData to itemList.
+            item_list.blobs.borrow_mut(vm)[index] = Some(AnyBlob::Blob(blob_data));
+        }
+        // 2. If v is a Blob, then add v to itemList.
+        else if value.raw().is_object()
+            && let Some(blob) = clipboard_item_data_blob(value.raw())
+        {
+            item_list.blobs.borrow_mut(vm)[index] = Some(blob);
+        }
+
+        Ok(world::Value::UNDEFINED)
+    }
+
+    // 2. If representationDataPromise was rejected, then:
+    fn rejected<'p>(self, cx: &BrandedCallContext<'p>, reason: world::Value<'p>) -> WebIdlResult<world::Value<'p>> {
+        let Self { item_list, .. } = self;
+        let vm = cx.vm();
+        let message = reason.raw().to_utf16_string_without_side_effects();
+        with_temporary_execution_context(item_list.realm, || {
+            // 1. Reject p with "NotAllowedError" DOMException in realm.
+            item_list.promise.reject_with_exception(
+                vm,
+                Exception::dom(
+                    "NotAllowedError",
+                    &format!(
+                        "Writing to the clipboard failed: {}",
+                        String::from_utf16_lossy(&message.to_utf16())
+                    ),
+                ),
+            );
+        });
+
+        // 2. Abort these steps.
+        // NB: The steps below only run once every reaction is fulfilled.
+        Err(Exception::type_error("Writing to the clipboard failed"))
+    }
 }

@@ -33,7 +33,7 @@ use crate::ipc_types::{
     Requests_NetworkError, URL_URL, request_client, request_server_control_client,
 };
 use crate::request::{
-    WebRequestDecision, curl_code_to_network_error, port_or_default, to_wire_cookie, url_without_credentials,
+    ProxyCandidate, WebRequestDecision, curl_code_to_network_error, port_or_default, url_without_credentials,
 };
 use crate::server::{FinishingWebSocketReservation, Server, Transfer, WebSocketSite};
 use crate::socket::{Socket, WatchedSocket};
@@ -102,6 +102,8 @@ pub struct OpenParameters {
     /// The page that the connection's bytes are attributed to in the performance monitor.
     pub originating_page_id: u64,
     pub proxy: Option<Proxy>,
+    /// What an extension chose, which `proxy` then is of.
+    pub chosen_proxy: Option<ProxyCandidate>,
     /// The CURLOPT_RESOLVE entry for the URL's host, unless a proxy resolves it.
     pub resolve_entry: Option<String>,
     /// Present if the opening handshake carries the user's cookies, and the server's answer may then set some.
@@ -170,6 +172,7 @@ impl WebSocket {
             headers,
             originating_page_id,
             proxy,
+            chosen_proxy,
             resolve_entry,
             cookie_context,
             web_request,
@@ -259,6 +262,9 @@ impl WebSocket {
             CURLOPT_PROXY,
             &proxy.as_ref().map(Proxy::to_curl_url).unwrap_or_default(),
         );
+        if let Some(chosen_proxy) = &chosen_proxy {
+            chosen_proxy.apply_authorization_to(&easy);
+        }
 
         if let Some(certificate_path) = &server.options.certificate_path {
             tls::trust_root_certificates_in(&easy, certificate_path);
@@ -580,7 +586,7 @@ impl WebSocket {
                 let value = std::str::from_utf8(value).ok()?;
                 parse_cookie(&context.path, value.trim_matches([' ', '\t']))
             })
-            .map(to_wire_cookie)
+            .map(Into::into)
             .collect();
         if cookies.is_empty() || !self.server.has_control_connection() {
             return None;

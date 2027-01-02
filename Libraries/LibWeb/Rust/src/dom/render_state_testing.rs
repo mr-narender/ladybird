@@ -13,24 +13,30 @@ use crate::css::css_enums::overflow;
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
 use crate::css::rule::{NativeRuleList, NativeRuleType};
 use crate::css::serialize::TextSink;
+use crate::css::style::document_style;
 use crate::css::style::engine_calls::{self, with_engine};
 use crate::css::style::fast_hash::FastMap;
 use crate::css::style::memory_report::{MemoryOwner, MemoryReport};
 use crate::css::style::non_author_sheets::{NonAuthorOrigin, non_author_sheets};
+use crate::css::style::reaction_application;
 use crate::css::style::records_dump::StyleRecordsDump;
 use crate::css::style::scope_sheets::{FfiScopeSheets, for_each_sheet};
 use crate::css::style::style_nodes::node_for_style_node;
 use crate::css::style::style_update::{self, StyleUpdateStatistics};
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style_sheet::NativeStyleSheet;
-use crate::dom::cssom_view::{forced_read, host_of, layout_node, viewport_and_page_facts};
-use crate::dom::document::UpdateLayoutReason;
+use crate::dom::cssom_view::{forced_read, host_of, layout_node, page_scales};
+use crate::dom::document::{UpdateLayoutReason, begin_layout_read, inclusive_descendant_navigables};
+use crate::dom::document_highlights::update_highlight_states_if_needed;
 use crate::dom::element::Element;
+use crate::dom::inspector_overlays::{InspectorOverlayKind, put_highlight, remove_overlays};
 use crate::dom::node::NodeCell;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::tree::for_each_shadow_including_descendant;
 use crate::heap_size::HeapSizer;
+use crate::html::navigable::{LocalNavigableRef, rooted_navigable};
+use crate::html::navigable_container::node_navigable;
 use crate::layout::node_data::{GENERATED_FOR_AFTER, GENERATED_FOR_BEFORE, GENERATED_FOR_MARKER};
 use crate::layout::row_reads::{RowIdentities, RowSnapshot};
 use crate::painting::display_list::dump::compositor_animations;
@@ -89,19 +95,19 @@ pub fn request_full_layout_tree_update(cx: impl OnMainThread, document: &NodeCel
 
 /// Brings the layout of the document of `node` up to date.
 pub fn update_layout(cx: impl OnMainThread, node: &NodeCell) {
-    let (mut main_thread, node) = crate::dom::bindings::main_thread_and_node(cx, node);
+    let (mut main_thread, node) = crate::dom::bindings::may_run_script_and_node(cx, node);
     crate::dom::document::update_layout(&mut main_thread, node.document(), UpdateLayoutReason::Debugging);
 }
 
 /// The dump of the layout tree of `node` as it is, or none where it has no layout node.
 pub fn dump_layout_tree(cx: impl OnMainThread, node: &NodeCell) -> Option<ak::Utf16String> {
     let (mut main_thread, node) = crate::dom::bindings::main_thread_and_node(cx, node);
-    layout_tree_dump(&mut main_thread, node, false)
+    layout_tree_dump(&mut main_thread, node)
 }
 
 /// The used value of 'overflow-x' of the viewport of `document`, once its layout is up to date.
 pub fn viewport_overflow_x(cx: impl OnMainThread, document: &NodeCell) -> &'static str {
-    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let (mut main_thread, document) = crate::dom::bindings::may_run_script_and_node(cx, document);
     crate::dom::document::update_layout(&mut main_thread, document, UpdateLayoutReason::Debugging);
     let host = document
         .document_core()
@@ -125,6 +131,54 @@ pub fn viewport_overflow_x(cx: impl OnMainThread, document: &NodeCell) -> &'stat
     }
 }
 
+/// The color scheme of the canvas of `document`, whose page prefers `preferred`, once its layout is up to date.
+pub fn canvas_color_scheme(cx: impl OnMainThread, document: &NodeCell, preferred: u8) -> &'static str {
+    update_layout(cx, document);
+    let (_, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let (_, read) = begin_layout_read(document);
+    match document_style::canvas_color_scheme(document, read, preferred) {
+        document_style::DARK => "dark",
+        document_style::LIGHT => "light",
+        _ => "auto",
+    }
+}
+
+/// The local root of the navigable of `document`, once the highlights of `document` are up to date.
+fn local_root_with_current_highlights(cx: impl OnMainThread, document: &NodeCell) -> Option<LocalNavigableRef> {
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let (_, read) = begin_layout_read(document);
+    update_highlight_states_if_needed(&mut main_thread, document, read);
+    Some(node_navigable(document)?.local_root())
+}
+
+/// Whether the frame that shows `document` is to be painted again.
+pub fn needs_repaint(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    local_root_with_current_highlights(cx, document).is_some_and(LocalNavigableRef::needs_repaint)
+}
+
+/// Whether the frame that shows `document` is to record its display list again.
+pub fn needs_display_list_record(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    local_root_with_current_highlights(cx, document).is_some_and(LocalNavigableRef::needs_to_record_display_list)
+}
+
+/// Highlights `node` as the inspector does, or nothing of `document`.
+pub fn set_highlighted_node(cx: impl OnMainThread, document: &NodeCell, node: Option<&NodeCell>) {
+    let (mut main_thread, target) = crate::dom::bindings::main_thread_and_node(cx, node.unwrap_or(document));
+    if node.is_some() {
+        put_highlight(&mut main_thread, target, None);
+    } else {
+        remove_overlays(&mut main_thread, target, InspectorOverlayKind::Highlight, 0);
+    }
+}
+
+/// Has the next frame build the visual contexts of `document` anew, if it has a committed box of its viewport.
+pub fn rebuild_visual_contexts(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    if document.cpp_flags().is_rendered() {
+        reaction_application::rebuild_visual_contexts(&mut main_thread, document);
+    }
+}
+
 /// Brings the layout of `document` and then its paint and hit testing properties up to date.
 pub fn update_visual_contexts(cx: impl OnMainThread, document: &NodeCell) {
     update_layout(cx, document);
@@ -136,7 +190,7 @@ pub fn update_visual_contexts(cx: impl OnMainThread, document: &NodeCell) {
 /// The device pixels per CSS pixel of the page of `document`.
 fn device_pixels_per_css_pixel(cx: impl OnMainThread, document: &NodeCell) -> f64 {
     let (_, document) = crate::dom::bindings::main_thread_and_node(cx, document);
-    viewport_and_page_facts(document).device_pixels_per_css_pixel
+    page_scales(document).device_pixels_per_css_pixel
 }
 
 /// The device pixel at the position in CSS pixels, as the input of a page of `document` names it.
@@ -313,14 +367,6 @@ pub fn release_held_frame(_: impl OnMainThread) {
 pub fn inject_pointer_left(cx: impl OnMainThread, document: &NodeCell, frame_time_nanoseconds: i64) {
     with_host(cx, document, |host| {
         render_state::inject_pointer_left_for_testing(host, frame_time_nanoseconds);
-    });
-}
-
-/// Hands the clock lanes of `document` that the pointer rests where the compositor's animations move what is under it,
-/// and ticks them at `frame_time_nanoseconds`.
-pub fn inject_pointer_rest(cx: impl OnMainThread, document: &NodeCell, frame_time_nanoseconds: i64) {
-    with_host(cx, document, |host| {
-        render_state::inject_pointer_rest_for_testing(host, frame_time_nanoseconds);
     });
 }
 
@@ -773,15 +819,20 @@ pub fn style_memory(cx: impl OnMainThread, document: &NodeCell) -> StyleMemory {
     }
 }
 
-/// The bytes the style engines of `documents` hold on the heap, counting what they share once.
-pub fn style_memory_of_documents<'a>(
-    cx: impl OnMainThread,
-    documents: impl IntoIterator<Item = &'a NodeCell>,
-) -> usize {
+/// The bytes that the style engines of `document` and the documents its frames show hold on the heap, counting what
+/// they share once.
+pub fn style_memory_of_frames(cx: impl OnMainThread, document: &NodeCell) -> usize {
+    let (_, document) = crate::dom::bindings::main_thread_and_node(cx, document);
     let mut sizer = HeapSizer::default();
     let mut bytes = 0;
-    for document in documents {
-        bytes += with_host(cx, document, |host| {
+    for navigable in inclusive_descendant_navigables(document) {
+        let Some(document) = rooted_navigable(&navigable)
+            .as_local()
+            .and_then(LocalNavigableRef::active_document)
+        else {
+            continue;
+        };
+        bytes += with_host(cx, document.cell(), |host| {
             let read = host.begun_read_of_script_call(forced_read());
             let mut report = engine_calls::memory_report(host, read, std::mem::take(&mut sizer));
             sizer = std::mem::take(&mut report.sizer);
@@ -799,7 +850,7 @@ pub fn style_engine_counters(cx: impl OnMainThread, document: &NodeCell) -> Vec<
 }
 
 pub fn update_style(cx: impl OnMainThread, document: &NodeCell) {
-    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let (mut main_thread, document) = crate::dom::bindings::may_run_script_and_node(cx, document);
     style_update::update_style(&mut main_thread, document);
 }
 

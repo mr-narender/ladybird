@@ -31,6 +31,14 @@ MAXIMUM_REPORTED_DIFFS = 5
 MAXIMUM_REPORTED_DIFF_LINES = 10
 MAXIMUM_REPORTED_LINE_LENGTH = 200
 UNREADABLE_RESULTS = "No results.js that can be read"
+# test-web runs the tests in these directories only with the option.
+WEB_TEST_OPTIONS = {
+    "Text/input/WebExtensions/": "--run-extension-tests",
+}
+# Programs beside test-web run the tests in these directories.
+WEB_TEST_PROGRAMS = {
+    "PageSnapshots/": "test-page-snapshots",
+}
 MEMORY_POLL_INTERVAL_SECONDS = 0.25
 PROCESS_TERMINATION_TIMEOUT_SECONDS = 5
 SUITE_LIST_TIMEOUT_SECONDS = 60
@@ -193,15 +201,37 @@ def parse_dry_run_output(output):
     return tests
 
 
+def web_test_binary(args, test):
+    for directory, program in WEB_TEST_PROGRAMS.items():
+        if test.startswith(directory):
+            return args.test_web_binary.with_stem(program)
+    return args.test_web_binary
+
+
+# Returns the programs beside test-web that have tests in the directories of the paths.
+def find_other_web_test_binaries(args, web_paths):
+    paths = [normalize_requested_test_path(args.source_dir, path) for path in web_paths]
+    return [
+        web_test_binary(args, directory)
+        for directory in WEB_TEST_PROGRAMS
+        if any(not path or f"{path}/".startswith(directory) for path in paths)
+    ]
+
+
 def dry_run_web_tests(args, test_root, results_dir, deadline):
-    tests = list_web_tests(args, test_root, results_dir, deadline)
-    extensions = results_dir.with_name(results_dir.name + "-extensions")
-    return tests | list_web_tests(args, test_root, extensions, deadline, "--run-extension-tests")
+    tests = list_web_tests(args, args.test_web_binary, test_root, results_dir, deadline)
+    for option in WEB_TEST_OPTIONS.values():
+        option_results_dir = results_dir.with_name(results_dir.name + option)
+        tests |= list_web_tests(args, args.test_web_binary, test_root, option_results_dir, deadline, option)
+    for binary in args.other_web_test_binaries:
+        binary_results_dir = results_dir.with_name(f"{results_dir.name}-{binary.stem}")
+        tests |= list_web_tests(args, binary, test_root, binary_results_dir, deadline)
+    return tests
 
 
-def list_web_tests(args, test_root, results_dir, deadline, *options):
+def list_web_tests(args, binary, test_root, results_dir, deadline, *options):
     command = [
-        str(args.test_web_binary),
+        str(binary),
         *options,
         "--dry-run",
         "--test-path",
@@ -223,7 +253,7 @@ def list_web_tests(args, test_root, results_dir, deadline, *options):
     if completed.returncode != 0:
         log(completed.stdout)
         log(completed.stderr)
-        raise RuntimeError(f"test-web --dry-run failed for {test_root} (exit {completed.returncode})")
+        raise RuntimeError(f"{binary.stem} --dry-run failed for {test_root} (exit {completed.returncode})")
     return parse_dry_run_output(completed.stdout)
 
 
@@ -473,8 +503,9 @@ class WebTest:
 
     def run(self, level, deadline):
         results_dir = self.results_root / f"j{level}"
+        binary = web_test_binary(self.args, self.name)
         command = [
-            str(self.args.test_web_binary),
+            str(binary),
             "--test-path",
             str(self.args.source_dir / WEB_TEST_ROOT_RELATIVE),
             "--filter",
@@ -490,8 +521,7 @@ class WebTest:
             "--results-dir",
             str(results_dir),
         ]
-        if self.name.startswith("Text/input/WebExtensions/"):
-            command.append("--run-extension-tests")
+        command += [option for directory, option in WEB_TEST_OPTIONS.items() if self.name.startswith(directory)]
 
         remaining = None if deadline is None else deadline - time.monotonic()
         if remaining is not None and remaining <= 0:
@@ -562,7 +592,7 @@ class WebTest:
                 description += (status or "").splitlines()
             self.keep_results(level, results_dir, description)
         elif process.returncode != 0 and all(entry.get("result") == "Skipped" for entry in results.get("tests", [])):
-            description = [f"test-web exited with status {process.returncode}, although no run failed"]
+            description = [f"{binary.stem} exited with status {process.returncode}, although no run failed"]
             self.keep_results(level, results_dir, description)
         return LevelResult(
             level=level, repeat=self.repeat, runs=runs, failures=len(failed_entries), timed_out=timed_out
@@ -1126,8 +1156,13 @@ def main(argv):
                 log(f"  No suite is named after {os.path.relpath(source, args.source_dir)}.")
 
         web_tests = []
-        if web_paths and not args.test_web_binary.exists():
-            log(f"Error: test-web binary not found at {args.test_web_binary}")
+        args.other_web_test_binaries = find_other_web_test_binaries(args, web_paths)
+        missing_binaries = [
+            binary for binary in (args.test_web_binary, *args.other_web_test_binaries) if not binary.exists()
+        ]
+        if web_paths and missing_binaries:
+            for binary in missing_binaries:
+                log(f"Error: {binary.stem} binary not found at {binary}")
             discovery_failed = True
         elif web_paths:
             try:

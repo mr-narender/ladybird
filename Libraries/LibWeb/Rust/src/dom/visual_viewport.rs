@@ -14,24 +14,27 @@ use core::ptr::NonNull;
 use libgc_api::Trace;
 use libgfx_rust::{AffineTransform, FloatPoint, FloatRect};
 
-use super::bindings::{OnMainThreadByContract, main_thread_and_node};
+use super::bindings::OnMainThreadByContract;
 use super::cssom_view::{
-    PendingScrollEventType, append_pending_scroll_event_at, forced_read, viewport_and_page_facts, viewport_rect,
+    PendingScrollEventType, append_pending_scroll_event_at, forced_read, page_scales, viewport_rect,
 };
 use super::dispatch;
 use super::document::{
     is_fully_active, update_layout_for_viewport_scroll_offset_of, update_layout_that_sizes_viewport_of,
 };
 use super::event_target::{EventTargetCell, EventTargetMember, EventTargetRef};
-use super::hooks;
 use super::node::NodeCell;
 use super::node_ref::NodeRef;
 use super::trace::WrappableMember;
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels, FfiCssPixelPoint};
+use crate::dom::document::request_frame_for_pending_repaint;
+use crate::html::navigable::LocalNavigableRef;
+use crate::html::navigable_container::node_navigable;
 use crate::painting::ffi::{render_state_has_visual_context_tree, update_visual_viewport_transform};
 use crate::painting::host::FfiVisualContextTreeInputs;
-use crate::painting::paint_changes::render_state_visual_context_request_full_rebuild;
+use crate::painting::paint_changes::visual_context_request_full_rebuild;
 use crate::painting::visual_context::dirty::VisualContextUpdateScope;
+use crate::stage::MayRunScript;
 use crate::stage::{MainThread, OnMainThread};
 
 const MIN_ALLOWED_SCALE: f64 = 1.0;
@@ -56,10 +59,21 @@ pub struct VisualViewportState {
     /// The size of the layout viewport as the resize steps ran last.
     last_viewport_width: Cell<i32>,
     last_viewport_height: Cell<i32>,
+    last_zoom_from_containers: Cell<f64>,
     /// Whether the last sizes above were recorded yet.
     has_last_sizes: Cell<bool>,
     /// Whether this thread changed the scale since the compositor last heard of it.
     scale_is_new_to_compositor: Cell<bool>,
+}
+
+impl libsnapshot_rust::field::AtRest for VisualViewportState {
+    fn is_at_rest(&self) -> bool {
+        let offset = self.offset.get();
+        self.object.get().is_none()
+            && !self.event_target.is_some()
+            && [offset.x, offset.y] == [CssPixels::from_raw(0); 2]
+            && self.scale.get() == 1.0
+    }
 }
 
 impl VisualViewportState {
@@ -77,6 +91,7 @@ impl VisualViewportState {
             last_height: Cell::new(0.0),
             last_viewport_width: Cell::new(0),
             last_viewport_height: Cell::new(0),
+            last_zoom_from_containers: Cell::new(1.0),
             has_last_sizes: Cell::new(false),
             scale_is_new_to_compositor: Cell::new(false),
         }
@@ -113,7 +128,7 @@ pub(crate) fn visual_context_tree_inputs(
 /// The visual viewport of a document that the caller keeps alive.
 /// https://drafts.csswg.org/cssom-view/#visualviewport
 pub struct DocumentVisualViewport {
-    main_thread: MainThread<'static>,
+    main_thread: MayRunScript<'static>,
     document: NodeRef,
 }
 
@@ -122,12 +137,15 @@ pub struct DocumentVisualViewport {
 struct Sizes {
     viewport: (i32, i32),
     visual_viewport: (f64, f64, f64),
+    zoom_from_containers: f64,
 }
 
 impl DocumentVisualViewport {
     pub fn of(cx: impl OnMainThread, document: &NodeCell) -> Self {
-        let (main_thread, document) = main_thread_and_node(cx, document);
-        Self { main_thread, document }
+        Self {
+            main_thread: MayRunScript::of(cx),
+            document: crate::dom::bindings::node(cx, document),
+        }
     }
 
     fn state(&self) -> &VisualViewportState {
@@ -256,16 +274,18 @@ impl DocumentVisualViewport {
     // The compositor zooms and pans the visual viewport too, and hears of every change made to it here.
     fn did_change_offset_or_scale(&mut self) {
         if let Some(host) = self.document.document_core().style_engine_host() {
+            use crate::painting::paint_changes::{self, PaintChange};
+            paint_changes::queue(host, PaintChange::VisualViewportChanged);
             let read = host.begun_read_of_script_call(forced_read());
             if self.document.cpp_flags().is_rendered() && render_state_has_visual_context_tree(host, read) {
-                let device_pixels_per_css_pixel = viewport_and_page_facts(self.document).device_pixels_per_css_pixel;
+                let device_pixels_per_css_pixel = page_scales(self.document).device_pixels_per_css_pixel;
                 let inputs = visual_context_tree_inputs(self.document, device_pixels_per_css_pixel, false);
                 update_visual_viewport_transform(host, read, inputs);
             } else {
-                render_state_visual_context_request_full_rebuild(host, VisualContextUpdateScope::FreshTree);
+                visual_context_request_full_rebuild(host, VisualContextUpdateScope::FreshTree);
             }
         }
-        hooks::request_frame_for_pending_repaint(&mut self.main_thread, self.document);
+        request_frame_for_pending_repaint(self.document);
     }
 
     fn append_pending_scroll_event(&mut self, event_type: PendingScrollEventType) {
@@ -366,6 +386,7 @@ impl DocumentVisualViewport {
                 viewport.width.to_double() / scale,
                 viewport.height.to_double() / scale,
             ),
+            zoom_from_containers: node_navigable(self.document).map_or(1.0, LocalNavigableRef::zoom_from_containers),
         }
     }
 
@@ -375,6 +396,7 @@ impl DocumentVisualViewport {
         state.has_last_sizes.get().then(|| Sizes {
             viewport: (state.last_viewport_width.get(), state.last_viewport_height.get()),
             visual_viewport: (state.last_scale.get(), state.last_width.get(), state.last_height.get()),
+            zoom_from_containers: state.last_zoom_from_containers.get(),
         })
     }
 
@@ -386,6 +408,7 @@ impl DocumentVisualViewport {
         state.last_scale.set(scale);
         state.last_width.set(width);
         state.last_height.set(height);
+        state.last_zoom_from_containers.set(sizes.zoom_from_containers);
         state.has_last_sizes.set(true);
     }
 
@@ -403,7 +426,9 @@ impl DocumentVisualViewport {
         let Some(last_sizes) = last_sizes else {
             return;
         };
-        if last_sizes.viewport != sizes.viewport
+        // INTEROP: A change of the zoom of an iframe resizes its document in other engines, even where the size in CSS
+        //          pixels stays.
+        if (last_sizes.viewport != sizes.viewport || last_sizes.zoom_from_containers != sizes.zoom_from_containers)
             && let Some(window) = self.document.window()
         {
             dispatch::fire_an_event_at(&mut self.main_thread, window, dispatch::RESIZE, 0);

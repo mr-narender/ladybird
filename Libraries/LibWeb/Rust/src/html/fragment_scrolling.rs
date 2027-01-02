@@ -15,23 +15,26 @@
 
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
+use libsnapshot_rust::SnapshotInParts;
 use std::rc::Rc;
 
 use ak::Utf16View;
 use libgc_api::{Trace, Visitor};
 use liburl_rust::origin::Origin;
 
+use crate::css::css_pixels::CssPixelPoint;
 use crate::css::state_invalidation::invalidate_after_pseudo_class_state_change;
 use crate::css::style::input_types::StateFact;
-use crate::css::style::reaction_application::{DisplayListInvalidation, set_needs_to_record_display_list};
+use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
 use crate::dom::bindings;
-use crate::dom::cssom_view::{snap_align_positions, update_layout_for_scroll_into_view, viewport_and_page_facts};
+use crate::dom::cssom_view::{
+    scroll_to_the_beginning_of_the_document, snap_align_positions, update_layout_for_scroll_into_view,
+};
 use crate::dom::dispatch::{EVENT_INIT_BUBBLES, fire_an_event};
 use crate::dom::document::{UpdateLayoutReason, is_fully_active, update_layout};
 use crate::dom::element::as_element;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::find_in_page::FoundRange;
-use crate::dom::hooks;
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::layout_invalidation::set_needs_repaint;
 use crate::dom::node::NodeCell;
@@ -51,7 +54,7 @@ use crate::html::details::is_slotted_into_second_slot;
 use crate::html::event_loop::task::{TaskSource, queue_a_global_task};
 use crate::html::focus::{FocusTrigger, RequestedFocusVisibility, ScrollIntoViewOnFocus, run_focusing_steps};
 use crate::html::html_element::set_attribute_value;
-use crate::html::navigable::UserNavigationInvolvement;
+use crate::html::navigable::{LocalNavigableRef, UserNavigationInvolvement};
 use crate::html::navigable_container::{is_top_level_document, node_navigable};
 use crate::html::presentational_hints::{attribute, attribute_in_no_namespace, has_attribute};
 use crate::html::scroll_into_view::{
@@ -59,11 +62,11 @@ use crate::html::scroll_into_view::{
 };
 use crate::html::text_directive::{TextDirective, invoke_text_directives, parse_the_fragment_directive};
 use crate::html::the_end;
+use crate::stage::MayRunScript;
 use crate::stage::{MainThread, OnMainThread};
 
 unsafe extern "C" {
-    /// https://drafts.csswg.org/cssom-view-1/#scroll-to-the-beginning-of-the-document
-    fn web_dom_document_scroll_to_the_beginning(document: RawNodeRef);
+    // None of these runs script, or updates style or layout.
     /// https://wicg.github.io/scroll-to-text-fragment/#urls-in-ua-features
     fn web_dom_document_update_text_fragment_indication_visibility(document: RawNodeRef, visible: bool);
     fn web_dom_document_browsing_context_group_has_multiple_contexts(document: RawNodeRef) -> bool;
@@ -72,24 +75,30 @@ unsafe extern "C" {
 const BEFOREMATCH: usize = ak::fly_string_raw!("beforematch");
 
 /// What a document keeps of its fragment besides its target element.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 struct DocumentFragment {
     /// https://wicg.github.io/scroll-to-text-fragment/#document-pending-text-directives
+    #[snapshot(waits_for = "a text that the URL leads to")]
     pending_text_directives: RefCell<Option<Rc<[TextDirective]>>>,
     /// The ranges that the text directives last indicated.
+    #[snapshot(refused = "a text that the URL leads to")]
     text_fragment_ranges: RefCell<Vec<RangeMember>>,
+    #[snapshot(made_again = "by the navigation")]
     pending_text_directive_scroll_allowed: Cell<bool>,
+    #[snapshot(made_again = "by the parser, which is done")]
     parser_progress_search_is_pending: Cell<bool>,
     /// Each Document has a text directive user activation, which is a boolean, initially false.
     /// https://wicg.github.io/scroll-to-text-fragment/#document-text-directive-user-activation
+    #[snapshot(made_again = "by the navigation")]
     text_directive_user_activation: Cell<bool>,
     /// The element that was scrolled to as the document loaded, and where that left the viewport.
-    element_scrolled_to_while_loading: Cell<Option<(WeakNode, (i32, i32))>>,
+    #[snapshot(made_again = "by the parser, which is done")]
+    element_scrolled_to_while_loading: Cell<Option<(WeakNode, CssPixelPoint)>>,
 }
 
 /// The field of the rare extras of a document that holds its DocumentFragment, once it has one.
-#[derive(Default)]
-pub(crate) struct DocumentFragmentField(OnceCell<Box<DocumentFragment>>);
+#[derive(Default, SnapshotInParts)]
+pub(crate) struct DocumentFragmentField(#[snapshot(in_parts)] OnceCell<Box<DocumentFragment>>);
 
 // SAFETY: Visits the ranges in place, in memory that the document owns, which only the algorithms here grow, write and
 //         free while it lives, never a finalizer or sweep callback.
@@ -169,8 +178,7 @@ fn set_target_element(main_thread: &mut MainThread<'_>, document: NodeRef, eleme
 
     invalidate_after_pseudo_class_state_change(main_thread, StateFact::Target, old_target_element, element);
     document.document_core().set_target_element(element);
-    set_needs_to_record_display_list(main_thread, document, DisplayListInvalidation::PaintCommands);
-    hooks::request_frame_for_pending_repaint(main_thread, document);
+    request_document_repaint(main_thread, document, DisplayListInvalidation::PaintCommands);
 }
 
 fn update_text_fragment_indication_visibility(_: &mut MainThread<'_>, document: NodeRef, visible: bool) {
@@ -310,7 +318,7 @@ pub(super) enum IndicatedPart {
 
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#the-indicated-part-of-the-document
 /// https://wicg.github.io/scroll-to-text-fragment/#invoking-text-directives
-pub(super) fn determine_the_indicated_part(main_thread: &mut MainThread<'_>, document: NodeRef) -> IndicatedPart {
+pub(super) fn determine_the_indicated_part(main_thread: &mut MayRunScript<'_>, document: NodeRef) -> IndicatedPart {
     // For an HTML document document, the following processing model must be followed to determine its indicated part:
 
     // 1. Let text directives be the document's pending text directives.
@@ -417,7 +425,7 @@ fn find_a_potential_indicated_element(
 
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#scroll-to-the-fragment-identifier
 pub(crate) fn scroll_to_the_fragment(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     allow_text_directive_scroll: bool,
 ) {
@@ -426,7 +434,7 @@ pub(crate) fn scroll_to_the_fragment(
 }
 
 fn scroll_to_the_indicated_part(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     indicated_part: &IndicatedPart,
     allow_text_directive_scroll: bool,
@@ -446,8 +454,7 @@ fn scroll_to_the_indicated_part(
             set_target_element(main_thread, document, None);
 
             // 2. Scroll to the beginning of the document for document. [CSSOMVIEW]
-            // SAFETY: The document is live.
-            unsafe { web_dom_document_scroll_to_the_beginning(document) };
+            scroll_to_the_beginning_of_the_document(main_thread, document);
 
             // 3. Return.
             return;
@@ -506,7 +513,7 @@ fn scroll_to_the_indicated_part(
     //    10. Scroll a target into view, with target set to scrollTarget, behavior set to "auto",
     //        block set to blockPosition, and inline set to "nearest".
     if let Some(range) = range {
-        scroll_range_into_view(range.range());
+        scroll_range_into_view(main_thread, range.range());
     } else {
         scroll_element_fragment_into_view(main_thread, target);
         if !is_completely_loaded(document)
@@ -540,7 +547,7 @@ fn scroll_to_the_indicated_part(
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#ancestor-revealing-algorithm
-fn run_the_ancestor_revealing_algorithm(main_thread: &mut MainThread<'_>, target: NodeRef) {
+fn run_the_ancestor_revealing_algorithm(main_thread: &mut MayRunScript<'_>, target: NodeRef) {
     #[derive(PartialEq, Eq)]
     enum RevealType {
         UntilFound,
@@ -647,14 +654,13 @@ pub(crate) fn is_completely_loaded(document: NodeRef) -> bool {
         .has_lifecycle_flag(DocumentLifecycleFlag::IsCompletelyLoaded)
 }
 
-/// Where the viewport of the navigable of `document` is scrolled to, as raw CSS pixels, if it has a navigable.
-fn viewport_scroll_offset(document: NodeRef) -> Option<(i32, i32)> {
-    let facts = viewport_and_page_facts(document);
-    node_navigable(document).map(|_| (facts.viewport_x, facts.viewport_y))
+/// Where the viewport of the navigable of `document` is scrolled to, if it has a navigable.
+fn viewport_scroll_offset(document: NodeRef) -> Option<CssPixelPoint> {
+    node_navigable(document).map(LocalNavigableRef::viewport_scroll_offset)
 }
 
-fn scroll_range_into_view(range: &RangeCell) {
-    (scroll_hooks::hooks().scroll_into_view)(
+fn scroll_range_into_view(main_thread: &mut MayRunScript<'_>, range: &RangeCell) {
+    (scroll_hooks::hooks().scroll_into_view.get(main_thread))(
         ScrollIntoViewTarget::Range(range),
         ScrollIntoViewAlignment::Center,
         ScrollIntoViewAlignment::Nearest,
@@ -664,7 +670,7 @@ fn scroll_range_into_view(range: &RangeCell) {
 
 /// Scrolls an element that a fragment indicates into view with block "start" and inline "nearest", unless its
 /// scroll-snap-align says otherwise.
-fn scroll_element_fragment_into_view(main_thread: &mut MainThread<'_>, element: NodeRef) {
+fn scroll_element_fragment_into_view(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     // https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-area
     // The UA should use the element's scroll snap area to determine which area to bring into view, even when snapping
     // is off or not applied on this element.
@@ -675,6 +681,7 @@ fn scroll_element_fragment_into_view(main_thread: &mut MainThread<'_>, element: 
     update_layout_for_scroll_into_view(main_thread, element);
     let (block, inline) = snap_align_positions(main_thread, element);
     scroll_element_into_view(
+        main_thread,
         element,
         block.unwrap_or(ScrollIntoViewAlignment::Start),
         inline.unwrap_or(ScrollIntoViewAlignment::Nearest),
@@ -684,7 +691,7 @@ fn scroll_element_fragment_into_view(main_thread: &mut MainThread<'_>, element: 
 
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#try-to-scroll-to-the-fragment
 pub(crate) fn try_to_scroll_to_the_fragment(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     allow_text_directive_scroll: bool,
 ) {
@@ -714,7 +721,7 @@ pub(crate) fn try_to_scroll_to_the_fragment(
         if allow_text_directive_scroll {
             update_layout(main_thread, document, UpdateLayoutReason::RangeGetClientRects);
             // SAFETY: The document keeps the range alive.
-            scroll_range_into_view(unsafe { range.as_ref() });
+            scroll_range_into_view(main_thread, unsafe { range.as_ref() });
         }
     } else {
         scroll_to_the_fragment(main_thread, document, allow_text_directive_scroll);
@@ -762,7 +769,7 @@ pub(crate) fn try_to_scroll_to_the_fragment(
 //         again, unless something has scrolled the viewport since.
 /// https://drafts.csswg.org/css-scroll-anchoring/
 pub(super) fn scroll_to_the_element_fragment_again_if_nothing_scrolled_since(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
 ) {
     let Some((element, scroll_offset)) =
@@ -781,7 +788,10 @@ pub(super) fn scroll_to_the_element_fragment_again_if_nothing_scrolled_since(
     }
 }
 
-pub(super) fn schedule_text_fragment_search_after_parser_progress(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(super) fn schedule_text_fragment_search_after_parser_progress(
+    main_thread: &mut MayRunScript<'_>,
+    document: NodeRef,
+) {
     // AD-HOC: Retry unmatched text directives when the parser yields after making progress, rather
     //         than polling on a timer. Coalesce parser runs until the queued task observes the resulting
     //         DOM, mirroring the lifecycle-driven approach used by other engines.
@@ -790,7 +800,7 @@ pub(super) fn schedule_text_fragment_search_after_parser_progress(main_thread: &
     };
     if fragment.parser_progress_search_is_pending.get()
         || !has_pending_text_directives(document)
-        || the_end::force_load_at_top(document)
+        || the_end::force_load_at_top(main_thread, document)
     {
         return;
     }
@@ -804,7 +814,7 @@ pub(super) fn schedule_text_fragment_search_after_parser_progress(main_thread: &
             ensure_document_fragment(main_thread, document)
                 .parser_progress_search_is_pending
                 .set(false);
-            if !has_pending_text_directives(document) || the_end::force_load_at_top(document) {
+            if !has_pending_text_directives(document) || the_end::force_load_at_top(main_thread, document) {
                 return;
             }
 
@@ -818,7 +828,7 @@ pub(super) fn schedule_text_fragment_search_after_parser_progress(main_thread: &
 pub fn process_scroll_behavior_for_the_fragment(cx: impl OnMainThread, document: &NodeCell) {
     // 4. Otherwise:
     // 1. Let document be event's relevant global object's associated Document.
-    let (mut main_thread, document) = bindings::main_thread_and_node(cx, document);
+    let (mut main_thread, document) = bindings::may_run_script_and_node(cx, document);
     let main_thread = &mut main_thread;
 
     // 2. If document's indicated part is null, then scroll to the beginning of the document given document. [CSSOMVIEW]
@@ -827,8 +837,7 @@ pub fn process_scroll_behavior_for_the_fragment(cx: impl OnMainThread, document:
         // INTEROP: Other browsers also clear the document's target element here, as scrolling to the fragment
         //          does when the indicated part is null.
         set_target_element(main_thread, document, None);
-        // SAFETY: The document is live.
-        unsafe { web_dom_document_scroll_to_the_beginning(document) };
+        scroll_to_the_beginning_of_the_document(main_thread, document);
     }
     // 3. Otherwise, scroll to the fragment given document.
     else {
@@ -860,7 +869,7 @@ pub(crate) fn set_pending_text_directives(
     if !text_directives.is_empty() || document_fragment(document).is_some() {
         ensure_document_fragment(main_thread, document)
             .pending_text_directives
-            .replace(Some(text_directives.into()));
+            .replace((!text_directives.is_empty()).then(|| text_directives.into()));
     }
 }
 

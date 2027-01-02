@@ -327,6 +327,7 @@ pub(super) fn note_connected_auto_directionality(main_thread: &MainThread<'_>, n
 }
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     pub(super) fn web_dom_element_run_pointer_lock_removing_steps(element: NonNull<NodeCell>);
 }
 
@@ -536,7 +537,8 @@ pub(super) fn try_finish_element_removing_steps(
     // SAFETY: The prefix belongs to a live HTML element, unchanged during the checks.
     if element.core.id().is_some()
         || element.has_animations()
-        || unsafe { element.has_rare_data() || element.installed_style().is_some() }
+        || element.has_rare_data()
+        || unsafe { element.installed_style().is_some() }
     {
         return false;
     }

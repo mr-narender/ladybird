@@ -7,6 +7,8 @@
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
+use libsnapshot_rust::field::AtRest;
 
 use crate::gc::class::{Class, define_cell};
 use crate::gc::defer_gc::DeferGc;
@@ -27,7 +29,7 @@ use crate::runtime::module::{
 };
 use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 use crate::runtime::module_request::{LoadedModules, ModuleRequest};
-use crate::runtime::native_function::NativeFunction;
+use crate::runtime::native_function::{NativeClosure, NativeFunction};
 use crate::runtime::promise::Promise;
 use crate::runtime::promise_capability::{PromiseCapability, new_promise_capability};
 use crate::runtime::value::same_value;
@@ -43,23 +45,42 @@ pub enum ModuleStatus {
     Evaluated,
 }
 
+impl AtRest for ModuleStatus {
+    fn is_at_rest(&self) -> bool {
+        *self == Self::Evaluated
+    }
+}
+
 // 16.2.1.5 Cyclic Module Records, https://tc39.es/ecma262/#cyclic-module-record
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "CyclicModule")]
 pub struct CyclicModule {
     base: Module,
-    status: Cell<ModuleStatus>,                                        // [[Status]]
-    evaluation_error: RecordedCell<Option<Value>>,                     // [[EvaluationError]]
-    dfs_index: Cell<Option<u32>>,                                      // [[DFSIndex]]
-    dfs_ancestor_index: Cell<Option<u32>>,                             // [[DFSAncestorIndex]]
-    requested_modules: Vec<ModuleRequest>,                             // [[RequestedModules]]
-    loaded_modules: GcRefCell<LoadedModules>,                          // [[LoadedModules]]
-    cycle_root: RecordedCell<Option<Gc<CyclicModule>>>,                // [[CycleRoot]]
-    has_top_level_await: bool,                                         // [[HasTLA]]
-    async_evaluation_order: Cell<Option<u64>>,                         // [[AsyncEvaluationOrder]]
+    #[snapshot(waits_for = "a module that is not evaluated yet", init = Cell::new(ModuleStatus::Evaluated))]
+    status: Cell<ModuleStatus>, // [[Status]]
+    #[snapshot("[[EvaluationError]]")]
+    evaluation_error: RecordedCell<Option<Value>>, // [[EvaluationError]]
+    #[snapshot(made_again = "only modules that are not evaluated yet need it")]
+    dfs_index: Cell<Option<u32>>, // [[DFSIndex]]
+    #[snapshot(made_again = "only modules that are not evaluated yet need it")]
+    dfs_ancestor_index: Cell<Option<u32>>, // [[DFSAncestorIndex]]
+    #[snapshot(made_with_cell = "the source has them")]
+    requested_modules: Vec<ModuleRequest>, // [[RequestedModules]]
+    #[snapshot("[[LoadedModules]]")]
+    loaded_modules: GcRefCell<LoadedModules>, // [[LoadedModules]]
+    #[snapshot("[[CycleRoot]]")]
+    cycle_root: RecordedCell<Option<Gc<CyclicModule>>>, // [[CycleRoot]]
+    #[snapshot(made_with_cell = "the source says it")]
+    has_top_level_await: bool, // [[HasTLA]]
+    #[snapshot(made_again = "only modules that are not evaluated yet need it")]
+    async_evaluation_order: Cell<Option<u64>>, // [[AsyncEvaluationOrder]]
+    #[snapshot("[[TopLevelCapability]]")]
     top_level_capability: RecordedCell<Option<Gc<PromiseCapability>>>, // [[TopLevelCapability]]
-    async_parent_modules: GcRefCell<Vec<Gc<CyclicModule>>>,            // [[AsyncParentModules]]
-    pending_async_dependencies: Cell<Option<u32>>,                     // [[PendingAsyncDependencies]]
+    #[snapshot(made_again = "only modules that are not evaluated yet need it")]
+    async_parent_modules: GcRefCell<Vec<Gc<CyclicModule>>>, // [[AsyncParentModules]]
+    #[snapshot(made_again = "only modules that are not evaluated yet need it")]
+    pending_async_dependencies: Cell<Option<u32>>, // [[PendingAsyncDependencies]]
 }
 
 define_cell!(CyclicModule, Other, extends: [Module]);
@@ -102,6 +123,12 @@ fn new_intrinsic_promise_capability(vm: &Vm, realm: Gc<Realm>) -> Gc<PromiseCapa
 }
 
 impl CyclicModule {
+    pub(crate) fn has_loaded_every_requested_module(&self) -> bool {
+        let loaded_modules = self.loaded_modules.borrow();
+        let mut requests = self.requested_modules.iter();
+        requests.all(|request| loaded_modules.contains_key(request))
+    }
+
     /// A cyclic module of `realm`, for `class`, which extends CyclicModule.
     pub fn new(
         _: &DeferGc<'_>,
@@ -659,32 +686,20 @@ impl CyclicModule {
 
         // 4. Let fulfilledClosure be a new Abstract Closure with no parameters that captures module and performs the following steps when called:
         // 5. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 0, "", « »).
-        let on_fulfilled = NativeFunction::create_anonymous(
+        let on_fulfilled = NativeFunction::create_anonymous_closure(
             vm,
-            self.as_cyclic_module_gc(),
-            |vm, &module: &Gc<CyclicModule>| {
-                // a. Perform AsyncModuleExecutionFulfilled(module).
-                module.async_module_execution_fulfilled(vm);
-
-                // b. Return undefined.
-                Ok(Value::UNDEFINED)
+            ModuleExecutionFulfilled {
+                module: self.as_cyclic_module_gc(),
             },
             0,
         );
 
         // 6. Let rejectedClosure be a new Abstract Closure with parameters (error) that captures module and performs the following steps when called:
         // 7. Let onRejected be CreateBuiltinFunction(rejectedClosure, 0, "", « »).
-        let on_rejected = NativeFunction::create_anonymous(
+        let on_rejected = NativeFunction::create_anonymous_closure(
             vm,
-            self.as_cyclic_module_gc(),
-            |vm, &module: &Gc<CyclicModule>| {
-                let error = vm.argument(0);
-
-                // a. Perform AsyncModuleExecutionRejected(module, error).
-                module.async_module_execution_rejected(vm, error);
-
-                // b. Return undefined.
-                Ok(Value::UNDEFINED)
+            ModuleExecutionRejected {
+                module: self.as_cyclic_module_gc(),
             },
             0,
         );
@@ -1094,79 +1109,17 @@ pub fn continue_dynamic_import(
     // 4. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures promiseCapability and performs the
     //    following steps when called:
     // 5. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
-    let on_rejected = NativeFunction::create_anonymous(
-        vm,
-        promise_capability,
-        |vm, &promise_capability: &Gc<PromiseCapability>| {
-            let reason = vm.argument(0);
-
-            // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « reason »).
-            call_function_object(vm, promise_capability.reject(), Value::UNDEFINED, &[reason]).must();
-
-            // b. Return unused.
-            Ok(Value::UNDEFINED)
-        },
-        1,
-    );
+    let on_rejected = NativeFunction::create_anonymous_closure(vm, DynamicImportRejected { promise_capability }, 1);
 
     // 6. Let linkAndEvaluateClosure be a new Abstract Closure with no parameters that captures module, promiseCapability,
     //    and onRejected and performs the following steps when called:
     // 7. Let linkAndEvaluate be CreateBuiltinFunction(linkAndEvaluateClosure, 0, "", « »).
-    let link_and_evaluate = NativeFunction::create_anonymous(
+    let link_and_evaluate = NativeFunction::create_anonymous_closure(
         vm,
-        (module, promise_capability, on_rejected),
-        |vm, &(module, promise_capability, on_rejected)| {
-            // a. Let link be Completion(module.Link()).
-            let link = module.link(vm);
-
-            // b. If link is an abrupt completion, then
-            if let Err(error) = link {
-                // i. Perform ! Call(promiseCapability.[[Reject]], undefined, « link.[[Value]] »).
-                call_function_object(vm, promise_capability.reject(), Value::UNDEFINED, &[error.value()]).must();
-
-                // ii. Return unused.
-                return Ok(Value::UNDEFINED);
-            }
-
-            // c. Let evaluatePromise be module.Evaluate().
-            let evaluate_promise = module.evaluate(vm);
-
-            // d. Let fulfilledClosure be a new Abstract Closure with no parameters that captures module and
-            //    promiseCapability and performs the following steps when called:
-            // e. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 0, "", « »).
-            let on_fulfilled = NativeFunction::create_anonymous(
-                vm,
-                (module, promise_capability),
-                |vm, &(module, promise_capability)| {
-                    // i. Let namespace be GetModuleNamespace(module).
-                    let namespace = module.get_module_namespace(vm);
-
-                    // ii. Perform ! Call(promiseCapability.[[Resolve]], undefined, « namespace »).
-                    call_function_object(
-                        vm,
-                        promise_capability.resolve(),
-                        Value::UNDEFINED,
-                        &[Value::from_object(namespace)],
-                    )
-                    .must();
-
-                    // iii. Return unused.
-                    Ok(Value::UNDEFINED)
-                },
-                0,
-            );
-
-            // f. Perform PerformPromiseThen(evaluatePromise, onFulfilled, onRejected).
-            let evaluate_promise = evaluate_promise.expect("Evaluate() does not throw here");
-            promise_of(evaluate_promise).perform_then(
-                vm,
-                Value::from_object(on_fulfilled),
-                Value::from_object(on_rejected),
-                None,
-            );
-
-            // g. Return unused.
-            Ok(Value::UNDEFINED)
+        LinkAndEvaluate {
+            module,
+            promise_capability,
+            on_rejected,
         },
         0,
     );
@@ -1181,4 +1134,139 @@ pub fn continue_dynamic_import(
     );
 
     // 9. Return unused.
+}
+
+/// ExecuteAsyncModule: fulfilledClosure
+#[derive(Trace)]
+struct ModuleExecutionFulfilled {
+    module: Gc<CyclicModule>,
+}
+
+impl NativeClosure for ModuleExecutionFulfilled {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        // a. Perform AsyncModuleExecutionFulfilled(module).
+        self.module.async_module_execution_fulfilled(vm);
+
+        // b. Return undefined.
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// ExecuteAsyncModule: rejectedClosure
+#[derive(Trace)]
+struct ModuleExecutionRejected {
+    module: Gc<CyclicModule>,
+}
+
+impl NativeClosure for ModuleExecutionRejected {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let error = vm.argument(0);
+
+        // a. Perform AsyncModuleExecutionRejected(module, error).
+        self.module.async_module_execution_rejected(vm, error);
+
+        // b. Return undefined.
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// ContinueDynamicImport: rejectedClosure
+#[derive(Trace)]
+struct DynamicImportRejected {
+    promise_capability: Gc<PromiseCapability>,
+}
+
+impl NativeClosure for DynamicImportRejected {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let reason = vm.argument(0);
+
+        // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « reason »).
+        call_function_object(vm, self.promise_capability.reject(), Value::UNDEFINED, &[reason]).must();
+
+        // b. Return unused.
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// ContinueDynamicImport: linkAndEvaluateClosure
+#[derive(Trace)]
+struct LinkAndEvaluate {
+    module: Gc<Module>,
+    promise_capability: Gc<PromiseCapability>,
+    on_rejected: Gc<NativeFunction>,
+}
+
+impl NativeClosure for LinkAndEvaluate {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self {
+            module,
+            promise_capability,
+            on_rejected,
+        } = *self;
+
+        // a. Let link be Completion(module.Link()).
+        let link = module.link(vm);
+
+        // b. If link is an abrupt completion, then
+        if let Err(error) = link {
+            // i. Perform ! Call(promiseCapability.[[Reject]], undefined, « link.[[Value]] »).
+            call_function_object(vm, promise_capability.reject(), Value::UNDEFINED, &[error.value()]).must();
+
+            // ii. Return unused.
+            return Ok(Value::UNDEFINED);
+        }
+
+        // c. Let evaluatePromise be module.Evaluate().
+        let evaluate_promise = module.evaluate(vm);
+
+        // d. Let fulfilledClosure be a new Abstract Closure with no parameters that captures module and
+        //    promiseCapability and performs the following steps when called:
+        // e. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 0, "", « »).
+        let on_fulfilled = NativeFunction::create_anonymous_closure(
+            vm,
+            DynamicImportEvaluated {
+                module,
+                promise_capability,
+            },
+            0,
+        );
+
+        // f. Perform PerformPromiseThen(evaluatePromise, onFulfilled, onRejected).
+        let evaluate_promise = evaluate_promise.expect("Evaluate() does not throw here");
+        promise_of(evaluate_promise).perform_then(
+            vm,
+            Value::from_object(on_fulfilled),
+            Value::from_object(on_rejected),
+            None,
+        );
+
+        // g. Return unused.
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// ContinueDynamicImport: fulfilledClosure
+#[derive(Trace)]
+struct DynamicImportEvaluated {
+    module: Gc<Module>,
+    promise_capability: Gc<PromiseCapability>,
+}
+
+impl NativeClosure for DynamicImportEvaluated {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        // i. Let namespace be GetModuleNamespace(module).
+        let namespace = self.module.get_module_namespace(vm);
+
+        // ii. Perform ! Call(promiseCapability.[[Resolve]], undefined, « namespace »).
+        call_function_object(
+            vm,
+            self.promise_capability.resolve(),
+            Value::UNDEFINED,
+            &[Value::from_object(namespace)],
+        )
+        .must();
+
+        // iii. Return unused.
+        Ok(Value::UNDEFINED)
+    }
 }

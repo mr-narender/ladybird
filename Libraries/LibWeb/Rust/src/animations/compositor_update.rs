@@ -27,6 +27,7 @@ use crate::css::absolutize::{Absolutized, ElementFacts, absolutize_with_element_
 use crate::css::color_resolution::EMPTY_INPUT;
 use crate::css::computed_color::for_style;
 use crate::css::computed_value_views::ComputedValuesView;
+use crate::css::computed_value_views::LengthPercentageRef;
 use crate::css::css_enums::{keyword, overflow, positioning, transform_box, vector_effect};
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixelSize, CssPixels};
 use crate::css::custom_properties::CustomPropertyStore;
@@ -41,7 +42,7 @@ use crate::css::transform_functions::multiply_transform_functions;
 use crate::dom::abstract_element::AbstractElement;
 use crate::dom::attributes::{HTML_NAMESPACE, SVG_NAMESPACE};
 use crate::dom::box_description::dom_node_of_row;
-use crate::dom::cssom_view::{ViewportAndPageFacts, document_element, viewport_and_page_facts};
+use crate::dom::cssom_view::{document_element, page_scales, viewport_rect};
 use crate::dom::element::{animation_style_generation, as_element};
 use crate::dom::entry_node::EntryNode;
 use crate::dom::intersection_observation::{CompositorObservations, TransformObservationQuery};
@@ -73,7 +74,7 @@ use crate::painting::host::{
     TARGETED_TRANSFORM_PROPERTY_SCALE, TARGETED_TRANSFORM_PROPERTY_TRANSFORM, TARGETED_TRANSFORM_PROPERTY_TRANSLATE,
 };
 use crate::painting::paint_changes::{
-    render_state_note_visual_context_style_change, render_state_visual_context_request_full_rebuild,
+    render_state_note_visual_context_style_change, visual_context_request_full_rebuild,
 };
 use crate::painting::paint_read::{GeometryRead as _, PaintRead};
 use crate::painting::paintable_geometry::committed_svg_additional_element_transform;
@@ -86,6 +87,7 @@ use crate::painting::visual_animation_builder::{
 use crate::painting::visual_context::dirty::VisualContextUpdateScope;
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use libcompositing_rust::easing::Easing;
 use libgfx_rust::FloatMatrix4x4;
 use liburl_rust::url::ExcludeFragment;
@@ -147,6 +149,7 @@ impl TransformObservationQuery for TransformObservation<'_, '_> {
 }
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     /// Whether the navigable of the document darkens the colors it paints.
     fn web_animation_force_dark_applies(document: &NodeCell) -> bool;
 }
@@ -1006,15 +1009,14 @@ impl Pass<'_> {
 
             let transform = style.transform();
             let targets = |property: u8| targeted & property != 0;
-            let origin_z = transform
-                .transform_origin_z
-                .length_percentage()
+            let origin_z = LengthPercentageRef::of(&transform.transform_origin_z)
                 .expect("computed transform-origin lost its style value")
                 .to_px(CssPixels::from_raw(0));
-            !((!targets(TARGETED_TRANSFORM_PROPERTY_TRANSLATE) && !transform.translate.pointer.is_null())
-                || (!targets(TARGETED_TRANSFORM_PROPERTY_ROTATE) && !transform.rotate.pointer.is_null())
-                || (!targets(TARGETED_TRANSFORM_PROPERTY_SCALE) && !transform.scale.pointer.is_null())
-                || (!targets(TARGETED_TRANSFORM_PROPERTY_TRANSFORM) && !transform.transformations.pointer.is_null())
+            !((!targets(TARGETED_TRANSFORM_PROPERTY_TRANSLATE) && transform.translate.optional_data().is_some())
+                || (!targets(TARGETED_TRANSFORM_PROPERTY_ROTATE) && transform.rotate.optional_data().is_some())
+                || (!targets(TARGETED_TRANSFORM_PROPERTY_SCALE) && transform.scale.optional_data().is_some())
+                || (!targets(TARGETED_TRANSFORM_PROPERTY_TRANSFORM)
+                    && transform.transformations.optional_data().is_some())
                 || origin_z != CssPixels::from_raw(0))
         })
     }
@@ -1197,7 +1199,7 @@ impl Pass<'_> {
                     style_queries::has_css_transform(rows, slot, style)
                         || style.transform().has_perspective
                         || style_queries::is_sticky_position(style)
-                        || style_queries::handle_value(&style.effects().filter.filter_list).is_some()
+                        || style.effects().filter.filter_list.optional_data().is_some()
                 }) || self
                     .ancestor_animation_moves_paint(slot, dom_node_of_row(&main_thread, document, &snapshot, slot));
                 if can_move_or_expand_paint {
@@ -1280,7 +1282,9 @@ fn svg_box_uses_its_bounding_box(
 
     // NB: A clip path element in user space leaves the bounding box alone, unlike its other units and a basic shape.
     let mask = style.mask();
-    let clip_path_is_none = style_queries::handle_value(&mask.clip_path)
+    let clip_path_is_none = mask
+        .clip_path
+        .optional_data()
         .is_some_and(|value| matches!(value, StyleValueData::Keyword { keyword } if *keyword == keyword::NONE));
     if !clip_path_is_none && !resource_in_user_space(NodeKind::SVGClipBox) {
         return true;
@@ -1292,7 +1296,7 @@ fn svg_box_uses_its_bounding_box(
     }
 
     // NB: So is a mask element, unless its area and content are both in user space.
-    let first_mask_layer = style_queries::handle_value(&mask.mask_image).and_then(|value| match value {
+    let first_mask_layer = mask.mask_image.optional_data().and_then(|value| match value {
         StyleValueData::ValueList { values, separator, .. } if *separator == style_queries::SEPARATOR_COMMA => {
             values.as_slice().first().map(|item| item.data())
         }
@@ -1392,7 +1396,7 @@ fn candidates_of(
 
 /// Updates which of the associated animations of `document` the compositor runs, replaces or throttles, and publishes
 /// the ones it runs with the visual context tree.
-pub(crate) fn update_compositor_animations(main_thread: &mut MainThread<'_>, document: NodeRef, read: &BegunRead) {
+pub(crate) fn update_compositor_animations(main_thread: &mut MayRunScript<'_>, document: NodeRef, read: &BegunRead) {
     let document_host = host_of(document);
     let outcome = loop {
         let outcome = with_rooted_nodes(main_thread, |main_thread, nodes| {
@@ -1404,7 +1408,7 @@ pub(crate) fn update_compositor_animations(main_thread: &mut MainThread<'_>, doc
         // SAFETY: The document is live, and the borrow ends here.
         let animations = unsafe { &mut *animations_of(document) };
         if std::mem::take(&mut animations.force_visual_context_tree_rebuild_on_next_update_for_testing) {
-            render_state_visual_context_request_full_rebuild(document_host, VisualContextUpdateScope::FreshTree);
+            visual_context_request_full_rebuild(document_host, VisualContextUpdateScope::FreshTree);
             request_document_repaint(main_thread, document, DisplayListInvalidation::No);
         }
         // A descriptor must target the tree it is published with. The selection pass above can force
@@ -1417,7 +1421,7 @@ pub(crate) fn update_compositor_animations(main_thread: &mut MainThread<'_>, doc
     };
 
     if let Some(delay) = outcome.wakeup_delay {
-        schedule_wakeup(document, delay);
+        schedule_wakeup(main_thread, document, delay);
     }
     set_observes_compositor_animations(document, outcome.has_observation_relevant_compositor_animation);
     if outcome.requested_withdrawn_effect_sample {
@@ -1427,7 +1431,7 @@ pub(crate) fn update_compositor_animations(main_thread: &mut MainThread<'_>, doc
 
 #[unsafe(no_mangle)]
 pub extern "C" fn animations_document_update_compositor_animations(document: EntryNode<'_>, read: &BegunRead) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = document.enter_to_run_script();
     update_compositor_animations(&mut main_thread, document, read);
 }
 
@@ -1441,13 +1445,7 @@ fn select_compositor_animations<'a>(
     observations: CompositorObservations<'a>,
     roots: AnimationRoots<'_>,
 ) -> UpdateOutcome {
-    let ViewportAndPageFacts {
-        viewport_width,
-        viewport_height,
-        device_pixels_per_css_pixel,
-        ..
-    } = viewport_and_page_facts(document);
-    let device_pixels_per_css_pixel = device_pixels_per_css_pixel as f32;
+    let device_pixels_per_css_pixel = page_scales(document).device_pixels_per_css_pixel as f32;
     let animations = animations_of(document);
     let map_viewport = |main_thread: &MainThread<'_>| {
         if document.cpp_flags().is_rendered() {
@@ -1461,10 +1459,7 @@ fn select_compositor_animations<'a>(
     let mut pass = Pass {
         document,
         document_host,
-        viewport_size: CssPixelSize::new(
-            CssPixels::from_raw(viewport_width),
-            CssPixels::from_raw(viewport_height),
-        ),
+        viewport_size: viewport_rect(document).size(),
         viewport_mapping,
         device_pixels_per_css_pixel,
         // Force-dark resolves colors when the display list is recorded, on the main thread. A compositor-driven

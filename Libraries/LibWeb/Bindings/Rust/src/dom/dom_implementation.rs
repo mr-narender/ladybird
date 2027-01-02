@@ -18,7 +18,7 @@ use super::document::{CppDocument, DOMStringOrElementCreationOptions, ElementCre
 use super::node::node_of;
 use crate::bindings::Exception;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::dom_node::{DomNode, HTMLElementLocalName, check_validity, create_an_html_element};
+use crate::bindings::dom_node::{DomNode, check_validity, create_an_html_element};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{MustNotThrow, WebIdlResult};
@@ -41,6 +41,10 @@ fn append(cx: &BrandedCallContext<'_>, node: DomNode, parent: DomNode) -> WebIdl
 impl DOMImplementation {
     pub(crate) fn create(vm: &Vm, associated_document: CppDocument) -> Ref<Self> {
         allocate(vm, |_| DOMImplementation { associated_document })
+    }
+
+    pub(crate) fn document(&self) -> &CppDocument {
+        &self.associated_document
     }
 
     /// https://dom.spec.whatwg.org/#dom-domimplementation-createdocumenttype
@@ -148,17 +152,17 @@ impl DOMImplementation {
         append(cx, doctype, doc.node()).must();
 
         // 4. Append the result of creating an element given doc, "html", and the HTML namespace, to doc.
-        let html_element = create_an_html_element(doc.node(), HTMLElementLocalName::Html);
+        let html_element = create_an_html_element(doc.node(), &ak::fly_string!("html"));
         append(cx, html_element, doc.node()).must();
 
         // 5. Append the result of creating an element given doc, "head", and the HTML namespace, to the html element created earlier.
-        let head_element = create_an_html_element(doc.node(), HTMLElementLocalName::Head);
+        let head_element = create_an_html_element(doc.node(), &ak::fly_string!("head"));
         append(cx, head_element, html_element).must();
 
         // 6. If title is given:
         if let Some(title) = title {
             // 1. Append the result of creating an element given doc, "title", and the HTML namespace, to the head element created earlier.
-            let title_element = create_an_html_element(doc.node(), HTMLElementLocalName::Title);
+            let title_element = create_an_html_element(doc.node(), &ak::fly_string!("title"));
             append(cx, title_element, head_element).must();
 
             // 2. Append a new Text node, with its data set to title (which could be the empty string) and its node document set to doc, to the title element created earlier.
@@ -167,7 +171,7 @@ impl DOMImplementation {
         }
 
         // 7. Append the result of creating an element given doc, "body", and the HTML namespace, to the html element created earlier.
-        let body_element = create_an_html_element(doc.node(), HTMLElementLocalName::Body);
+        let body_element = create_an_html_element(doc.node(), &ak::fly_string!("body"));
         append(cx, body_element, html_element).must();
 
         // 8. doc’s origin is this’s associated document’s origin.

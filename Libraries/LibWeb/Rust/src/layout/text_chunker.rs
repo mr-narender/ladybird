@@ -157,6 +157,7 @@ mod language_tests {
 }
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     fn unicode_layout_grapheme_segmenter_create(text: *const u16, length_in_code_units: usize) -> *mut c_void;
     fn unicode_layout_line_segmenter_create(
         text: *const u16,
@@ -2201,7 +2202,7 @@ pub(crate) fn shaping_language(
     style: &StyleValues<'_>,
 ) -> libgfx_rust::text_layout::ShapingLanguage {
     if let Some(crate::css::style_value::StyleValueData::String { string, .. }) =
-        style.font().font_language_override.style_value()
+        style.font().font_language_override.optional_data()
     {
         let mut tag = [b' '; 4];
         for (byte, &unit) in tag.iter_mut().zip(string.units()) {

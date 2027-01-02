@@ -38,8 +38,8 @@ pub use crate::embedding::host::host_module::{HostModule, host_class_of as host_
 pub use crate::embedding::host::host_object::{
     HostObject, HostObjectAllocator, host_class_of, host_data_of, is_host_instance_of, set_host_data, wrappable_of,
 };
-pub use crate::gc::class::ExternalMemorySize;
-pub use crate::gc::defer_gc::DeferGc;
+pub use crate::gc::class::{Extends, ExternalMemorySize, block_class_pointer_at};
+pub use crate::gc::defer_gc::{DeferGc, Deferred};
 pub use crate::gc::embedder_cell::{EmbedderCell, EmbedderClass, EmbedderValue};
 pub use crate::gc::foreign::{ForeignCellMember, ForeignCellSlot};
 pub use crate::gc::gc_ref_cell::{GcRefCell, GcRefMut, ref_cell_for_trace};
@@ -131,7 +131,7 @@ pub use crate::runtime::module::{Module, finish_loading_imported_module};
 pub use crate::runtime::module_environment::ModuleEnvironment;
 pub use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 pub use crate::runtime::module_request::ModuleRequest;
-pub use crate::runtime::native_function::{DirectGetterFunction, NativeFunction, RawNativeFunction};
+pub use crate::runtime::native_function::{DirectGetterFunction, NativeClosure, NativeFunction, RawNativeFunction};
 pub use crate::runtime::number_object::NumberObject;
 pub use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, IntegrityLevel, NativeIntrinsicAccessor, Object,
@@ -170,6 +170,7 @@ pub use crate::runtime::value_conversions::string_to_bigint;
 pub use crate::runtime::weak_map::WeakMap;
 pub use crate::runtime::weak_set::WeakSet;
 pub use crate::script::Script;
+pub use crate::snapshot;
 pub use crate::source_code::SourceCode;
 pub use crate::standard_output;
 pub use crate::terminal::escape_for_terminal;

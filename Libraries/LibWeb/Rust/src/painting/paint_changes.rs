@@ -20,7 +20,7 @@ use super::record::change_ticks::RowPaintChange;
 use super::replaced_paint_facts::{ImagePaintFacts, ReplacedPaintFacts, VideoPaintFacts};
 use super::selection::HighlightStyleRecords;
 use super::visual_context::dirty::VisualContextBoxDirtyKind;
-use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
+use crate::css::css_pixels::CssPixelPoint;
 use crate::css::style::index::StyleAtomID;
 use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
 use crate::css::style::tree::StyleNodeID;
@@ -52,6 +52,8 @@ use std::sync::Arc;
 pub(crate) enum PaintChange {
     /// What the navigable has scrolled the viewport to.
     SetViewportScrollOffset(CssPixelPoint),
+    /// The device pixels per CSS pixel the document is painted with.
+    SetDevicePixelsPerCssPixel(f64),
     /// The selection covers `entries`, between the offsets in its start and end text.
     ApplySelection {
         viewport: NodeSlotId,
@@ -60,7 +62,9 @@ pub(crate) enum PaintChange {
         end_offset: usize,
     },
     /// Nothing is selected.
-    ClearSelection { viewport: NodeSlotId },
+    ClearSelection {
+        viewport: NodeSlotId,
+    },
     /// The find-in-page matches are `ranges`, each covering its span of `entries`, between the offsets in its start
     /// and end text.
     ApplySearchText {
@@ -131,6 +135,7 @@ pub(crate) enum PaintChange {
     },
     /// The visual context tree is built again whole before it is published next.
     RequestFullVisualContextRebuild(super::visual_context::dirty::VisualContextUpdateScope),
+    VisualViewportChanged,
     /// The SVG paint resources the rows enrolled may have changed: they are synced again before they are painted next.
     SvgPaintResourcesChanged,
     /// Whether the document's recordings are traced.
@@ -149,9 +154,9 @@ impl PaintChange {
     /// the rows answer before the tree is updated.
     pub(crate) fn row_write(&self) -> crate::render_state::RowWrite {
         match self {
-            Self::NoteVisualContextBoxDirty { .. } | Self::RequestFullVisualContextRebuild(_) => {
-                crate::render_state::RowWrite::None
-            }
+            Self::VisualViewportChanged
+            | Self::NoteVisualContextBoxDirty { .. }
+            | Self::RequestFullVisualContextRebuild(_) => crate::render_state::RowWrite::None,
             _ => crate::render_state::RowWrite::Rows,
         }
     }
@@ -159,7 +164,9 @@ impl PaintChange {
     /// Applies the change to `arena`, the arena of the document it was queued for.
     pub(crate) fn apply(self, arena: &mut LayoutNodeArena) {
         match self {
+            Self::VisualViewportChanged => arena.paint_state_mut().hover_may_be_stale = true,
             Self::SetViewportScrollOffset(offset) => arena.set_viewport_scroll_offset(offset),
+            Self::SetDevicePixelsPerCssPixel(scale) => arena.set_device_pixels_per_css_pixel(scale),
             Self::ApplySelection {
                 viewport,
                 entries,
@@ -237,13 +244,18 @@ impl PaintChange {
                 }
                 rows.paintable_data_mut(node).set_flag(flag, hidden);
                 rows.note_paint_change(node, RowPaintChange::HIT_TESTING);
+                arena.paint_state_mut().hover_may_be_stale = true;
             }
             Self::SetLayerImagePaintFacts { node, entries } => {
                 arena.set_layer_image_paint_facts(node, entries);
             }
             Self::SetReplacedPaintFacts { target, facts } => arena.set_replaced_paint_facts(target, facts),
             Self::SupersededReplacedPaintFacts => {}
-            Self::PublishImageMapAreas { node, areas } => arena.image_map_areas_mut().publish(node, areas),
+            Self::PublishImageMapAreas { node, areas } => {
+                if arena.image_map_areas_mut().publish(node, areas) {
+                    arena.paint_state_mut().hover_may_be_stale = true;
+                }
+            }
             Self::NoteVisualContextBoxDirty { node, kind } => {
                 if arena.paintable_row_is_populated(node) {
                     arena.note_visual_context_box_dirty(node, kind);
@@ -280,10 +292,16 @@ pub(crate) fn queue(host: &DocumentHost, change: PaintChange) {
     host.queue_change(ArenaChange::Paint(change));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_viewport_scroll_offset(host: &DocumentHost, offset: FfiCssPixelPoint) {
+pub(crate) fn set_viewport_scroll_offset(host: &DocumentHost, offset: CssPixelPoint) {
     host.note_scrolled_since_layout_update();
-    queue(host, PaintChange::SetViewportScrollOffset(offset.into()));
+    queue(host, PaintChange::SetViewportScrollOffset(offset));
+}
+
+/// Hands the render state the device pixels per CSS pixel the document is painted with, where they changed.
+pub(crate) fn publish_device_pixels_per_css_pixel(host: &DocumentHost, scale: f64) {
+    if host.replace_published_device_pixels_per_css_pixel(scale) != scale {
+        queue(host, PaintChange::SetDevicePixelsPerCssPixel(scale));
+    }
 }
 
 /// Hands the render state the boxes the selection highlights, ending in a range from `start_offset` to `end_offset`.
@@ -632,8 +650,7 @@ pub(crate) fn render_state_note_visual_context_style_change(
     host.paint_preparation().visual_contexts_need_update.set(true);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_visual_context_request_full_rebuild(
+pub(crate) fn visual_context_request_full_rebuild(
     host: &DocumentHost,
     scope: crate::painting::visual_context::dirty::VisualContextUpdateScope,
 ) {

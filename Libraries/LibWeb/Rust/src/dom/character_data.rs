@@ -40,12 +40,12 @@ use super::strings::units_end_in_ascii_whitespace;
 use super::tree_version::bump_character_data_version;
 use crate::css::style::dom_inputs;
 use crate::css::style::language_inputs::invalidate_style_after_text_change_under;
-use crate::dom::entry_node::EntryNode;
 use crate::editing::algorithms::is_text;
 use crate::editing::document_editing::EDITING_TASK_WRITING_SUGGESTION_SELECTION_CHECK;
 use crate::editing::history;
 use crate::page;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use crate::unicode::Segmenter;
 use crate::unicode::SegmenterGranularity;
 use ak::Utf16StringUnits;
@@ -89,7 +89,7 @@ pub(crate) fn replaced_data(
 /// Answers false where it throws an "IndexSizeError" DOMException. `data_string` is a string with the code units of
 /// `data`, where the caller has one, which a replacement of the whole data shares.
 pub(crate) fn replace_data(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     node: NodeRef,
     offset: usize,
     count: usize,
@@ -208,7 +208,7 @@ pub(crate) fn replace_data(
 }
 
 /// What replacing the data of `node` with other data does to its style and its layout.
-fn did_replace_data(main_thread: &mut MainThread<'_>, node: NodeRef, old_data: &ak::Utf16String) {
+fn did_replace_data(main_thread: &mut MayRunScript<'_>, node: NodeRef, old_data: &ak::Utf16String) {
     if is_text(node) {
         let old_units = old_data.as_units();
         let new_units = node.read(main_thread).data().units();
@@ -351,21 +351,6 @@ fn update_segmenters(main_thread: &MainThread<'_>, text: NodeRef) {
     }
 }
 
-/// https://dom.spec.whatwg.org/#dom-characterdata-data
-///
-/// # Safety
-///
-/// `data` must be the raw word of a live string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_set_data(node: EntryNode<'_>, data: usize) {
-    let (mut main_thread, node) = node.enter();
-    // SAFETY: Guaranteed by the caller.
-    let data = unsafe { BorrowedString::from_raw(data) };
-    // [The data] setter must replace data with node this, offset 0, count this's length, and data new value.
-    let length = length_of(&main_thread, node);
-    replace_data(&mut main_thread, node, 0, length, data.units(), Some(data));
-}
-
 /// Marks `element`, whose style started or stopped collapsing white space, and each white space text in it, which may
 /// gain or lose its box.
 pub(crate) fn white_space_collapse_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
@@ -426,7 +411,7 @@ pub(crate) fn substring_of_data(data: &StringField, offset: usize, count: usize)
 /// none where step 8 throws an IndexSizeError.
 /// https://dom.spec.whatwg.org/#concept-text-split
 pub(crate) fn split_text_after_checking_offset(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     node: NodeRef,
     offset: usize,
 ) -> Option<NodeRef> {
@@ -488,7 +473,7 @@ fn length_of(main_thread: &MainThread<'_>, node: NodeRef) -> usize {
 
 /// https://dom.spec.whatwg.org/#dom-node-normalize
 /// `nodes` is an empty list that holds the descendant exclusive Text nodes, which the steps remove from their trees.
-pub(super) fn normalize(main_thread: &mut MainThread<'_>, this: NodeRef, nodes: &mut RootedNodes<'_>) {
+pub(super) fn normalize(main_thread: &mut MayRunScript<'_>, this: NodeRef, nodes: &mut RootedNodes<'_>) {
     // The normalize() method steps are to run these steps for each descendant exclusive Text node node of this, in tree
     // order:
     // NB: The nodes are collected first, as the steps change the tree.

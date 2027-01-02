@@ -17,10 +17,12 @@ use libfetch_rust::infrastructure::http::request::{CredentialsMode, Destination 
 use libhttp_rust::header::Header;
 use libhttp_rust::header_list::HeaderList;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Trace, Vm};
+use libsnapshot_rust::Writer;
 use liburl_rust::Url;
 use libweb_rust::dom::bindings::{self as dom_bindings, KeptObject, OnMainThreadByContract};
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::promise::WaitingSteps;
 use crate::dom::document::{CppDocument, document_of};
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::fetch::infrastructure::http::requests::{CppRequest, Destination, InfrastructureRequest, describe};
@@ -323,7 +325,7 @@ impl MapOfPreloadedResources {
         }
         let timer = this.unused_entries_timer.borrow().clone();
         let timer = timer.unwrap_or_else(|| {
-            let timer = CppTimer::create_restartable(this, Self::drop_unused_entries);
+            let timer = CppTimer::create_restartable(UnusedPreloads { resources: this });
             this.unused_entries_timer.borrow_mut(vm).replace(timer.clone());
             timer
         });
@@ -372,6 +374,12 @@ fn map_of_preloaded_resources(document: &CppDocument) -> Option<Gc<EmbedderCell<
     let preloads = dom_bindings::kept_object_if_any(cx, document.cell(), KeptObject::MapOfPreloadedResources)?;
     // SAFETY: The document keeps a live cell of the class as its map.
     Some(unsafe { Gc::from_non_null(preloads.cast()) })
+}
+
+pub(crate) fn refuse_preloaded_resources(document: &CppDocument, writer: &mut Writer<'_>) {
+    if map_of_preloaded_resources(document).is_some_and(|preloads| !preloads.entries.borrow().is_empty()) {
+        writer.refuse_for_now("a preloaded resource");
+    }
 }
 
 pub(crate) fn has_preloaded_resource(document: &CppDocument, key: &PreloadKey) -> bool {
@@ -559,4 +567,16 @@ pub(crate) fn translate_a_preload_destination(destination: &Utf16String) -> Opti
     .into_iter()
     .find(|(keyword, _)| *destination == *keyword)
     .map(|(_, destination)| Some(destination))
+}
+
+/// Discard unused entries in the map of preloaded resources, https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
+#[derive(Clone, Copy, Trace)]
+struct UnusedPreloads {
+    resources: Gc<EmbedderCell<MapOfPreloadedResources>>,
+}
+
+impl WaitingSteps for UnusedPreloads {
+    fn run(self, vm: &Vm) {
+        MapOfPreloadedResources::drop_unused_entries(vm, self.resources);
+    }
 }

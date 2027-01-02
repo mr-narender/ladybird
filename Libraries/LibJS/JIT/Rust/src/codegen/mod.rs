@@ -30,7 +30,6 @@ mod call_stub;
 mod entry;
 pub mod lowering_info;
 pub use arrays::MAX_INPUT_VALUES;
-pub use call::DIRECT_CALL_MAX_INPUTS;
 pub use call::DIRECT_CALL_TEMPS;
 
 /// Where a node finds an input that may be an immediate.
@@ -392,7 +391,7 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     deferred_direct_calls: ZoneVec<'a, call::DeferredDirectCall<'a>>,
     deferred_allocations: ZoneVec<'a, allocation::DeferredAllocation<'a>>,
     deferred_equality_calls: ZoneVec<'a, (NodeId, Label, ComparisonUse)>,
-    /// The `LoadElementsCapacity` nodes, with where they go without storage and where they go on.
+    /// The `LoadElementOrEmpty` nodes with their missing-element and continuation labels.
     deferred_missing_elements: ZoneVec<'a, (NodeId, Label, Label)>,
     deferred_large_conversions: ZoneVec<'a, (NodeId, Label, Label)>,
     /// `InitializeNamed` nodes whose constant the allocation of their object
@@ -738,7 +737,6 @@ impl CodeDump<'_> {
                 (runtime.jit_exit, "libjs_jit_exit"),
                 (runtime.finish_direct_call, "libjs_jit_finish_direct_call"),
                 (runtime.finish_async_call, "libjs_jit_finish_async_call"),
-                (runtime.to_boolean, "asm_helper_to_boolean"),
                 (runtime.strictly_equals, "asm_helper_strictly_equals"),
                 (runtime.heap_region_base, "js_heap_region_base"),
                 (
@@ -1345,6 +1343,19 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         }
     }
 
+    /// Tests two tagged values for equality. Either operand can come first in the comparison.
+    fn branch_on_tagged_equality(&mut self, condition: Condition, lhs: Gpr, node: NodeId, index: usize, target: Label) {
+        debug_assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        if let Some(address) = self.input_address(node, index) {
+            self.masm.branch64_memory(condition, &address, lhs, target);
+            return;
+        }
+        match self.input_value(node, index) {
+            InputValue::Register(rhs) => self.masm.branch64(condition, lhs, rhs, target),
+            InputValue::Constant(bits) => self.branch64_value(condition, lhs, bits, target),
+        }
+    }
+
     fn frame_field(&self, offset: u32) -> StoreAddress {
         StoreAddress::outside_heap(Address::new(self.pinned.frame, offset as i32))
     }
@@ -1899,6 +1910,19 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         }
     }
 
+    /// The address of an input that can stay in its slot, if it is in one.
+    fn input_address(&self, node: NodeId, index: usize) -> Option<Address> {
+        match self.allocation.inputs(node)[index] {
+            Location::Stack(slot) => Some(*self.spill_address(slot)),
+            Location::Frame(slot) => {
+                // The frame register must still hold the compiled function's frame.
+                debug_assert!(!self.publishes_frames(node));
+                Some(*self.frame_home_address(self.pinned.frame, slot))
+            }
+            Location::Register(_) | Location::Constant(..) => None,
+        }
+    }
+
     fn input(&self, node: NodeId, index: usize) -> Gpr {
         match self.allocation.inputs(node)[index] {
             Location::Register(register) => match register_of(register) {
@@ -2096,8 +2120,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::CheckNumber => self.emit_check_number(node_id),
             Op::CheckNoAlias => {
                 let exit = self.exit_site(node_id);
-                self.masm
-                    .branch64(Condition::Equal, self.input(node_id, 0), self.input(node_id, 1), exit);
+                self.branch_on_tagged_equality(Condition::Equal, self.input(node_id, 1), node_id, 0, exit);
             }
             Op::CheckIdentityComparable => self.emit_check_identity_comparable(node_id),
             Op::BoxInt32 => {
@@ -2115,20 +2138,16 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::CheckTypedArray => self.emit_check_typed_array(node_id),
             Op::CheckArray => self.emit_check_array(node_id),
             Op::CheckDate => self.emit_check_date(node_id),
-            Op::LoadProxyHandler => {
+            Op::LoadProxyHandler | Op::LoadProxyTarget => {
                 let exit = self.exit_site(node_id);
                 let (proxy, output) = (self.input(node_id, 0), self.output(node_id));
                 let layout = self.runtime.layout;
-                let revoked = Address::new(proxy, layout.proxy_is_revoked as i32);
-                self.masm
-                    .branch_test8_memory(Condition::NonZero, &revoked, u8::MAX, exit);
-                self.emit_load_compressed_cell(output, &Address::new(proxy, layout.proxy_handler as i32));
-                self.box_object(output);
-            }
-            Op::LoadProxyTarget => {
-                let (proxy, output) = (self.input(node_id, 0), self.output(node_id));
-                let target = Address::new(proxy, self.runtime.layout.proxy_target as i32);
-                self.emit_load_compressed_cell(output, &target);
+                let offset = match node.op {
+                    Op::LoadProxyHandler => layout.proxy_handler,
+                    Op::LoadProxyTarget => layout.proxy_target,
+                    _ => unreachable!(),
+                };
+                self.emit_load_compressed_cell_or_branch(output, &Address::new(proxy, offset as i32), exit);
                 self.box_object(output);
             }
             Op::LoadDateValue => self.emit_load_date_value(node_id),
@@ -2185,8 +2204,11 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 }
             }
             Op::CheckBounds => self.emit_check_bounds(node_id, Condition::AboveOrEqual, Condition::BelowOrEqual),
-            Op::CheckLoopLimit => self.emit_check_bounds(node_id, Condition::Above, Condition::Below),
+            Op::CheckLoopLimit | Op::CheckSliceLimit => {
+                self.emit_check_bounds(node_id, Condition::Above, Condition::Below);
+            }
             Op::CheckBothBounds => self.emit_check_both_bounds(node_id),
+            Op::CheckTypedArrayBounds => self.emit_check_typed_array_bounds(node_id),
             Op::LoadElementAt { kind } => self.emit_load_element_at(node_id, *kind),
             Op::StoreElementAt { kind } => self.emit_store_element_at(node_id, *kind),
             Op::LoadDataViewValue { element } => self.emit_load_data_view_value(node_id, *element),
@@ -2216,11 +2238,9 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                     InputValue::Constant(bits) => self.masm.compare64_imm_set(condition, output, lhs, bits as i64),
                 }
             }
-            Op::ToBoolean => {
-                self.masm.call_absolute(self.runtime.to_boolean);
-            }
-            Op::PrimitiveToString | Op::CallIntrinsic { .. } | Op::ToObject | Op::ArrayCreate => {
+            Op::TryAwait | Op::PrimitiveToString | Op::CallIntrinsic { .. } | Op::ToObject | Op::ArrayCreate => {
                 let function = match node.op {
+                    Op::TryAwait => self.runtime.try_await,
                     Op::PrimitiveToString => self.runtime.primitive_to_string,
                     Op::CallIntrinsic { intrinsic } => (self.runtime.helper_calls.0)(intrinsic),
                     Op::ToObject => self.runtime.to_object,
@@ -2316,7 +2336,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 shared_function_data_index,
                 ..
             } => self.emit_allocate_function(node_id, *executable, *shared_function_data_index)?,
-            Op::AllocateEnvironment { layout } => {
+            Op::AllocateEnvironment { layout } | Op::AllocateFunctionEnvironment { layout } => {
                 self.emit_allocate_environment(node_id, *layout)?;
             }
             Op::InitializeElement { index } => self.emit_initialize_element(node_id, *index)?,
@@ -2343,11 +2363,6 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 if_true,
                 if_false,
             } => self.emit_branch(node_id, *condition, *if_true, *if_false),
-            Op::BranchTruthy {
-                if_true,
-                if_false,
-                fallback,
-            } => self.emit_branch_truthy(node_id, *if_true, *if_false, *fallback),
             Op::BranchOnPc { pc, if_true, if_false } => {
                 let input = self.input(node_id, 0);
                 let label = self.label(*if_true);
@@ -2636,6 +2651,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 self.masm.load32(output, &Address::new(object, size));
             }
             Op::LoadElementsCapacity => self.emit_load_elements_capacity(node_id),
+            Op::LoadElementOrEmpty => self.emit_load_element_or_empty(node_id),
+            Op::LoadElementChecked => self.emit_load_element_checked(node_id),
             Op::AppendElement => self.emit_append_element_node(node_id),
             Op::PopElement => self.emit_pop_element_node(node_id),
             Op::CallArrayPush => self.emit_call_array_push(node_id),
@@ -3299,6 +3316,13 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         let when = |condition: Condition| if invert { condition.invert() } else { condition };
         let scratch = self.pinned.scratch;
         match condition {
+            BranchCondition::Truthy => {
+                let low_bits = self.masm.new_label();
+                self.emit_truthiness(input, low_bits, self.label(if_true), self.label(if_false));
+                self.masm.bind(low_bits);
+                self.masm
+                    .branch_test32(when(Condition::NonZero), input, u32::MAX, target);
+            }
             BranchCondition::Bool => self.masm.branch_test64(when(Condition::NonZero), input, 1, target),
             BranchCondition::Int32(comparison) => {
                 let condition = when(speculation::int32_condition(comparison));
@@ -3316,10 +3340,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             }
             BranchCondition::TaggedEquals { equal } => {
                 let condition = when(if equal { Condition::Equal } else { Condition::NotEqual });
-                match self.input_value(node, 1) {
-                    InputValue::Register(rhs) => self.masm.branch64(condition, input, rhs, target),
-                    InputValue::Constant(bits) => self.branch64_value(condition, input, bits, target),
-                }
+                self.branch_on_tagged_equality(condition, input, node, 1, target);
             }
             BranchCondition::Undefined => {
                 self.masm
@@ -3425,7 +3446,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 );
             }
             BranchCondition::NoInheritedElements => {
-                self.emit_branch_on_no_inherited_elements(node, input, target, invert);
+                self.emit_branch_on_no_inherited_elements(input, self.temp(node, 0), target, invert);
             }
             BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties => {
                 self.emit_branch_on_array_with_realm_array_prototype_and_no_named_properties(
@@ -3524,17 +3545,6 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         }
     }
 
-    fn emit_branch_truthy(&mut self, node: NodeId, if_true: BlockId, if_false: BlockId, fallback: BlockId) {
-        let input = self.input(node, 0);
-        let (true_label, false_label, fallback_label) =
-            (self.label(if_true), self.label(if_false), self.label(fallback));
-        let low_bits = self.masm.new_label();
-        self.emit_truthiness(input, low_bits, true_label, false_label, fallback_label);
-        self.masm.bind(low_bits);
-        self.masm.branch_test32(Condition::NonZero, input, u32::MAX, true_label);
-        self.jump_to(if_false);
-    }
-
     // Generic nodes.
 
     fn load_value(&mut self, dst: Gpr, source: ValueSource) -> Result<(), CompileFailure> {
@@ -3583,15 +3593,15 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         pc: u32,
         call: Option<u32>,
     ) -> Result<Option<OutputSource>, CompileFailure> {
+        let call = call.and_then(|call| self.graph.generic_calls.get(call as usize).copied());
         if opcode == crate::bytecode::OpCode::Call && self.makes_dynamic_calls() {
-            let call = call.and_then(|call| self.graph.generic_calls.get(call as usize).copied());
             self.emit_generic_js_call(executable, pc, call)?;
             return Ok(None);
         }
         if opcode == crate::bytecode::OpCode::CallWithRestArguments
             && self.makes_dynamic_calls()
             && self.snapshot.executables[executable as usize].rest_parameter_is_only_forwarded
-            && self.emit_rest_arguments_call(executable, pc)?
+            && self.emit_rest_arguments_call(executable, pc, call)?
         {
             return Ok(None);
         }
@@ -3602,7 +3612,6 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 | crate::bytecode::OpCode::SuperCallWithForwardedArguments
         ) && self.runtime.construct_stub != 0
         {
-            let call = call.and_then(|call| self.graph.generic_calls.get(call as usize).copied());
             self.emit_generic_construct(executable, pc, call)?;
             return Ok(None);
         }

@@ -13,24 +13,28 @@ use core::ptr::NonNull;
 use crate::css::css_pixels::CssPixelPoint;
 use crate::css::element_states;
 use crate::css::style::arrival_walk::record_hover;
+use crate::css::style::sheet_input::flush_deferred_style_change_event;
 use crate::css::style::sheet_input::host_if_made;
 use crate::css::style::style_nodes::node_for_style_node;
 use crate::css::style::tree::StyleNodeID;
-use crate::dom::bindings::{OnMainThread, main_thread_and_node};
-use crate::dom::cssom_view::{ContentNavigablePointer, MouseEventGeometry, forced_read, layout_node};
+use crate::dom::bindings::main_thread_and_node;
+use crate::dom::bindings::{OnMainThread, may_run_script_and_node};
+use crate::dom::cssom_view::{ContentNavigablePointer, MouseEventGeometry, forced_read, layout_node, unscaled};
 use crate::dom::document::{self, UpdateLayoutReason};
+use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::visual_viewport;
+pub use crate::html::content_viewport::report_viewport_ahead_of_input;
 use crate::html::hover_link::enclosing_link_element;
 pub use crate::html::input_interaction::{
     committed_slider_value, drag_slider_to, end_slider_drag, may_drag_slider, slider_dragged_by_press, slider_value,
 };
-use crate::html::navigable_container::natural_size_of_shown_content_document;
+use crate::html::navigable_container::{natural_size_of_shown_content_document, zoom_of_content_navigable};
 use crate::html::offset_parent::flat_tree_parent_element;
 pub use crate::html::popover::LightDismissEventType;
 pub use crate::html::select_rendering::{choose_pressed_list_box_option, report_list_box_choice};
-use crate::html::{dialog, focus, mouse_selection, press_targets};
+use crate::html::{cursor, dialog, focus, mouse_selection, press_targets};
 use crate::layout::node_data::{
     GENERATED_FOR_AFTER, GENERATED_FOR_BACKDROP, GENERATED_FOR_BEFORE, NodeKind, NodeSlotId,
 };
@@ -158,7 +162,7 @@ fn event_dispatch_target(
 /// Brings the whole layout of `document` up to date for the events of a pointer, and answers whether the document has the
 /// committed box of its viewport.
 pub fn update_layout(cx: impl OnMainThread, document: &NodeCell) -> bool {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     document::update_layout(
         &mut main_thread,
         document,
@@ -180,16 +184,10 @@ pub struct Hit {
     pub index_in_node: usize,
 }
 
-/// Hit tests `document` at `position` in its visual viewport, with the animations that the compositor runs as they were at
-/// the time, if one is given.
-pub fn hit_test(
-    cx: impl OnMainThread,
-    document: &NodeCell,
-    position: CssPixelPoint,
-    visual_animation_sample_time_ns: Option<i64>,
-) -> Option<Hit> {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
-    let hit = mouse_selection::hit_test(&mut main_thread, document, position, visual_animation_sample_time_ns)?;
+/// Hit tests `document` at `position` in its visual viewport.
+pub fn hit_test(cx: impl OnMainThread, document: &NodeCell, position: CssPixelPoint) -> Option<Hit> {
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
+    let hit = mouse_selection::hit_test(&mut main_thread, document, position)?;
     Some(Hit {
         node: hit.node.map(|node| NonNull::from(node.cell())),
         slot: hit.row,
@@ -316,13 +314,19 @@ pub fn position_in_content_navigable(
     let (main_thread, document) = main_thread_and_node(cx, document);
     let geometry = MouseEventGeometry::of_document(&main_thread, document);
     // NB: The paint facts of the box have the natural size as of the last frame, which may be older than the layout.
-    let natural_size = host_if_made(document)?
+    let container = host_if_made(document)?
         .row_identities(forced_read())
         .style_node(slot)
-        .and_then(|container| node_for_style_node(document, container.raw()))
+        .and_then(|container| node_for_style_node(document, container.raw()));
+    let natural_size = container
         .and_then(natural_size_of_shown_content_document)
         .unwrap_or_default();
-    geometry.position_in_content_navigable(slot, &natural_size, position, pointer)
+    let position = geometry.position_in_content_navigable(slot, &natural_size, position, pointer)?;
+    let zoom = container.map_or(1.0, zoom_of_content_navigable);
+    Some(CssPixelPoint::new(
+        unscaled(position.x, zoom),
+        unscaled(position.y, zoom),
+    ))
 }
 
 /// Whether the mouse event with the id `input_event_id` is older than the newest pointer move that `document` heard of,
@@ -340,7 +344,7 @@ pub fn last_handled_pointer_input_event(cx: impl OnMainThread, document: &NodeCe
 
 /// Focuses what a press of a touch or a pen at `position` lands on, as a press of the primary button of a mouse does.
 pub fn focus_for_press(cx: impl OnMainThread, document: &NodeCell, position: CssPixelPoint) {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     mouse_selection::focus_for_press(&mut main_thread, document, position);
 }
 
@@ -386,13 +390,15 @@ pub fn focused_area_of(cx: impl OnMainThread, document: &NodeCell) -> Option<Non
 
 /// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-active
 pub fn set_being_activated(cx: impl OnMainThread, element: &NodeCell, active: bool) {
-    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    let (mut main_thread, element) = may_run_script_and_node(cx, element);
+    flush_deferred_style_change_event(&mut main_thread, element.document());
     element_states::set_being_activated(&mut main_thread, element, active);
 }
 
 /// https://drafts.csswg.org/selectors-4/#useraction-pseudos
 pub fn set_node_and_ancestors_being_activated(cx: impl OnMainThread, node: &NodeCell, active: bool) {
-    let (mut main_thread, node) = main_thread_and_node(cx, node);
+    let (mut main_thread, node) = may_run_script_and_node(cx, node);
+    flush_deferred_style_change_event(&mut main_thread, node.document());
     element_states::set_node_and_ancestors_being_activated(&mut main_thread, Some(node), active);
 }
 
@@ -438,7 +444,7 @@ pub fn run_light_dismiss_activities(
     event_type: LightDismissEventType,
     client: CssPixelPoint,
 ) {
-    let (mut main_thread, target) = main_thread_and_node(cx, target);
+    let (mut main_thread, target) = may_run_script_and_node(cx, target);
     dialog::run_light_dismiss_activities(
         &mut main_thread,
         target,
@@ -451,4 +457,16 @@ pub fn run_light_dismiss_activities(
 /// Maps `position` from the visual viewport of `document` to its layout viewport.
 pub fn map_to_layout_viewport(cx: impl OnMainThread, document: &NodeCell, position: CssPixelPoint) -> CssPixelPoint {
     visual_viewport::map_to_layout_viewport(cx, document, position)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_shows_image_cursor(document: EntryNode<'_>) -> bool {
+    let (_, document) = document.enter();
+    cursor::shows_image_cursor(document)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_refresh_image_cursor(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter_to_run_script();
+    cursor::refresh_image_cursor(&mut main_thread, document);
 }

@@ -20,19 +20,17 @@ use ak::base64;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Object, Realm, RecordedCell, Trace, Value, Vm,
 };
+use libsnapshot_rust::SnapshotInParts;
 use liburl_rust::origin::Origin;
 use libweb_rust::dom::bindings as dom_bindings;
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{ByteString, UsvString};
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_event_target::DomEventTarget;
-use crate::bindings::environment_settings_object::{
-    CppEnvironmentSettingsObject, relevant_settings_object, settings_object_argument,
-};
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Interface, Ref, wrap};
-use crate::bindings::promise::OnceSteps;
+use crate::bindings::promise::{OnceSteps, WaitingSteps};
 use crate::bindings::realm_data::{realm_data, wrapper_world_of};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue};
 use crate::bindings::wrapper::main_world_wrapper;
@@ -104,66 +102,94 @@ pub(crate) fn trusted_types(global_object: Gc<Object>) -> Ref<TrustedTypePolicyF
 
 /// The objects that a Window or a worker global scope creates on first use, which the data of its relevant realm keeps
 /// once it created one.
-#[derive(Default, Trace)]
+#[derive(Default, Trace, SnapshotInParts)]
 pub(crate) struct GlobalScopeObjects {
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location
+    #[snapshot(made_again = "as a hidden object of the realm")]
     pub(crate) location: RecordedCell<Option<Ref<Location>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-locationbar
+    #[snapshot(refused = "the locationbar object of the window")]
     pub(crate) locationbar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-menubar
+    #[snapshot(refused = "the menubar object of the window")]
     pub(crate) menubar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-personalbar
+    #[snapshot(refused = "the personalbar object of the window")]
     pub(crate) personalbar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-scrollbars
+    #[snapshot(refused = "the scrollbars object of the window")]
     pub(crate) scrollbars: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-statusbar
+    #[snapshot(refused = "the statusbar object of the window")]
     pub(crate) statusbar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-toolbar
+    #[snapshot(refused = "the toolbar object of the window")]
     pub(crate) toolbar: RecordedCell<Option<Ref<BarProp>>>,
     /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-external
+    #[snapshot(refused = "the external object of the window")]
     pub(crate) external: RecordedCell<Option<Ref<External>>>,
     /// https://wicg.github.io/speech-api/#dom-window-speechsynthesis
+    #[snapshot(refused = "the speechSynthesis object of the window")]
     pub(crate) speech_synthesis: RecordedCell<Option<Ref<SpeechSynthesis>>>,
     /// https://drafts.csswg.org/cssom-view/#dom-window-screen
+    #[snapshot(refused = "the screen object of the window")]
     pub(crate) screen: RecordedCell<Option<Ref<Screen>>>,
+    #[snapshot(refused = "the crypto object of the window")]
     crypto: RecordedCell<Option<Ref<Crypto>>>,
+    #[snapshot(refused = "the caches object of the window")]
     caches: RecordedCell<Option<Ref<CacheStorage>>>,
+    #[snapshot(refused = "the indexedDB object of the window")]
     indexed_db: RecordedCell<Option<Ref<IDBFactory>>>,
+    #[snapshot(refused = "the trustedTypes object of the window")]
     trusted_types: RecordedCell<Option<Ref<TrustedTypePolicyFactory>>>,
     /// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator
+    #[snapshot(refused = "the navigator object of the window")]
     pub(crate) navigator: RecordedCell<Option<Ref<Navigator>>>,
     /// https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-location
     // NOTE: While the WorkerLocation object is created after the WorkerGlobalScope object, this is not problematic as it
     //       cannot be observed from script.
+    #[snapshot(refused = "a worker")]
     pub(crate) worker_location: RecordedCell<Option<Ref<WorkerLocation>>>,
     /// https://html.spec.whatwg.org/multipage/workers.html#dom-worker-navigator
+    #[snapshot(refused = "a worker")]
     pub(crate) worker_navigator: RecordedCell<Option<Ref<WorkerNavigator>>>,
     // https://storage.spec.whatwg.org/#api
     // Each environment settings object has an associated StorageManager object.
+    #[snapshot(refused = "navigator.storage")]
     pub(crate) storage_manager: RecordedCell<Option<Ref<StorageManager>>>,
     // https://w3c.github.io/web-locks/#navigator-mixins
     // Each environment settings object has a LockManager object.
+    #[snapshot(refused = "navigator.locks")]
     pub(crate) lock_manager: RecordedCell<Option<Ref<LockManager>>>,
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-status
     #[gc(untraced)]
+    #[snapshot(refused = "window.status")]
     pub(crate) status: RefCell<Utf16String>,
     /// https://html.spec.whatwg.org/multipage/webappapis.html#in-error-reporting-mode
+    #[snapshot(waits_for = "an error that is reported")]
     pub(crate) in_error_reporting_mode: Cell<bool>,
     // https://html.spec.whatwg.org/multipage/web-messaging.html#broadcasting-to-other-browsing-contexts
     // The open BroadcastChannel objects with a message or messageerror listener, which this global keeps alive. They're
     // held here rather than rooted — so a channel that's never closed can't keep its global alive.
+    #[snapshot(refused = "a BroadcastChannel")]
     pub(crate) strongly_referenced_broadcast_channels: GcRefCell<Vec<CppEventTarget>>,
     /// https://w3c.github.io/permissions/#garbage-collection
+    #[snapshot(refused = "a PermissionStatus")]
     pub(crate) strongly_referenced_permission_statuses: GcRefCell<Vec<Ref<PermissionStatus>>>,
     /// The objects that this global keeps alive while they have pending activity, by address.
+    #[snapshot(refused = "an object that waits for something")]
     pub(crate) objects_with_pending_activity: GcRefCell<HashMap<usize, CppEventTarget>>,
     /// The associated CookieStore of a Window or a ServiceWorkerGlobalScope, https://cookiestore.spec.whatwg.org/#globals
+    #[snapshot(refused = "the cookieStore object of the window")]
     pub(crate) cookie_store: RecordedCell<Option<Ref<CookieStore>>>,
     /// https://w3c.github.io/ServiceWorker/#service-worker-global-scope-clients
+    #[snapshot(refused = "a worker")]
     pub(crate) service_worker_clients: RecordedCell<Option<Ref<Clients>>>,
     /// The font computer of a WorkerGlobalScope, once something asks for its fonts. That of a Window is its document's.
+    #[snapshot(refused = "a worker")]
     pub(crate) worker_font_computer: RecordedCell<Option<FontComputerRef>>,
     /// The state of an AudioWorkletGlobalScope, which the AudioWorklet that created it makes with it.
+    #[snapshot(refused = "a worklet")]
     pub(crate) audio_worklet_global_scope: RecordedCell<Option<Gc<EmbedderCell<AudioWorkletGlobalScope>>>>,
 }
 
@@ -190,17 +216,6 @@ pub(crate) fn global_scope_objects(vm: &Vm, realm: Gc<Realm>) -> Gc<EmbedderCell
 
 pub(crate) fn global_scope_objects_if_any(vm: &Vm, realm: Gc<Realm>) -> Option<Gc<EmbedderCell<GlobalScopeObjects>>> {
     realm_data(vm, realm).global_scope_objects.get()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_has_pending_activity(
-    global_settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    event_target: &LentCppCell<cpp_class::EventTarget>,
-) -> bool {
-    let (vm, realm) = settings_object_argument(global_settings_object);
-    let address = CppEventTarget::from_lent(event_target).as_ptr().addr();
-    global_scope_objects_if_any(vm, realm)
-        .is_some_and(|objects| objects.objects_with_pending_activity.borrow().contains_key(&address))
 }
 
 pub(super) fn clear_objects_with_pending_activity(vm: &Vm, realm: Gc<Realm>) {
@@ -247,14 +262,8 @@ pub(crate) struct CppWindowOrWorkerGlobalScope(pub(crate) CppEnvironmentSettings
 impl CppWindowOrWorkerGlobalScope {
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#run-steps-after-a-timeout
     // NB: Returns the key of the timer, which cancel_timeout_steps() takes.
-    pub(crate) fn run_steps_after_a_timeout<C: Trace + Clone + 'static>(
-        &self,
-        vm: &Vm,
-        milliseconds: u64,
-        captures: C,
-        steps: fn(&Vm, C),
-    ) -> i32 {
-        let steps = OnceSteps::new(vm, captures, steps);
+    pub(crate) fn run_steps_after_a_timeout(&self, vm: &Vm, milliseconds: u64, steps: impl WaitingSteps) -> i32 {
+        let steps = OnceSteps::new(vm, steps);
         GlobalTimers::run_steps_after_a_timeout(timers_of(vm, self.0.global_object()), vm, milliseconds, steps)
     }
 
@@ -391,7 +400,7 @@ pub(crate) fn atob(
 
 /// The global object of the global scope, a Window or a WorkerGlobalScope: its wrapper in the main world.
 fn global_object_of(this: &DomEventTarget) -> Gc<Object> {
-    // SAFETY: The global scope is a live Bindings::GCAllocatedWrappable.
+    // SAFETY: The global scope is a live Bindings::Wrappable.
     unsafe { main_world_wrapper(NonNull::from(this.cell()).cast()) }
         .expect("a global scope has its wrapper in the main world")
 }
@@ -472,7 +481,7 @@ pub(crate) fn queue_microtask(
     callback: CallbackFunction,
 ) -> WebIdlResult<()> {
     // NB: The realm of the global object, which is that of its wrapper in the main world.
-    // SAFETY: The global scope is a live Bindings::GCAllocatedWrappable.
+    // SAFETY: The global scope is a live Bindings::Wrappable.
     let wrapper = unsafe { dom_bindings::wrappable_main_world_wrapper(NonNull::from(this.cell()).cast()) };
     // SAFETY: The weak reference holds a live wrapper.
     let global_realm = wrapper.map_or(cx.realm(), |wrapper| unsafe {

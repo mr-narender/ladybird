@@ -15,7 +15,6 @@
 #include <LibCompositing/Types.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
-#include <LibGC/Weak.h>
 #include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Export.h>
@@ -23,8 +22,6 @@
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Page/Pointers.h>
 #include <LibWeb/Painting/Forward.h>
-#include <LibWebCommon/Clipboard/SystemClipboard.h>
-#include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/Page/EventResult.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/InputTrace.h>
@@ -90,44 +87,26 @@ public:
     void update_hover_at(CSSPixelPoint visual_viewport_position, GC::Ptr<DOM::Node> hover_target = {});
     // Call once per rendering update, after its layout and before it paints.
     void update_hover_after_rendering_update();
-    // Whether a frame that landed may have moved what is under the pointer: it has other hit-test items than the frame
-    // before it, or it places the items it kept through other visual contexts.
-    enum class FramePlacement {
-        Unchanged,
-        Changed,
-    };
-    // Call once a frame landed, or presented nothing.
-    void note_frame_landed(FramePlacement);
+    void note_hover_may_be_stale();
+    // The color or the color scheme that an image cursor is painted with may change, and its image may finish loading,
+    // without a change to where the hover belongs.
+    void note_image_cursor_may_be_stale();
     // Call where the hover may be stale (see EventLoop::note_hover_may_be_stale). Answers whether it still is: a
     // frame to come shows what it waits for.
     bool update_hover_where_the_pointer_rests(HTML::HoverUpdatePoint);
-    // Call as the compositor reports a frame of a transform animation it runs that moved content under the pointer at
-    // rest, or away from it. The hover follows with the animations sampled at the frame's time.
-    void note_animated_content_moved_under_pointer(i64 frame_time_nanoseconds);
-    GC::Ptr<DOM::Node> target_node_for_mouse_position(CSSPixelPoint);
+    UniqueNodeID element_id_at_mouse_position(CSSPixelPoint);
 
     // The compositor left a key behind that it scrolled for later input since, which scrolls nothing anymore.
     EventResult handle_keydown(Web::KeyEvent const&, bool was_left_behind_by_compositor);
     EventResult handle_keyup(Web::KeyEvent const&);
-    struct KeyboardScrollSnapshot {
-        Compositing::KeyboardScrollState state;
-        Vector<GC::Weak<DOM::EventTarget>> event_path;
-        GC::Weak<DOM::Node> scroll_target;
-    };
-    KeyboardScrollSnapshot keyboard_scroll_snapshot() const;
+    // What the compositor scrolls for keys, for a frame of the active document, see Rust/src/html/keyboard_scroll.rs.
+    Compositing::KeyboardScrollState take_keyboard_scroll_state(DOM::Document&) const;
 
     // A step of the handling of a key in the document, see Rust/src/html/key_input.rs.
     static DOM::RustFFI::EventResult key_input_step(DOM::Node* document, DOM::RustFFI::EventHandlerStep, u32 modifiers);
 
     EventResult handle_drag_and_drop_event(DragEvent::Type, CSSPixelPoint, CSSPixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, Vector<HTML::SelectedFile> files);
     EventResult handle_pinch_event(CSSPixelPoint, PinchEvent const&, Optional<RemoteInputEventTarget>* remote_target);
-    [[nodiscard]] EventResult perform_paste_action(Clipboard::PasteMode);
-    // A null system_clipboard_data stands for text the UI process pastes in its place, like the primary selection.
-    EventResult perform_paste_action(Vector<Clipboard::SystemClipboardItem>* system_clipboard_data, Utf16String const& text = {});
-
-    void handle_gamepad_connected(Gamepad::GamepadDescription const&);
-    void handle_gamepad_updated(Gamepad::GamepadState const&);
-    void handle_gamepad_disconnected(Gamepad::GamepadHandle);
 
     void process_auto_scroll(double frame_timestamp);
 
@@ -155,15 +134,12 @@ private:
     EventResult finish_pointer_input(EventResult, PointerInputOutcome const&, u32 button, u32 modifiers, Optional<RemoteInputEventTarget>* remote_target);
     void show_context_menu(ContextMenu const&, unsigned modifiers, String extension_options);
 
-    void note_hover_may_be_stale();
     bool has_committed_root_box() const;
 
     GC::Ref<HTML::LocalNavigable> m_navigable;
 
-    // The time of the compositor's frame whose animations moved what is under the pointer, which the hover samples
-    // them at.
-    Optional<i64> m_visual_animation_sample_time_nanoseconds;
     bool m_handling_outdated_input { false };
+    bool m_hover_may_be_stale { false };
     // The UI process's id of the input event being handled, or 0.
     u64 m_handling_input_event_id { 0 };
     GC::Ptr<GC::ForeignCell> m_pointers;

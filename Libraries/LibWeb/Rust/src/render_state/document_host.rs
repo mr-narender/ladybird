@@ -83,9 +83,13 @@ pub struct DocumentHost {
     compositor_animations: RefCell<Vec<VisualAnimation>>,
     /// Whether the visual context tree currently holds any published compositor animations.
     has_published_compositor_animations: Cell<bool>,
-    /// Whether the host scrolled a box since the last layout update, in a document that may have boxes laid out with
-    /// position options.
+    /// Whether the host scrolled a box since the last layout update, in a document that may have boxes laid out by where
+    /// their anchors are scrolled to.
     scrolled_since_layout_update: Cell<bool>,
+    /// Whether an element may have been given a last remembered size.
+    may_have_last_remembered_sizes: Cell<bool>,
+    /// The device pixels per CSS pixel the render state was told last.
+    published_device_pixels_per_css_pixel: Cell<f64>,
     /// Where the document's boxes are scrolled to, as the host refreshed it last: what its queries map through, and its
     /// frames take to the compositor. It is handed out by reference count, as the rows are.
     scroll_state: RefCell<Rc<ScrollStateSnapshot>>,
@@ -250,6 +254,8 @@ impl DocumentHost {
             compositor_animations: RefCell::default(),
             has_published_compositor_animations: Cell::new(false),
             scrolled_since_layout_update: Cell::new(false),
+            may_have_last_remembered_sizes: Cell::new(false),
+            published_device_pixels_per_css_pixel: Cell::new(1.0),
             scroll_state: RefCell::default(),
             viewport_mapping_trees: RefCell::default(),
             vector_image: RefCell::default(),
@@ -978,6 +984,12 @@ impl DocumentHost {
         self.facts_where(|moves| !moves.arena_facts).map(|facts| facts.arena)
     }
 
+    /// Whether the last layout had boxes with a default anchor box.
+    pub(crate) fn last_layout_had_default_anchors(&self) -> bool {
+        self.facts_where(|_| true)
+            .is_some_and(|facts| facts.arena.may_have_default_scroll_shift_anchor)
+    }
+
     /// Whether the document's layout is up to date as of every write the host made, unless its layout tree update marks
     /// ask for a build of it, where the host knows: a write only ever leaves layout staler, and only a layout round, or
     /// a frame's, lays it out, so stale layout stays stale until one runs, and fresh layout stays fresh until the host
@@ -1287,6 +1299,16 @@ impl DocumentHost {
         self.changes.set_aside();
     }
 
+    /// Whether a write the host set aside marks the box of the row `row`, or the box `marked_box`, for layout: the host
+    /// then reads that box as a frame that flew laid it out, without the write.
+    pub(crate) fn sets_aside_layout_of(
+        &self,
+        row: crate::layout::node_data::NodeSlotId,
+        marked_box: crate::layout::tree_update_marks::MarkedBox,
+    ) -> bool {
+        self.changes.sets_aside_layout_of(row, marked_box)
+    }
+
     /// Queues the writes the host set aside behind those it queued meanwhile. Returns whether any of them stales the
     /// paint and hit testing properties.
     pub(crate) fn queue_writes_set_aside(&self) -> bool {
@@ -1376,9 +1398,9 @@ impl DocumentHost {
             || self.shared.text_rows_noted_for_first_paint.load(Ordering::Relaxed)
     }
 
-    /// Whether some element may have random base values to keep, which only then is worth asking the render state.
-    pub(crate) fn element_random_base_values_may_exist(&self) -> bool {
-        self.shared.element_random_base_values_exist.load(Ordering::Relaxed)
+    /// Whether random() may have drawn a base value. Only then is it worth asking the render state for those of an element.
+    pub(crate) fn random_base_values_may_have_been_drawn(&self) -> bool {
+        self.shared.random_base_values_have_been_drawn.load(Ordering::Relaxed)
     }
 
     /// Whether a job of the host made the document's render state.
@@ -1844,11 +1866,23 @@ impl DocumentHost {
     pub(crate) fn note_scrolled_since_layout_update(&self) {
         if self
             .known_arena_facts()
-            .is_some_and(|facts| !facts.may_have_position_options)
+            .is_some_and(|facts| !facts.may_lay_out_boxes_by_scrolled_anchors)
         {
             return;
         }
         self.scrolled_since_layout_update.set(true);
+    }
+
+    pub(crate) fn note_may_have_last_remembered_sizes(&self) {
+        self.may_have_last_remembered_sizes.set(true);
+    }
+
+    pub(crate) fn may_have_last_remembered_sizes(&self) -> bool {
+        self.may_have_last_remembered_sizes.get()
+    }
+
+    pub(crate) fn replace_published_device_pixels_per_css_pixel(&self, scale: f64) -> f64 {
+        self.published_device_pixels_per_css_pixel.replace(scale)
     }
 
     pub(crate) fn take_scrolled_since_layout_update(&self) -> bool {

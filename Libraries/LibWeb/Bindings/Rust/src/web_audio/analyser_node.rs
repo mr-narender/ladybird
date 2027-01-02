@@ -95,7 +95,6 @@ impl AnalyserNode {
             frequency_data_cache_time: Cell::new(None),
         });
         node.node.set_this(AnyAudioNode::AnalyserNode(node));
-        node.node.event_target().set_owner(node);
         node.set_fft_size_without_validation(options.fft_size);
 
         // Default options for channel count and interpretation
@@ -308,6 +307,9 @@ impl AnalyserNode {
             return Ok(());
         }
         let count = typed_array_length(&record).min(self.fft_size.get() as usize / 2);
+        if count == 0 {
+            return Ok(());
+        }
         array
             .viewed_array_buffer()
             .overwrite(array.byte_offset(), &byte_data[..count]);
@@ -356,6 +358,9 @@ impl AnalyserNode {
             return Ok(());
         }
         let count = typed_array_length(&record).min(self.fft_size.get() as usize);
+        if count == 0 {
+            return Ok(());
+        }
         array
             .viewed_array_buffer()
             .overwrite(array.byte_offset(), &byte_data[..count]);

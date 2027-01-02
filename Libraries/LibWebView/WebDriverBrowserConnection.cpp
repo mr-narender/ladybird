@@ -55,7 +55,7 @@ static Optional<ViewImplementation&> view_for_navigation(u64 view_id, IPC::Reply
         reply(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "Window not found"sv));
         return {};
     }
-    if (!view->ensure_page_for_discarded_tab()) {
+    if (!view->ensure_page_to_load_in()) {
         reply(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, "Could not restore the discarded tab"sv));
         return {};
     }
@@ -95,8 +95,8 @@ void WebDriverBrowserConnection::navigate_to(String window_handle, URL::URL url,
         // NB: "Navigate to a javascript: URL" can evaluate without producing a new Document,
         //     in which case "we will not perform a navigation".
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
-        // A discarded document has no host. CanonicalNavigable loads it again even for a fragment.
-        auto is_same_document_fragment_navigation = !view->has_discarded_document()
+        // A discarded or crashed document has no host. CanonicalNavigable loads it again even for a fragment.
+        auto is_same_document_fragment_navigation = view->traversable().active_document().host()
             && url.fragment().has_value()
             && url.equals(current_url, URL::ExcludeFragment::Yes);
         if (url.scheme() != "javascript"sv && !is_same_document_fragment_navigation)

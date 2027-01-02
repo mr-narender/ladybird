@@ -418,6 +418,7 @@ impl PaintPreparationFacts {
 }
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     fn web_dom_document_paint_preparation_facts(document: &NodeCell, facts: &mut PaintPreparationFacts);
 }
 
@@ -1058,15 +1059,8 @@ pub(crate) fn svg_paint_resource_requests(arena: &mut LayoutNodeArena) -> Option
             .as_slice()
             .iter()
             .filter(|operation| operation.kind == crate::painting::css_filter::FILTER_KIND_URL)
-            .map(|operation| {
-                // SAFETY: The row's style holds the value live; the request holds a reference of its
-                // own, as the host may restyle the row while it resolves.
-                unsafe {
-                    crate::css::style_value::RetainedStyleValueData::from_retained_optional_pointer(
-                        crate::css::style_value::retain_style_value(operation.url_value.pointer.cast()),
-                    )
-                }
-            })
+            // NB: The request holds a reference of its own, as the host may restyle the row while it resolves.
+            .map(|operation| operation.url_value.clone())
             .collect();
         requests.push(SvgPaintResourceRequest::Filter { slot, kind, urls });
     }

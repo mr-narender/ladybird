@@ -354,7 +354,6 @@ fn worker_block_merging_and_shorthand_expansion_only_use_thread_safe_callbacks()
         assert_eq!(margin.properties().len(), 1);
         assert!(margin.properties().get(0).unwrap().important);
         let sheet = parse(&utf16("a { margin: var(--gap) }"), &super::tests::parse_context());
-        assert!(sheet.declarations.is_empty());
         let expanded = sheet.root(0).declaration_block().cloned().unwrap();
         drop(sheet);
         assert_eq!(expanded.properties().len(), 5);
@@ -370,11 +369,10 @@ fn worker_block_merging_and_shorthand_expansion_only_use_thread_safe_callbacks()
 
 #[test]
 fn value_graphs_are_shared_and_destroyed_without_worker_callbacks() {
-    use crate::css::style_value::{StyleValueData, optional_style_values_equal};
+    use crate::css::style_value::StyleValueData;
     let sheet = parse_shared_on_worker(
         "a { grid-template-columns: repeat(2, [é] minmax(10px, 1fr)); width: calc(1em + 2px); --custom: var(--é, [nested tokens]); content: '😀'; background-image: url(image.png); filter: url(image.png) }",
     );
-    assert!(sheet.declarations.is_empty());
     let block = first_rule_block(&sheet);
     let values: Vec<_> = block
         .properties()
@@ -396,7 +394,7 @@ fn value_graphs_are_shared_and_destroyed_without_worker_callbacks() {
             for value in values {
                 for _ in 0..100 {
                     let copy = value.clone();
-                    assert!(optional_style_values_equal(Some(&value), Some(&copy)));
+                    assert!(value == copy);
                     assert!(!serialize_style_value_to_utf16(&copy).is_empty());
                 }
             }
@@ -409,7 +407,6 @@ fn value_graphs_are_shared_and_destroyed_without_worker_callbacks() {
     let sheet = parse_shared_on_worker(
         "a { position-anchor: --shared-name; color: ReD; grid-template-columns: [shared-name] 1fr; content: 'text' }",
     );
-    assert!(sheet.declarations.is_empty());
     assert_eq!(first_rule_block(&sheet).properties().len(), 4);
     let value = first_rule_block(&sheet).properties().get(0).unwrap().value.clone();
     drop(sheet);
@@ -421,9 +418,8 @@ fn value_graphs_are_shared_and_destroyed_without_worker_callbacks() {
         &utf16("b { position-anchor: --shared-name }"),
         &super::tests::parse_context(),
     );
-    assert!(second.declarations.is_empty());
     let other = &first_rule_block(&second).properties().get(0).unwrap().value;
-    assert!(optional_style_values_equal(Some(&value), Some(other)));
+    assert!(value == **other);
 }
 
 #[test]
@@ -712,14 +708,12 @@ fn retained_values_do_not_keep_the_sheet_in_the_cache() {
     let source = utf16(".weak-cache-owner { width: 13.25px }");
     let context = super::tests::parse_context();
     let first = parse(&source, &context);
-    assert!(first.declarations.is_empty());
     let retained = first_rule_block(&first).properties().get(0).unwrap().value.clone();
     let second_reference = retained.clone();
     let weak = Arc::downgrade(&first);
     drop(first);
     assert!(weak.upgrade().is_none());
     let second = parse(&source, &context);
-    assert!(second.declarations.is_empty());
     assert!(!StyleValueArc::ptr_eq(
         &retained,
         &first_rule_block(&second).properties().get(0).unwrap().value
@@ -733,7 +727,6 @@ fn retained_values_do_not_keep_the_sheet_in_the_cache() {
 fn published_sheet_owns_non_ascii_declarations() {
     let sheet = parse_shared_on_worker(".é😀 { width: 13px; --é😀: value }");
     assert_eq!(sheet.roots.len(), 1);
-    assert!(sheet.declarations.is_empty());
     assert!(sheet.root(0).selectors().is_some());
     assert_eq!(
         first_rule_block(&sheet)

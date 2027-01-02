@@ -17,6 +17,7 @@
 //! may be of a class that overrides the method.
 
 use ak::Utf16FlyString;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{Class, Extends, GcCell, class_of, define_cell};
 use crate::gc::class_id::ClassId;
@@ -36,7 +37,7 @@ use crate::runtime::object_environment::OBJECT_ENVIRONMENT_METHODS;
 use libjs_abi::value as nan_box;
 
 /// The [[ThisBindingStatus]] of a function Environment Record, which Environment keeps to pack better.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 #[repr(u8)]
 pub enum ThisBindingStatus {
     Lexical,
@@ -56,7 +57,7 @@ impl ThisBindingStatus {
 }
 
 /// Mirrors JS::Environment::InitializeBindingHint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum InitializeBindingHint {
     Normal,
     SyncDispose,
@@ -277,6 +278,11 @@ impl Value {
     /// An environment as the interpreter keeps it in a register: a cell value without a more specific tag.
     pub fn from_environment<T: GcCell + Extends<Environment>>(environment: Gc<T>) -> Self {
         Self::with_cell_tag(nan_box::IS_CELL_BIT, environment.upcast::<Environment>())
+    }
+
+    /// The environment the value holds, if it holds one.
+    pub fn to_environment(self) -> Option<Gc<Environment>> {
+        (self.is_cell() && class_of(self.as_cell()).is_subclass_of(Environment::CLASS)).then(|| self.as_environment())
     }
 
     /// The environment the value holds, which must be one.

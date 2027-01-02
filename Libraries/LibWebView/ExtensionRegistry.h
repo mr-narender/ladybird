@@ -179,7 +179,11 @@ public:
     void did_deliver_install_event(Extension const&);
     // Holds the requests that the blocking webRequest listeners of the extension's background page in its last session
     // match, as other browsers do at start, until Extension::clear_primed_web_request_listeners().
-    void prime_web_request_listeners(Extension&);
+    enum class OnlyThoseOfProxies : u8 {
+        No,
+        Yes,
+    };
+    void prime_web_request_listeners(Extension&, OnlyThoseOfProxies);
     // Keeps the blocking webRequest listeners of the document, the background page of the extension, for its next start.
     void record_blocking_web_request_listeners(Extension const&, Web::HTML::CrossProcessId background_document);
     // Loads the extension with the ID, which was unloaded, again from where it last loaded, so that what changed in its
@@ -249,7 +253,10 @@ public:
 
     // The settings, as "namespace.name", whose controlling extension or value changed since the last call.
     Vector<String> take_changed_settings();
+    // Keeps the values that extensions gave settings of the browser for their next start.
+    void keep_browser_settings();
     static bool network_prediction_enabled();
+    static bool webrtc_may_bypass_proxies();
     RefPtr<Extension> find_by_uuid(StringView uuid) const;
     // The extension whose files the URL names, if it is an extension URL of a loaded extension.
     RefPtr<Extension> extension_for_url(URL::URL const&) const;

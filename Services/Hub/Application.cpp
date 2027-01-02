@@ -5,15 +5,13 @@
  */
 
 #include <AK/Hex.h>
-#include <AK/MemoryStream.h>
-#include <AK/Queue.h>
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
 #include <Hub/HubCalls.h>
 #include <Hub/HubRustFFI.h>
 #include <Hub/Proxies.h>
 #include <LibCore/EventLoop.h>
-#include <LibIPC/Decoder.h>
+#include <LibIPC/EncodedBytes.h>
 #include <LibURL/URL.h>
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -42,10 +40,7 @@ Hub::UIInfo const* Application::ui_info() const
         auto bytes = decode_hex(m_ui_arguments.encoded_info);
         if (bytes.is_error())
             return nullptr;
-        FixedMemoryStream stream { bytes.value().bytes() };
-        Queue<IPC::Attachment> attachments;
-        IPC::Decoder decoder { stream, attachments };
-        auto info = decoder.decode<Hub::UIInfo>();
+        auto info = IPC::decode_from_bytes<Hub::UIInfo>(bytes.value());
         if (info.is_error())
             return nullptr;
         m_ui_info = info.release_value();
@@ -97,6 +92,7 @@ Application::~Application()
     close_all_extension_sidebars();
     close_all_extension_popups();
     FFI::hub_destroy_browser(m_browser);
+    views_being_unloaded().clear();
 }
 
 View& Application::create_view(View::InitialState initial_state, WebView::CanonicalTraversable& traversable)
@@ -112,12 +108,19 @@ View* Application::create_view_for_new_tab(View::InitialState initial_state)
     return create_view(move(initial_state), nullptr);
 }
 
+static void destroy_closed_view(View* view)
+{
+    auto owned_view = adopt_own(*view);
+    if (view->is_tab())
+        WebView::ViewImplementation::destroy_after_unload(move(owned_view));
+}
+
 View* Application::create_view(View::InitialState initial_state, WebView::CanonicalTraversable* traversable)
 {
     auto* view = new View(move(initial_state));
     FFI::NativeView native {
         .object = view,
-        .destroy = [](View* view) { delete view; },
+        .destroy = destroy_closed_view,
         .is_tab = view->is_tab(),
         .is_private = view->is_private() == WebView::IsPrivate::Yes,
     };

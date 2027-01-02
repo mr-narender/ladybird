@@ -32,6 +32,7 @@ use core::ptr::NonNull;
 
 use ak::fly_string_raw;
 use libgc_api::member::store_member;
+use libsnapshot_rust::{SnapshotInParts, Writer};
 use smallvec::SmallVec;
 
 use super::blocking_wheel_handlers;
@@ -39,9 +40,7 @@ use super::cssom_view::document_element;
 use super::dispatch;
 use super::document::request_rendering_update;
 use super::event_target::EventTargetRef;
-use super::event_target::RawEventTargetRef;
 use super::event_target::RustEventTargetCore;
-use super::hooks;
 use super::layout_invalidation::set_needs_repaint_and_hit_test;
 use super::node::NodeCell;
 use super::node::compress;
@@ -52,11 +51,14 @@ use super::node_core::NodePointer;
 use super::node_ref::NodeRef;
 use super::node_ref::RawNodeRef;
 use crate::css::style::reaction_application::{DisplayListInvalidation, set_needs_to_record_display_list};
+use crate::dom::document::request_frame_for_pending_repaint;
 use crate::html::body::body_element;
+use crate::html::keyboard_scroll;
 use crate::html::navigable::LocalNavigableRef;
 use crate::html::navigable_container::node_navigable;
 use crate::html::window::WindowCore;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// The offset of the JavaScript object in a WebIDL::CallbackType, which the bindings check against the cell that they
 /// allocate.
@@ -86,7 +88,8 @@ pub struct EventListenerFields {
     _cell_header: [u8; 16],
     /// The EVENT_LISTENER_* flags.
     flags: Cell<u8>,
-    _callback_cell: Cell<u32>,
+    /// The cell that the engine gave the callback in, or null for a listener that script added.
+    callback_cell: Cell<u32>,
     /// The raw word of the interned string of the listener's type.
     /// https://dom.spec.whatwg.org/#event-listener-type
     type_: UnsafeCell<usize>,
@@ -224,6 +227,11 @@ impl EventListenerRef {
         Self { cell: cell.cast() }
     }
 
+    /// The start of the cell of the listener.
+    pub fn cell(self) -> NonNull<c_void> {
+        self.cell.cast()
+    }
+
     /// https://dom.spec.whatwg.org/#event-listener-callback
     #[inline(always)]
     pub fn callback(&self) -> ListenerCallback<'_> {
@@ -249,6 +257,15 @@ impl EventListenerRef {
 /// Keep the first four listeners in the target's data. Each takes one compressed pointer.
 #[derive(Default)]
 pub(super) struct EventListenerList(UnsafeCell<SmallVec<[EventListenerMember; 4]>>);
+
+/// The record of the target has the listeners that script added, see SavedListeners in the bindings.
+impl SnapshotInParts for EventListenerList {
+    fn refuse_what_files_lack(&self, writer: &mut Writer<'_>) {
+        if (0..self.len()).any(|index| self.get(index).fields().callback_cell.get() != 0) {
+            writer.refuse("an event listener of the engine");
+        }
+    }
+}
 
 /// A field that holds a listener.
 #[repr(transparent)]
@@ -354,15 +371,18 @@ pub(crate) fn event_type_summary_bit(type_raw: usize) -> u16 {
 /// The event listener list of `target`, if it ever needed one.
 #[inline(always)]
 fn listener_list(target: &EventTargetRef) -> Option<&EventListenerList> {
-    // SAFETY: The target is alive for as long as the reference is held, and keeps its data until it dies.
-    unsafe { target.prefix().data.listener_list() }
+    target.prefix().data.get().map(|data| &data.listener_list)
 }
 
 /// The event listener list of `target`, which this makes if the target never needed one before.
 #[inline(always)]
 fn ensure_listener_list(target: &EventTargetRef) -> &EventListenerList {
-    // SAFETY: The target is alive for as long as the reference is held, and keeps its data until it dies.
-    unsafe { &target.prefix().data.ensure().listener_list }
+    &target.prefix().data.ensure().listener_list
+}
+
+/// The listeners of the event listener list of `target`, in order.
+pub(super) fn event_listeners(target: &EventTargetRef) -> Vec<EventListenerRef> {
+    listener_list(target).map_or_else(Vec::new, |list| (0..list.len()).map(|index| list.get(index)).collect())
 }
 
 /// Works the listener type summaries of `target`'s core out again from its listeners.
@@ -412,7 +432,7 @@ pub(super) fn default_passive_value_of_type(event_type: usize, event_target: Eve
 }
 
 unsafe extern "C" {
-    fn web_page_keyboard_scroll_event_path_changed(document: RawNodeRef, target: RawEventTargetRef);
+    // None of these runs script, or updates style or layout.
     fn web_page_invalidate_compositor_wheel_event_listener_state(document: RawNodeRef);
     fn web_page_update_needs_beforeunload_check(document: RawNodeRef);
 }
@@ -440,7 +460,16 @@ fn invalidate_compositor_wheel_event_listener_state(
         document,
         DisplayListInvalidation::PaintCommandsAndHitTestList,
     );
-    hooks::request_frame_for_pending_repaint(main_thread, document);
+    request_frame_for_pending_repaint(document);
+}
+
+/// The node document of `target`, a node, or the associated document of a window.
+fn document_of_event_target(target: EventTargetRef) -> Option<NodeRef> {
+    if target.is_window() {
+        WindowCore::of_event_target(&target).associated_document()
+    } else {
+        target.as_node().map(NodeRef::document)
+    }
 }
 
 /// Runs no script.
@@ -456,12 +485,7 @@ pub(super) fn event_listener_list_changed(
     }
     let node = target.as_node();
     let is_window = target.is_window();
-    let document = if is_window {
-        WindowCore::of_event_target(&target).associated_document()
-    } else {
-        node.map(NodeRef::document)
-    };
-    let Some(document) = document else {
+    let Some(document) = document_of_event_target(target) else {
         return;
     };
     let fields = listener.fields();
@@ -472,8 +496,7 @@ pub(super) fn event_listener_list_changed(
             }
         }
         fly_string_raw!("keydown") | fly_string_raw!("keypress") => {
-            // SAFETY: The document and the target are live.
-            unsafe { web_page_keyboard_scroll_event_path_changed(document, target) };
+            keyboard_scroll::keyboard_listeners_changed(document, target);
         }
         fly_string_raw!("wheel") | fly_string_raw!("mousewheel") if fields.passive() != Some(true) => {
             invalidate_compositor_wheel_event_listener_state(main_thread, target, document);
@@ -487,7 +510,6 @@ pub(super) fn event_listener_list_changed(
         | fly_string_raw!("webkitAnimationStart")
             if added =>
         {
-            prepare_to_observe_css_animation_events(document);
             request_rendering_update(document);
         }
         fly_string_raw!("beforeunload") if is_window => {
@@ -664,7 +686,7 @@ pub(super) fn with_cloned_listeners(
 /// Appends `listener`, which `target`'s event listener list has no match for, and runs the steps that follow.
 /// https://dom.spec.whatwg.org/#add-an-event-listener
 pub(super) fn append_event_listener(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     target: EventTargetRef,
     listener: EventListenerRef,
 ) {
@@ -683,6 +705,21 @@ pub(super) fn append_event_listener(
         false => core.set_listener_types(core.capture_listener_types(), core.bubble_listener_types() | bit),
     }
     event_listener_list_changed(main_thread, target, listener, true);
+
+    if matches!(
+        type_raw,
+        fly_string_raw!("animationcancel")
+            | fly_string_raw!("animationend")
+            | fly_string_raw!("animationiteration")
+            | fly_string_raw!("animationstart")
+            | fly_string_raw!("webkitAnimationEnd")
+            | fly_string_raw!("webkitAnimationIteration")
+            | fly_string_raw!("webkitAnimationStart")
+    ) && RustEventTargetCore::of_event_target(&target).is_none()
+        && let Some(document) = document_of_event_target(target)
+    {
+        prepare_to_observe_css_animation_events(main_thread, document);
+    }
 }
 
 /// https://dom.spec.whatwg.org/#remove-all-event-listeners
@@ -720,6 +757,11 @@ pub enum EventListenerQuery {
     BlockingKeyboard,
     /// Whether the list has a wheel or mousewheel listener whose passive is not true, which blocks wheel scrolling.
     BlockingWheel,
+}
+
+/// Whether `target` has a keydown or keypress listener whose passive is not true, which blocks keyboard scrolling.
+pub(crate) fn has_blocking_keyboard_listener(target: &EventTargetRef) -> bool {
+    event_listener_list_has(target, EventListenerQuery::BlockingKeyboard, 0)
 }
 
 #[unsafe(no_mangle)]

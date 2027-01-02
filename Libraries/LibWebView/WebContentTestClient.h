@@ -31,9 +31,9 @@ private:
     virtual void die() override;
 
     virtual WebContentTestClientPageStub* page_stub(Web::PageId const&) override;
-    virtual void did_expire_cookies_with_time_offset(AK::Duration) override;
+    virtual void did_expire_cookies_with_time_offset(String host, AK::Duration offset) override;
     virtual void did_spoof_document_origin_for_testing(Web::PageId, Web::HTML::EnvironmentId environment_id, URL::Origin) override;
-    virtual void did_store_hsts_policy_for_testing(String domain, HTTP::HSTS::ParsedHSTSPolicy) override;
+    virtual void did_store_hsts_policy_for_testing(String domain, AK::Duration max_age, bool include_sub_domains) override;
     virtual void did_request_clear_storage_for_testing(Web::PageId, Web::StorageAPI::StorageEndpointType, Web::HTML::EnvironmentId environment_id) override;
     virtual Messages::WebContentTestClient::DidRequestEchoServerHostnameResponse did_request_echo_server_hostname(Web::PageId page_id) override;
     virtual Messages::WebContentTestClient::DidRequestUiProcessSessionHistoryForTestingResponse did_request_ui_process_session_history_for_testing(Web::PageId page_id) override;
@@ -46,6 +46,7 @@ private:
     virtual Messages::WebContentTestClient::DidRequestTabIsCapturingVideoForTestingResponse did_request_tab_is_capturing_video_for_testing(Web::PageId page_id) override;
     virtual void report_audio_capture_for_testing(Web::PageId page_id, Web::PageId labelled_page_id, bool capturing) override;
     virtual void retire_picture_in_picture_window_for_testing(Web::PageId page_id) override;
+    virtual void set_blocks_pop_ups_for_testing(Web::PageId page_id, bool blocks) override;
     virtual Messages::WebContentTestClient::DidRequestTabAudibilityTransitionsForTestingResponse did_request_tab_audibility_transitions_for_testing(Web::PageId page_id) override;
     virtual Messages::WebContentTestClient::DidRequestHasPopulatedDocumentForTestingResponse did_request_has_populated_document_for_testing(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual Messages::WebContentTestClient::DidRequestCaptureSessionHistorySnapshotForTestingResponse did_request_capture_session_history_snapshot_for_testing(Web::PageId page_id) override;

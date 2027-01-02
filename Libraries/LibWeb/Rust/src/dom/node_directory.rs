@@ -22,7 +22,7 @@ use core::ptr::NonNull;
 
 use super::node::NodeCell;
 use super::node_ref::NodeRef;
-use crate::stage::MainThread;
+use crate::stage::{MainThread, OnMainThread};
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -110,11 +110,12 @@ pub(crate) fn unique_id(main_thread: &mut MainThread<'_>, node: NodeRef) -> i64 
     unique_id_of_slot(directory, index)
 }
 
-/// Frees the slot of `node`, if it has one.
+/// Frees the slot of `node`, which LibGC is finalizing, if it has one.
 ///
-/// NB: The node keeps the index of the slot, so that the finalizer of a subclass that runs after DOM::Node's still reads
-///     the unique ID the node had.
-fn free_slot(main_thread: &mut MainThread<'_>, node: NodeRef) {
+/// NB: The node keeps the index of the slot, so that a finalizer that runs after this still reads the unique ID the
+///     node had.
+#[inline]
+pub(super) fn free_slot(main_thread: &mut MainThread<'_>, node: NodeRef) {
     let index = node.node_directory_slot().get();
     if index == 0 {
         return;
@@ -150,14 +151,23 @@ pub unsafe extern "C" fn rust_dom_node_from_unique_id(unique_id: i64) -> Option<
     live_node_slot(&mut main_thread, unique_id)
 }
 
+/// The unique ID of `node`, if it is an element, or else of the element around it, which can be the host of its shadow
+/// tree.
+pub fn unique_id_of_closest_element(cx: impl OnMainThread, node: &NodeCell) -> Option<i64> {
+    let (mut main_thread, node) = crate::dom::bindings::main_thread_and_node(cx, node);
+    core::iter::successors(Some(node), |node| node.parent().or_else(|| node.host()))
+        .find(|node| node.is_element())
+        .map(|element| unique_id(&mut main_thread, element))
+}
+
 /// The unique ID of `node`.
-pub fn unique_id_of(on_main_thread: impl crate::stage::OnMainThread, node: &NodeCell) -> i64 {
+pub fn unique_id_of(on_main_thread: impl OnMainThread, node: &NodeCell) -> i64 {
     let (mut main_thread, node) = crate::dom::bindings::main_thread_and_node(on_main_thread, node);
     unique_id(&mut main_thread, node)
 }
 
 /// The node whose unique ID is `unique_id`, or none where no live node has it.
-pub fn live_node_from_unique_id(on_main_thread: impl crate::stage::OnMainThread, unique_id: i64) -> Option<NodeRef> {
+pub fn live_node_from_unique_id(on_main_thread: impl OnMainThread, unique_id: i64) -> Option<NodeRef> {
     node_from_unique_id(&mut MainThread::of(on_main_thread), unique_id)
 }
 
@@ -177,15 +187,4 @@ pub(crate) fn node_from_unique_id(main_thread: &mut MainThread<'_>, unique_id: i
     let cell = live_node_slot(main_thread, unique_id)?;
     // SAFETY: The directory names only live nodes: a node leaves it as LibGC finalizes the node.
     Some(unsafe { NodeRef::from_cell(cell.as_ref(), main_thread) })
-}
-
-/// Frees the slot of `node` in the directory, if it has one, as LibGC finalizes the node, for DOM::Node.
-///
-/// # Safety
-///
-/// `node` must be a node that is being finalized, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_free_node_directory_slot(node: EntryNode<'_>) {
-    let (mut main_thread, node) = node.enter();
-    free_slot(&mut main_thread, node);
 }

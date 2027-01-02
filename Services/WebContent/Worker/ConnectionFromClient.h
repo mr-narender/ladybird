@@ -9,6 +9,7 @@
 #include <AK/ByteBuffer.h>
 #include <AK/HashMap.h>
 #include <AK/Utf16String.h>
+#include <LibCompositing/ConnectionLosses.h>
 #include <LibFetch/ServiceWorker/ResponseBodyReader.h>
 #include <LibGC/Root.h>
 #include <LibIPC/ChannelEnd.h>
@@ -102,6 +103,7 @@ private:
     virtual void connect_shared_worker(Web::HTML::TransferDataEncoder, Web::HTML::SerializedEnvironmentSettingsObject) override;
     virtual void blob_url_entry_removed(Utf16String url) override;
     virtual void broadcast_channel_message(Web::HTML::BroadcastChannelMessage message) override;
+    virtual void web_lock_notice(Web::WebLocks::LockNotice notice) override;
     virtual void report_violation_of_environment(Web::HTML::EnvironmentId environment_id, u64 policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective directive, URL::URL resource) override;
     virtual void compositor_process_reconnected(u64 compositor_generation) override;
     virtual void compositor_was_lost() override;
@@ -120,10 +122,17 @@ private:
     GC::Root<PageHost> m_page_host;
     IPC::ReplyScope m_agent_requests;
 
-    void connect_to_compositor();
+    enum class ReplacesLostConnection : u8 {
+        No,
+        Yes,
+    };
+    void connect_to_compositor(ReplacesLostConnection);
+    bool take_up_compositor_connection(IPC::ChannelEnd<CompositorWebContentClientEndpoint> const&);
 
     RefPtr<Web::Compositor::CompositorConnection> m_compositor_connection;
+    Compositing::ConnectionLosses m_compositor_connection_losses;
     bool m_did_ask_for_compositor_connection { false };
+    u64 m_last_compositor_connection_request { 0 };
     // Empty while the browser has yet to say which Compositor gets the channel.
     Optional<u64> m_compositor_generation;
 
@@ -147,7 +156,6 @@ private:
     RefPtr<Requests::Request> m_script_request;
     RefPtr<Web::ServiceWorker::ResponseBodyReader> m_script_body_reader;
     RefPtr<ServiceWorkerHost> m_service_worker_host;
-    Function<void()> m_request_server_died_callback_for_testing;
     bool m_shutdown_finished { false };
     bool m_was_told_to_close { false };
     bool m_lost_browser_connection { false };

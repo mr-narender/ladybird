@@ -12,6 +12,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libcompositing_rust::css_pixels::CssPixels;
+use libcompositing_rust::ipc_types::Compositing_PlaceholderCanvasToken;
 use libgfx_rust::IntSize;
 
 use crate::compositor::connection::CompositorConnection;
@@ -38,8 +39,10 @@ use crate::painting::image_content::ImageContent;
 use crate::painting::paint_changes::{set_canvas_paint_facts, set_element_image_paint_facts};
 use crate::painting::replaced_paint_facts::ImagePaintFacts;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     fn web_html_canvas_element_register(canvas: RawNodeRef);
     fn web_html_canvas_element_unregister(canvas: RawNodeRef);
     fn web_html_canvas_element_drop_capture_sources(capture_sources: NonNull<c_void>);
@@ -62,7 +65,7 @@ pub(crate) fn represents_embedded_content(main_thread: &mut MainThread<'_>, canv
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#being-used-as-relevant-canvas-fallback-content
 pub(crate) fn is_being_used_as_relevant_canvas_fallback_content(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
 ) -> bool {
     // An element whose nearest canvas element ancestor is being rendered and represents embedded content is an element
@@ -94,7 +97,10 @@ pub enum CanvasContextMode {
 pub struct CanvasPresentation {
     /// Whether the context drew something since it was presented last.
     pub has_unpresented_content: Cell<bool>,
-    /// The id of the canvas that the OffscreenCanvas of a placeholder canvas element commits frames to.
+    /// What the OffscreenCanvas of a placeholder canvas element knows the element by.
+    pub placeholder_token: Cell<Option<Compositing_PlaceholderCanvasToken>>,
+    /// The id of the canvas that the OffscreenCanvas of a placeholder canvas element commits frames to. Empty while there
+    /// is no Compositor.
     pub placeholder_canvas_id: Cell<Option<u64>>,
     /// Whether the last frame that a placeholder canvas element heard of is not origin-clean.
     pub placeholder_frame_is_tainted: Cell<bool>,
@@ -125,6 +131,12 @@ pub(crate) struct CanvasContextField {
     mode: Cell<CanvasContextMode>,
     pub(crate) context: WrappableMember,
     presentation: CanvasPresentation,
+}
+
+impl libsnapshot_rust::field::AtRest for CanvasContextField {
+    fn is_at_rest(&self) -> bool {
+        self.mode.get() == CanvasContextMode::None && self.context.get().is_none()
+    }
 }
 
 /// The canvas context mode of the canvas element, and the cell of its context, if it has one.
@@ -170,7 +182,7 @@ pub(crate) fn finalize(canvas: NodeRef) {
 }
 
 pub(crate) fn attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     canvas: NodeRef,
     name: &QualifiedNameImpl,
     _old_value: Option<BorrowedString>,

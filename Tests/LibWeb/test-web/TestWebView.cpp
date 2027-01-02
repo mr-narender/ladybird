@@ -11,6 +11,7 @@
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ShareableBitmap.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/NotificationManager.h>
 #include <LibWebView/Passkeys.h>
@@ -27,6 +28,11 @@ NonnullOwnPtr<TestWebView> TestWebView::create(Core::AnonymousBuffer theme, Web:
     MUST(view->initialize_tab(Web::HTML::VisibilityState::Visible));
 
     return view;
+}
+
+NonnullOwnPtr<TestWebView> TestWebView::create_like(TestWebView const& view)
+{
+    return create(view.m_theme, view.m_viewport_size);
 }
 
 TestWebView::TestWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size)
@@ -49,7 +55,7 @@ void TestWebView::reset_force_dark()
 // Same story as force-dark above: the flag lives on the navigable and would otherwise outlive the test that set it.
 void TestWebView::reset_line_box_borders()
 {
-    debug_request("set-line-box-borders"sv, "off"sv);
+    WebView::Application::the().send_page_options(page());
 }
 
 // The user style lives on the page too, so one that a test sets would otherwise style every test after it in this view.

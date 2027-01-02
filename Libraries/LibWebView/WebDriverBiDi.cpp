@@ -1265,7 +1265,7 @@ void WebDriverBiDi::browsing_context_close(JsonObject const& params, CommandResu
     auto* traversable = TRY_OR_COMPLETE(get_a_top_level_traversable(navigable_id));
     auto view = traversable->view();
 
-    if (view->has_discarded_document() && !view->page().is_open())
+    if (view->has_lost_stand_in_page())
         return view->close_discarded_tab_for_webdriver(move(on_complete));
 
     // 6. If prompt unload is true:
@@ -1457,6 +1457,12 @@ static ErrorOr<Optional<StringView>, Web::WebDriver::Error> get_wait_condition(J
 // https://w3c.github.io/webdriver-bidi/#await-a-navigation
 void WebDriverBiDi::await_a_navigation(CanonicalNavigable& navigable, URL::URL url, WaitCondition wait_condition, CommandResult on_complete)
 {
+    // NB: Handling a crash fails every navigation that's awaited by then, so an earlier crash is handled first.
+    if (navigable.is_top_level_traversable()) {
+        if (auto view = static_cast<CanonicalTraversable&>(navigable).view(); view.has_value() && !view->ensure_page_to_load_in())
+            return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, "Could not restore the tab"sv));
+    }
+
     // 1. Let navigation id be the string representation of a UUID based on truly random, or pseudo-random numbers.
     // 2. Navigate navigable with resource request, and using navigable's active document as the source Document, with
     //    navigation id navigation id, and history handling behavior history handling. If ignore cache is true, the
@@ -1620,6 +1626,8 @@ void WebDriverBiDi::browsing_context_reload(JsonObject const& params, CommandRes
     }
 
     auto& traversable = static_cast<CanonicalTraversable&>(*navigable);
+    if (!traversable.view()->ensure_page_to_load_in())
+        return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, "Could not restore the tab"sv));
 
     // NB: A reload that another reload replaces is canceled.
     if (auto previous_waiter = m_reload_waiters.take(traversable.id()); previous_waiter.has_value())
@@ -1849,7 +1857,7 @@ void WebDriverBiDi::browsing_context_traverse_history(JsonObject const& params, 
         return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchHistoryEntry, "No history entry at the given delta"sv));
 
     // Restore only for a valid entry, before installing the traversal's success callback.
-    if (!traversable->view()->ensure_page_for_discarded_tab())
+    if (!traversable->view()->ensure_page_to_load_in())
         return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, "Could not restore the discarded tab"sv));
 
     // 9. Traverse the history by a delta given delta and navigable.

@@ -85,7 +85,7 @@ use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferr
 use crate::runtime::module_request::ModuleRequest;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::promise::{Promise, PromiseState, RejectionOperation};
+use crate::runtime::promise::{FastPathCaller, Promise, PromiseState, RejectionOperation};
 use crate::runtime::promise_jobs::PromiseJob;
 use crate::runtime::property_descriptor::DescriptorFieldCache;
 use crate::runtime::property_key::PropertyKey;
@@ -192,7 +192,8 @@ pub type HostEnqueuePromiseJob = fn(&Vm, PromiseJob, Option<Gc<Realm>>);
 pub type HostMakeJobCallback = fn(&Vm, Gc<FunctionObject>) -> Gc<JobCallback>;
 
 /// Whether the host's promise job queue is empty, which the synchronous await fast path checks.
-pub type HostPromiseJobQueueIsEmpty = fn(&Vm) -> bool;
+/// A JIT helper may only ask hosts that can answer without running code or allocating.
+pub type HostPromiseJobQueueIsEmpty = fn(&Vm, FastPathCaller) -> bool;
 
 /// HostSystemUTCEpochNanoseconds ( global ), which hosts may override.
 pub type HostSystemUTCEpochNanoseconds = fn(&Vm, &Object) -> SignedBigInteger;
@@ -297,7 +298,7 @@ pub(crate) fn default_host_enqueue_promise_job(vm: &Vm, job: PromiseJob, realm: 
     vm.enqueue_promise_job(job, realm);
 }
 
-pub(crate) fn default_host_promise_job_queue_is_empty(vm: &Vm) -> bool {
+pub(crate) fn default_host_promise_job_queue_is_empty(vm: &Vm, _: FastPathCaller) -> bool {
     vm.job_queues().promise_jobs.borrow().is_empty()
 }
 
@@ -591,6 +592,8 @@ pub struct CachedStrings {
     pub boolean: Gc<PrimitiveString>,
     pub bigint: Gc<PrimitiveString>,
     pub function: Gc<PrimitiveString>,
+    pub fulfilled: Gc<PrimitiveString>,
+    pub rejected: Gc<PrimitiveString>,
     pub object_Object: Gc<PrimitiveString>,
     pub object_Undefined: Gc<PrimitiveString>,
     pub object_Null: Gc<PrimitiveString>,
@@ -1019,6 +1022,8 @@ impl Vm {
             boolean: create_interned("boolean"),
             bigint: create_interned("bigint"),
             function: create_interned("function"),
+            fulfilled: create_interned("fulfilled"),
+            rejected: create_interned("rejected"),
             object_Object: create_interned("[object Object]"),
             object_Undefined: create_interned("[object Undefined]"),
             object_Null: create_interned("[object Null]"),
@@ -1743,7 +1748,7 @@ impl Vm {
         let mut realm = None;
         let mut code_runs = false;
         self.for_each_stack_frame_top_to_bottom(|frame| {
-            if frame.function.is_none() && frame.executable.is_none() {
+            if !frame.runs_code() {
                 return ControlFlow::Continue(());
             }
             code_runs = true;
@@ -2312,6 +2317,28 @@ impl Vm {
         self.on_promise_rejection_handled.set(callback);
     }
 
+    /// Names what scripts are in the middle of. A page is not saved until that is over, as no object that scripts left
+    /// behind leads to it.
+    pub(crate) fn what_is_under_way(&self) -> Option<&'static str> {
+        let queues = self.job_queues();
+        // NB: Tools keep the context of their realm on the stack, which runs no code.
+        let runs_code =
+            |context: &ExecutionContext| context.function.get().is_some() || context.executable.get().is_some();
+        if self.running_execution_context_if_any().is_some_and(runs_code) || self.run_executable_depth.get() != 0 {
+            Some("a script is running")
+        } else if !queues.promise_jobs.borrow().is_empty() {
+            Some("a promise job is waiting to run")
+        } else if !queues.finalization_registry_cleanup_jobs.borrow().is_empty() {
+            Some("a finalization registry is waiting to be cleaned up")
+        } else if !queues.async_waits.borrow().is_empty() {
+            Some("an Atomics.waitAsync() is waiting")
+        } else if !queues.timeout_jobs.borrow().is_empty() {
+            Some("a timer is waiting")
+        } else {
+            None
+        }
+    }
+
     fn job_queues(&self) -> Gc<JobQueues> {
         *self.job_queues.get().expect("the VM allocates its job queues")
     }
@@ -2349,7 +2376,7 @@ impl Vm {
         self.running_promise_jobs.set(true);
         let job_queues = self.job_queues();
         while !self.interrupt_requested() {
-            let Some(job) = job_queues.promise_jobs.borrow_mut(self).pop_front() else {
+            let Some(job) = job_queues.promise_jobs.pop_front() else {
                 break;
             };
             let _ = job.run(self);
@@ -2368,7 +2395,7 @@ impl Vm {
         // - FIXME: Let scriptOrModule be GetActiveScriptOrModule() at the time HostEnqueuePromiseJob is invoked. If realm is not null, each time job is invoked the implementation must perform implementation-defined steps
         //          such that scriptOrModule is the active script or module at the time of job's invocation.
         // - Jobs must run in the same order as the HostEnqueuePromiseJob invocations that scheduled them.
-        self.job_queues().promise_jobs.borrow_mut(self).push_back(job);
+        self.job_queues().promise_jobs.push_back(job);
     }
 
     pub fn run_queued_finalization_registry_cleanup_jobs(&self) {
@@ -2726,22 +2753,36 @@ impl Vm {
 
     // 9.4.1 GetActiveScriptOrModule ( ), https://tc39.es/ecma262/#sec-getactivescriptormodule
     pub fn get_active_script_or_module(&self) -> ScriptOrModule {
+        self.active_script_or_module_visible_to(self.current_realm())
+    }
+
+    /// GetActiveScriptOrModule(), as code of the realm sees it.
+    pub fn active_script_or_module_visible_to(&self, observer: Option<Gc<Realm>>) -> ScriptOrModule {
         // 1. If the execution context stack is empty, return null.
         if self.running_execution_context().is_none() {
             return ScriptOrModule::Empty;
         }
 
-        // 2. Let ec be the topmost execution context on the execution context stack whose ScriptOrModule component is not null.
+        // 2. Let executionContext be the topmost execution context on the execution context stack whose ScriptOrModule
+        //    component is not null.
+        // AD-HOC: Skip the scripts of isolated realms, whose URLs the observer must not see.
         let mut script_or_module = ScriptOrModule::Empty;
         self.for_each_execution_context_top_to_bottom(|execution_context| {
-            script_or_module = execution_context.script_or_module();
-            if matches!(script_or_module, ScriptOrModule::Empty) {
+            let candidate = execution_context.script_or_module();
+            let script_realm = match candidate {
+                ScriptOrModule::Empty => return ControlFlow::Continue(()),
+                ScriptOrModule::Script(script) => script.realm(),
+                ScriptOrModule::Module(module) => module.realm(),
+            };
+            if observer.is_some_and(|observer| script_realm.is_isolated_from(observer)) {
                 return ControlFlow::Continue(());
             }
+            script_or_module = candidate;
             ControlFlow::Break(())
         });
 
-        // 3. If no such execution context exists, return null. Otherwise, return ec's ScriptOrModule.
+        // 3. If no such execution context exists, return null.
+        // 4. Return executionContext's ScriptOrModule.
         script_or_module
     }
 
@@ -3086,6 +3127,11 @@ pub struct StackFrame<'a> {
 }
 
 impl StackFrame<'_> {
+    /// Whether the frame is of a function or a script, rather than an execution context that the host runs steps in.
+    pub fn runs_code(&self) -> bool {
+        self.function.is_some() || self.executable.is_some()
+    }
+
     /// The executable whose source the frame is in, or none for a frame that runs no bytecode.
     fn executable_with_source(&self) -> Option<Gc<Executable>> {
         // NB: Builtins written in JavaScript show up like other builtins, without a position in their source.
@@ -3256,12 +3302,22 @@ impl Vm {
             });
     }
 
-    pub fn link_and_eval_module(&self, module: Gc<CyclicModule>) -> ThrowCompletionOr<Gc<Promise>> {
+    /// Visits each module that later imports of its file give, as nothing else may lead to it.
+    pub(crate) fn for_each_stored_module(&self, visit: impl FnMut(Gc<Module>)) {
+        let loaded_modules = self.loaded_modules();
+        let stored_modules = loaded_modules.stored_modules.borrow();
+        stored_modules
+            .iter()
+            .map(|stored_module| stored_module.module)
+            .for_each(visit);
+    }
+
+    /// Has later imports of the file of `module` give this one, which no import loaded.
+    pub(crate) fn store_module_by_filename(&self, module: Gc<CyclicModule>) {
         let filename = module.filename().to_string();
         if !filename.is_empty() {
             let absolute_filename = resolve_module_filename(&lexical_path::absolute_path(".", &filename), "");
             if self.get_stored_module(&absolute_filename).is_none() {
-                // Register the entry module before loading dependencies so self-imports resolve to this Module Record.
                 self.store_module(
                     ImportedModuleReferrer::CyclicModule(module),
                     absolute_filename,
@@ -3269,6 +3325,11 @@ impl Vm {
                 );
             }
         }
+    }
+
+    pub fn link_and_eval_module(&self, module: Gc<CyclicModule>) -> ThrowCompletionOr<Gc<Promise>> {
+        // Register the entry module before loading dependencies so self-imports resolve to this Module Record.
+        self.store_module_by_filename(module);
 
         let module: Gc<Module> = module.upcast();
         let promise_capability = module.load_requested_modules(self, ForeignCellSlot::empty());

@@ -6,10 +6,8 @@
 
 //! Rust-owned CSS style value data.
 //!
-//! A value is a reference-counted [`StyleValueData`] allocation. Its layout is exposed to C++
-//! through cbindgen so that hot accessors compile to inline field reads with no FFI call.
+//! A value is a reference-counted [`StyleValueData`] allocation.
 
-use crate::css::style_value_arc::OwnedStyleValue;
 use crate::css::style_value_arc::StyleValueArc;
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
@@ -369,6 +367,7 @@ pub fn style_value_content_hash(value: Option<&StyleValueData>) -> u64 {
 
 /// A strong reference to immutable Rust-owned style value data.
 #[repr(C)]
+#[derive(Debug)]
 pub struct RetainedStyleValueData {
     pointer: *const c_void,
 }
@@ -392,11 +391,8 @@ unsafe impl Sync for RetainedStyleValueData where StyleValueData: Send + Sync {}
 
 impl PartialEq for RetainedStyleValueData {
     fn eq(&self, other: &Self) -> bool {
-        match (self.optional_data(), other.optional_data()) {
-            (Some(first), Some(second)) => style_values_equal(first, second),
-            (None, None) => true,
-            _ => false,
-        }
+        // OPTIMIZATION: A shared allocation is the common case.
+        self.pointer == other.pointer || self.optional_data() == other.optional_data()
     }
 }
 
@@ -527,6 +523,18 @@ impl RetainedStyleValueData {
         Self::from_arc(shared_style_value(data))
     }
 
+    /// A length in px.
+    pub fn length(value: f64) -> Self {
+        Self::from_owned(StyleValueData::Length {
+            value,
+            unit: crate::css::style_compute::px_length_unit(),
+        })
+    }
+
+    pub fn percentage(value: f64) -> Self {
+        Self::from_owned(StyleValueData::Percentage { value })
+    }
+
     #[inline]
     pub fn from_arc(value: StyleValueArc) -> Self {
         // SAFETY: `into_raw` transfers one reference to this handle.
@@ -563,7 +571,7 @@ impl RetainedStyleValueData {
     /// Assumes ownership of one strong reference to Rust-owned style value data.
     ///
     /// # Safety
-    /// `pointer` must be a strong reference returned by `rust_style_value_retain`.
+    /// `pointer` must be a strong reference returned by [`retain_style_value`].
     pub unsafe fn from_retained_pointer(pointer: *const StyleValueData) -> Self {
         debug_assert!(!pointer.is_null());
         Self {
@@ -574,17 +582,27 @@ impl RetainedStyleValueData {
     /// Assumes ownership of one strong reference when `pointer` is non-null.
     ///
     /// # Safety
-    /// `pointer` must be null or a strong reference returned by `rust_style_value_retain`.
+    /// `pointer` must be null or a strong reference returned by [`retain_style_value`].
     pub unsafe fn from_retained_optional_pointer(pointer: *const StyleValueData) -> Self {
         Self {
             pointer: pointer.cast(),
         }
     }
 
+    /// Another reference to the value at `pointer`, or none where it is null.
+    ///
+    /// # Safety
+    /// `pointer` must be null or the value of a live shared allocation.
+    #[inline]
+    pub unsafe fn retaining(pointer: *const StyleValueData) -> Self {
+        // SAFETY: Guaranteed by the caller, and the handle takes the reference that this adds.
+        unsafe { Self::from_retained_optional_pointer(retain_style_value(pointer)) }
+    }
+
     #[inline]
     pub fn clone_retained(&self) -> Self {
-        let pointer = unsafe { retain_style_value(self.pointer.cast()) };
-        unsafe { Self::from_retained_optional_pointer(pointer) }
+        // SAFETY: The handle keeps its value alive.
+        unsafe { Self::retaining(self.pointer()) }
     }
 
     /// Releases the handle's reference to the caller as a raw pointer, null for an empty handle.
@@ -786,24 +804,7 @@ pub fn map_transform_matrix_values(
 
 impl Clone for RetainedStyleValueDataList {
     fn clone(&self) -> Self {
-        let mut cloned_by_pointer = Vec::new();
-        let values = self
-            .as_slice()
-            .iter()
-            .map(|value| {
-                let Some(data) = value.optional_data() else {
-                    return RetainedStyleValueData::none();
-                };
-                let pointer = data as *const StyleValueData as usize;
-                if let Some((_, cloned)) = cloned_by_pointer.iter().find(|(original, _)| *original == pointer) {
-                    return unsafe { RetainedStyleValueData::from_retained_pointer(retain_style_value(*cloned)) };
-                }
-                let cloned = StyleValueArc::into_raw(StyleValueArc::new(data.clone()));
-                cloned_by_pointer.push((pointer, cloned));
-                unsafe { RetainedStyleValueData::from_retained_pointer(cloned) }
-            })
-            .collect();
-        Self::from_retained_values(values)
+        Self::from_retained_values(self.as_slice().to_vec())
     }
 }
 
@@ -883,7 +884,7 @@ macro_rules! retained_list {
 }
 pub use retained_list;
 
-/// A Rust-owned array of C++ PropertyID values (`enum class PropertyID : u16`, opaque to Rust).
+/// An array of property IDs.
 #[repr(C)]
 pub struct RetainedPropertyIdList {
     pointer: *mut u16,
@@ -1096,7 +1097,7 @@ pub struct RetainedRequestUrlModifierList {
 
 retained_list!(RetainedRequestUrlModifierList, RetainedRequestUrlModifier);
 
-/// A Rust-owned array of bytes, used for lists of C++ u8 enum values.
+/// An array of bytes, used for lists of enum codes.
 #[repr(C)]
 pub struct RetainedByteList {
     pointer: *mut u8,
@@ -1396,7 +1397,6 @@ retained_list!(RetainedLinearEasingStopList, RetainedLinearEasingStop);
 /// The kind of one grid track list entry.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-// The C++ constructor supplies every variant through the FFI input.
 pub enum GridTrackEntryKind {
     LineNames,
     Size,
@@ -1507,8 +1507,7 @@ pub struct RetainedShapePointList {
 
 retained_list!(RetainedShapePointList, RetainedShapePoint);
 
-/// An accepted numeric range for one value type (the C++ `enum class ValueType : u8`, opaque
-/// to Rust).
+/// An accepted numeric range for one value type.
 #[repr(C)]
 #[derive(Clone, PartialEq)]
 pub struct RetainedNumericRangeByType {
@@ -1566,8 +1565,7 @@ impl RetainedNumericRangeList {
 unsafe impl Send for RetainedStyleValueDataList where RetainedStyleValueData: Send {}
 unsafe impl Sync for RetainedStyleValueDataList where RetainedStyleValueData: Sync {}
 /// The shared leading fields of every color variant payload: the optional color type and the
-/// color syntax. Placing this first in each color payload lets C++ read it without knowing
-/// which color variant it has.
+/// color syntax.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 pub struct ColorBase {
@@ -1712,8 +1710,7 @@ impl Default for ShapeCommands {
     }
 }
 
-/// The box a [`StyleValueData`] variant too large to sit beside the tag keeps its payload in, laid
-/// out as one pointer C++ reads the payload through.
+/// The box a [`StyleValueData`] variant too large to sit beside the tag keeps its payload in.
 #[repr(C)]
 pub struct StyleValueBox<T> {
     pointer: std::ptr::NonNull<T>,
@@ -1795,7 +1792,6 @@ pub(crate) const COUNTER_FUNCTION_COUNTERS: u8 = 1;
 ///
 /// The byte discriminant shares each variant's padding instead of preceding a separate union.
 #[repr(u8)]
-// NB: Some payload fields are only read by C++, through the exposed layout.
 #[derive(Clone, PartialEq)]
 pub enum StyleValueData {
     /// A CSS keyword, as its code in the generated `keyword` module.
@@ -1831,8 +1827,8 @@ pub enum StyleValueData {
     UnicodeRange { min_code_point: u32, max_code_point: u32 },
     /// A CSS `<opacity-value>`: a number, percentage or calculated style value.
     OpacityValue { value: RetainedStyleValueData },
-    /// One edge of a CSS `<position>`: an optional edge keyword (the C++ `enum class
-    /// PositionEdge : u8`, opaque to Rust) and an optional offset style value (null when absent).
+    /// One edge of a CSS `<position>`: an optional edge keyword and an optional offset style value
+    /// (null when absent).
     Edge {
         has_edge: bool,
         edge: u8,
@@ -1844,7 +1840,7 @@ pub enum StyleValueData {
     EmptyOptional,
     /// grid-auto-flow.
     GridAutoFlow { row: bool, dense: bool },
-    /// text-underline-position. Both fields are C++ `enum class ... : u8` values, opaque to Rust.
+    /// text-underline-position.
     TextUnderlinePosition { horizontal: u8, vertical: u8 },
     /// contrast-color() with its retained color style value.
     ContrastColor {
@@ -1871,10 +1867,8 @@ pub enum StyleValueData {
     /// An unrecognized CSS function, kept as its name and argument value.
     Function(StyleValueBox<FunctionPayload>),
     /// An OpenType tag with its value, from font-feature-settings or font-variation-settings.
-    /// The mode is the C++ OpenTypeTaggedStyleValue::Mode, opaque to Rust.
     OpenTypeTagged(StyleValueBox<OpenTypeTaggedPayload>),
-    /// font-style: a keyword (the C++ `enum class FontStyleKeyword : u8`, opaque to Rust) and
-    /// an optional oblique angle style value (null when absent).
+    /// font-style: a keyword and an optional oblique angle style value (null when absent).
     FontStyle {
         font_style: u8,
         angle_value: RetainedStyleValueData,
@@ -1885,39 +1879,34 @@ pub enum StyleValueData {
         each_line: bool,
         length_percentage: RetainedStyleValueData,
     },
-    /// overflow-clip-margin: an optional visual box (the C++ `enum class BackgroundBox : u8`,
-    /// opaque to Rust) and an offset style value.
+    /// overflow-clip-margin: an optional visual box and an offset style value.
     OverflowClipMargin {
         has_visual_box: bool,
         visual_box: u8,
         offset: RetainedStyleValueData,
     },
-    /// sibling-count() or sibling-index(). Both fields are C++ `enum class ... : u8` values,
-    /// opaque to Rust.
+    /// sibling-count() or sibling-index().
     TreeCountingFunction { function: u8, computed_type: u8 },
     /// background-size with its two retained size style values.
     BackgroundSize(StyleValueBox<BackgroundSizePayload>),
-    /// A background repeat-style. Both fields are the C++ `enum class Repetition : u8`, opaque
-    /// to Rust.
+    /// A background repeat-style.
     RepeatStyle { repeat_x: u8, repeat_y: u8 },
     /// border-image-slice: four retained offset data allocations and the fill keyword.
     BorderImageSlice(StyleValueBox<BorderImageSlicePayload>),
-    /// anchor-size(): an optional anchor name, an optional size keyword (the C++ `enum class
-    /// AnchorSize : u8`, opaque to Rust) and an optional retained fallback value.
+    /// anchor-size(): an optional anchor name, an optional size keyword and an optional retained
+    /// fallback value.
     AnchorSize(StyleValueBox<AnchorSizePayload>),
     /// anchor(): an optional anchor name, the retained side style value and an optional
     /// retained fallback value.
     Anchor(StyleValueBox<AnchorPayload>),
     /// A CSS `<position>` with its two retained edge style values.
     Position(StyleValueBox<PositionPayload>),
-    /// A shadow. The type and placement are C++ enums, opaque to Rust; the color, blur radius
-    /// and spread distance are optional retained style values (null when absent).
+    /// A shadow. The color, blur radius and spread distance are optional retained style values (null when absent).
     Shadow(StyleValueBox<ShadowPayload>),
     /// content with its retained content list and optional alt-text list (null when absent).
     Content(StyleValueBox<ContentPayload>),
-    /// A @counter-style system descriptor: a plain system keyword (kind 0, the C++ `enum class
-    /// CounterStyleSystem : u8`, opaque to Rust), fixed with an optional retained first symbol
-    /// (kind 1), or extends with a retained counter style name (kind 2).
+    /// A @counter-style system descriptor: a plain system keyword (kind 0), fixed with an optional
+    /// retained first symbol (kind 1), or extends with a retained counter style name (kind 2).
     CounterStyleSystem(StyleValueBox<CounterStyleSystemPayload>),
     /// A counter style reference: either a retained counter style name, or a symbols() function
     /// with its type (a `css_enums::symbols_type` value) and retained symbol strings.
@@ -1930,30 +1919,27 @@ pub enum StyleValueData {
     /// one or more retained colors, each with an optional retained percentage. The two lists
     /// have the same length, and an omitted percentage is a null entry.
     ColorMix(StyleValueBox<ColorMixPayload>),
-    /// The shared data of every color style value: an optional color type and the color syntax
-    /// (both C++ enums on ColorStyleValue, opaque to Rust).
-    /// linear-gradient(): a direction (either a retained angle value or a side-or-corner
-    /// keyword), the retained color stops, the gradient type, the repeating flag, an optional
-    /// retained interpolation method and the color syntax. Enums are C++ types, opaque to Rust.
-    LinearGradient(StyleValueBox<LinearGradientPayload>),
-    /// conic-gradient(): an optional retained from-angle, the retained position, the retained
-    /// color stops, the repeating flag, an optional retained interpolation method and the color
-    /// syntax (a C++ enum, opaque to Rust).
-    ConicGradient(StyleValueBox<ConicGradientPayload>),
-    /// radial-gradient(): the ending shape (a C++ enum, opaque to Rust), the retained size and
-    /// position values, the retained color stops, the repeating flag, an optional retained
+    /// The shared data of every color style value: an optional color type and the color syntax.
+    /// linear-gradient(): a direction (either a retained angle value or a side-or-corner keyword),
+    /// the retained color stops, the gradient type, the repeating flag, an optional retained
     /// interpolation method and the color syntax.
+    LinearGradient(StyleValueBox<LinearGradientPayload>),
+    /// conic-gradient(): an optional retained from-angle, the retained position, the retained color
+    /// stops, the repeating flag, an optional retained interpolation method and the color syntax.
+    ConicGradient(StyleValueBox<ConicGradientPayload>),
+    /// radial-gradient(): the ending shape, the retained size and position values, the retained
+    /// color stops, the repeating flag, an optional retained interpolation method and the color
+    /// syntax.
     RadialGradient(StyleValueBox<RadialGradientPayload>),
     /// image() with its retained color, an image of that color and any size.
     ColorImage { color: RetainedStyleValueData },
-    /// A url() image. The resource context is snapshotted into computed images so a later C++
-    /// wrapper can remain a lazy consumer adapter. Loading state stays on the C++ side.
+    /// A url() image. Computed images hold a snapshot of the resource context.
     Image(StyleValueBox<ImagePayload>),
     /// image-set() with its retained options.
     ImageSet(StyleValueBox<ImageSetPayload>),
     /// An easing function: linear() with its retained stops (kind 0), cubic-bezier() with four
     /// retained control values (kind 1), or steps() with a retained interval count and a step
-    /// position (kind 2, the C++ `enum class StepPosition : u8`, opaque to Rust).
+    /// position (kind 2).
     Easing(StyleValueBox<EasingPayload>),
     /// A cursor with its retained image value and optional retained hotspot coordinates (both
     /// null or both non-null).
@@ -1976,18 +1962,16 @@ pub enum StyleValueData {
     /// random-value-sharing: an optional retained fixed value (null when absent), the auto flag,
     /// an optional name and the element-shared flag.
     RandomValueSharing(StyleValueBox<RandomValueSharingPayload>),
-    /// scrollbar-gutter. The value is the C++ `enum class ScrollbarGutter : u8`, opaque to Rust.
+    /// scrollbar-gutter.
     ScrollbarGutter { value: u8 },
-    /// A color interpolation method: either a rectangular color space, or a polar color space
-    /// with a hue interpolation method. All fields are C++ `enum class ... : u8` values, opaque
-    /// to Rust.
+    /// A color interpolation method: either a rectangular color space, or a polar color space with
+    /// a hue interpolation method.
     ColorInterpolationMethod {
         is_polar: bool,
         color_space: u8,
         hue_interpolation_method: u8,
     },
-    /// A list of style values. The separator and collapsible flag come from the C++
-    /// StyleValueList enums, opaque to Rust.
+    /// A list of style values.
     ValueList {
         separator: u8,
         collapsible: bool,
@@ -1995,29 +1979,24 @@ pub enum StyleValueData {
     },
     /// A tuple of optional style values (null entries represent absent optionals).
     Tuple { values: RetainedStyleValueDataList },
-    /// A display value: the raw bytes of the C++ Display value type (a tag plus a union of
-    /// packed u8 enums), opaque to Rust.
+    /// A display value, packed.
     Display { raw: u32 },
     /// color-scheme with its retained scheme names and the only keyword flag.
     ColorScheme(StyleValueBox<ColorSchemePayload>),
     /// An unresolved value with retained source text and components, flags for substitution functions,
     /// attr taint, and an optional parsed value cached for an attr()-tainted registered custom property.
     Unresolved(UnresolvedBox),
-    /// A CSS url() or src() with its retained URL string, type (the C++ URL::Type, opaque to
-    /// Rust) and request URL modifiers.
+    /// A CSS url() or src() with its retained URL string, type and request URL modifiers.
     Url(StyleValueBox<UrlPayload>),
-    /// A @font-face source: either local() with a retained family name value, or a URL (encoded
-    /// as in [`StyleValueData::Url`]) with an optional format string and a list of font
-    /// technologies (C++ `enum class FontTech : u8`, opaque to Rust).
+    /// A @font-face source: either local() with a retained family name value, or a URL (encoded as
+    /// in [`StyleValueData::Url`]) with an optional format string and a list of font technologies.
     FontSource(StyleValueBox<FontSourcePayload>),
-    /// A radial gradient size: one or two components, each either a RadialExtent keyword (the
-    /// C++ `enum class RadialExtent : u8`, opaque to Rust) or a retained style value.
+    /// A radial gradient size: one or two components, each either a RadialExtent keyword or a
+    /// retained style value.
     RadialSize(StyleValueBox<RadialSizePayload>),
-    /// A transform function with its argument values. The property (PropertyID : u16) and
-    /// function are C++ enums, opaque to Rust.
+    /// A transform function with its argument values.
     Transformation(StyleValueBox<TransformationPayload>),
-    /// A shorthand property value: the shorthand id, its longhand ids (both C++
-    /// `enum class PropertyID : u16`, opaque to Rust) and their values.
+    /// A shorthand property value: the shorthand id, its longhand ids and their values.
     Shorthand(StyleValueBox<ShorthandPayload>),
     /// A CSS `<custom-ident>`.
     CustomIdent { custom_ident: CssString },
@@ -2027,7 +2006,6 @@ pub enum StyleValueData {
     BorderRadius(StyleValueBox<BorderRadiusPayload>),
     /// A filter function. Kinds: blur (0, value = radius), drop-shadow (1, value = shadow),
     /// hue-rotate (2, value = angle), color (3, value = amount, with the color operation).
-    /// The kind and the color operation are C++ enum values, opaque to Rust.
     Filter {
         kind: u8,
         color_operation: u8,
@@ -2658,8 +2636,7 @@ impl UnresolvedPayload {
     }
 }
 
-/// The box of an unresolved value's payload and text, laid out as one pointer C++ reads the
-/// payload through.
+/// The box of an unresolved value's payload and text.
 #[repr(C)]
 pub struct UnresolvedBox {
     pointer: std::ptr::NonNull<UnresolvedPayload>,
@@ -2937,7 +2914,7 @@ pub struct RayPayload {
     pub position: RetainedStyleValueData,
 }
 
-// The kinds of a filter style value, which are C++ enum values.
+// The kinds of a filter style value.
 pub const FILTER_KIND_BLUR: u8 = 0;
 pub const FILTER_KIND_DROP_SHADOW: u8 = 1;
 pub const FILTER_KIND_HUE_ROTATE: u8 = 2;
@@ -3528,39 +3505,11 @@ impl Hash for StyleValueData {
     }
 }
 
-/// Takes ownership of one strong reference to each track size.
-pub(crate) unsafe fn style_value_create_grid_track_size_list(
-    track_sizes: *const *const StyleValueData,
-    length: usize,
-) -> *const StyleValueData {
-    let entries = unsafe { ak::slice_from_raw_parts(track_sizes, length) }
-        .iter()
-        .map(|&track_size| RetainedGridTrackEntry {
-            size_value: unsafe { RetainedStyleValueData::from_retained_pointer(track_size) },
-            ..RetainedGridTrackEntry::empty(GridTrackEntryKind::Size)
-        })
-        .collect();
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::GridTrackSizeList(
-        StyleValueBox::new(GridTrackSizeListPayload {
-            is_subgrid: false,
-            preserve_line_name_sets: false,
-            entries: RetainedGridTrackEntryList::from_vec(entries),
-        }),
-    )))
-}
-
-/// The track size of a grid track size list that holds just one track size, without line names, or null. The
-/// returned value is borrowed from `data`.
-pub(crate) fn style_value_grid_track_size_list_single_size(data: &StyleValueData) -> *const StyleValueData {
-    let StyleValueData::GridTrackSizeList(grid_track_size_list) = data else {
-        return std::ptr::null();
-    };
-    if grid_track_size_list.is_subgrid {
-        return std::ptr::null();
-    }
-    match grid_track_size_list.entries.as_slice() {
-        [entry] if entry.kind == GridTrackEntryKind::Size => entry.size_value.pointer(),
-        _ => std::ptr::null(),
+/// The track size of a grid track size list that holds just one track size, without line names.
+pub(crate) fn single_size_of_grid_track_size_list(list: &GridTrackSizeListPayload) -> Option<&RetainedStyleValueData> {
+    match list.entries.as_slice() {
+        [entry] if !list.is_subgrid && entry.kind == GridTrackEntryKind::Size => Some(&entry.size_value),
+        _ => None,
     }
 }
 
@@ -3590,72 +3539,6 @@ pub unsafe fn release_style_value(value: *const StyleValueData) {
         return;
     }
     unsafe { StyleValueArc::decrement_strong_count(value) };
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_release(value: OwnedStyleValue) {
-    drop(value);
-}
-
-/// Whether two shared style values hold the same value.
-///
-/// The addresses are compared first because a shared allocation is the common case, and the values
-/// otherwise: two allocations built from the same declaration are equal, and a caller holding a
-/// freshly computed one has no way to know that from the pointer alone. Null stands for no value.
-pub fn retained_style_values_equal(first: &RetainedStyleValueData, second: &RetainedStyleValueData) -> bool {
-    optional_style_values_equal(first.optional_data(), second.optional_data())
-}
-
-/// Two absent values are equal, and an absent value equals no present one.
-pub fn optional_style_values_equal(first: Option<&StyleValueData>, second: Option<&StyleValueData>) -> bool {
-    match (first, second) {
-        (None, None) => true,
-        (Some(first), Some(second)) => style_values_equal(first, second),
-        _ => false,
-    }
-}
-
-fn style_values_equal(first: &StyleValueData, second: &StyleValueData) -> bool {
-    if std::ptr::eq(first, second) {
-        return true;
-    }
-    match (first, second) {
-        (
-            StyleValueData::ColorFunction(color_function_payload_1),
-            StyleValueData::ColorFunction(color_function_payload_2),
-        ) => {
-            let ColorFunctionPayload {
-                color_base: first_base,
-                channel_0: first_channel_0,
-                channel_1: first_channel_1,
-                channel_2: first_channel_2,
-                alpha: first_alpha,
-                has_name: first_has_name,
-                name: first_name,
-                origin_color: first_origin_color,
-            } = &**color_function_payload_1;
-            let ColorFunctionPayload {
-                color_base: second_base,
-                channel_0: second_channel_0,
-                channel_1: second_channel_1,
-                channel_2: second_channel_2,
-                alpha: second_alpha,
-                has_name: second_has_name,
-                name: second_name,
-                origin_color: second_origin_color,
-            } = &**color_function_payload_2;
-            first_base.has_color_type == second_base.has_color_type
-                && (!first_base.has_color_type || first_base.color_type == second_base.color_type)
-                && first_channel_0 == second_channel_0
-                && first_channel_1 == second_channel_1
-                && first_channel_2 == second_channel_2
-                && first_alpha == second_alpha
-                && first_has_name == second_has_name
-                && (!first_has_name || first_name == second_name)
-                && first_origin_color == second_origin_color
-        }
-        _ => first == second,
-    }
 }
 
 /// Retains one reference to a shared style value allocation.
@@ -3723,11 +3606,6 @@ pub fn image_set_select_option(image_set: &ImageSetPayload, device_pixels_per_cs
     best_above.or(best_below)
 }
 
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn rust_style_value_retain(value: *const StyleValueData) -> *const StyleValueData {
-    unsafe { retain_style_value(value) }
-}
-
 #[cfg(test)]
 mod substitution_clone_tests {
     use super::*;
@@ -3742,45 +3620,6 @@ mod substitution_clone_tests {
         assert_eq!(StyleValueArc::strong_count(&written), 2);
         drop(pending);
         assert_eq!(StyleValueArc::strong_count(&written), 1);
-    }
-
-    #[test]
-    fn shorthand_clone_preserves_repeated_child_aliases() {
-        let child = StyleValueArc::new(StyleValueData::Keyword { keyword: 1 });
-        let children = vec![
-            RetainedStyleValueData::from_arc(child.clone()),
-            RetainedStyleValueData::from_arc(child),
-        ];
-        let shorthand = StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::Shorthand(StyleValueBox::new(
-            ShorthandPayload {
-                shorthand_property: 3,
-                sub_properties: RetainedPropertyIdList::from_vec(vec![1, 2]),
-                values: RetainedStyleValueDataList::from_retained_values(children),
-            },
-        ))));
-        let cloned_shorthand = StyleValueArc::into_raw(StyleValueArc::new(unsafe { (*shorthand).clone() }));
-
-        let StyleValueData::Shorthand(shorthand_payload) = (unsafe { &*shorthand }) else {
-            unreachable!()
-        };
-        let ShorthandPayload { values: original, .. } = &**shorthand_payload;
-        let StyleValueData::Shorthand(shorthand_payload) = (unsafe { &*cloned_shorthand }) else {
-            unreachable!()
-        };
-        let ShorthandPayload {
-            values: cloned_values, ..
-        } = &**shorthand_payload;
-        assert_eq!(original.as_slice()[0].pointer(), original.as_slice()[1].pointer());
-        assert_eq!(
-            cloned_values.as_slice()[0].pointer(),
-            cloned_values.as_slice()[1].pointer()
-        );
-        assert_ne!(original.as_slice()[0].pointer(), cloned_values.as_slice()[0].pointer());
-
-        unsafe {
-            drop(StyleValueArc::from_raw(shorthand));
-            drop(StyleValueArc::from_raw(cloned_shorthand));
-        }
     }
 }
 
@@ -3813,7 +3652,7 @@ mod equality_tests {
         for (first, second) in [("1", "1.0"), ("1", "1e0"), ("f(1)", "f(1.0)"), ("[1]", "[1.0]")] {
             let first = unresolved(first);
             let second = unresolved(second);
-            assert!(!style_values_equal(&first, &second));
+            assert!(first != second);
         }
     }
 
@@ -3855,11 +3694,9 @@ mod equality_tests {
     }
 
     #[test]
-    fn color_function_equality_ignores_syntax() {
-        let legacy = color_function(0);
-        let modern = color_function(1);
-        assert!(legacy != modern);
-        assert!(style_values_equal(&legacy, &modern));
+    fn color_function_equality_respects_syntax() {
+        assert!(color_function(0) == color_function(0));
+        assert!(color_function(0) != color_function(1));
     }
 
     #[test]
@@ -3874,8 +3711,8 @@ mod equality_tests {
             light: retained(color_function(0)),
             dark: retained(color_function(0)),
         }));
-        assert!(!style_values_equal(&color, &light_dark));
-        assert!(!style_values_equal(&light_dark, &color));
+        assert!(color != light_dark);
+        assert!(light_dark != color);
     }
 }
 

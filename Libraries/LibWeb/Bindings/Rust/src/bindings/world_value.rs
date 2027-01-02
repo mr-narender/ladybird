@@ -16,13 +16,17 @@
 //!
 //! Nothing of this is created for script of the world of the stored values, so the main world pays for none of it.
 
-use libjs_rust::api::{Gc, NativeFunction, Object, Promise, PromiseState, PropertyKey, Realm, Value, Vm, wrappable_of};
+use libjs_rust::api::{
+    Gc, NativeClosure, NativeFunction, Object, Promise, PromiseState, PropertyKey, Realm, ThrowCompletionOr, Trace,
+    Value, Vm, wrappable_of,
+};
 
 use crate::bindings::CallContext;
 use crate::bindings::conversions::{window_proxy_from_object, window_proxy_to_js};
 use crate::bindings::interface::with_temporary_execution_context;
 use crate::bindings::promise::{WebIdlPromise, create_promise, promise_object, reject_promise};
-use crate::bindings::realm_data::{is_of_another_world, realm_data, weak_map_in};
+use crate::bindings::realm_data::{is_of_another_world, page_object_of_handle, realm_data, weak_map_in};
+use crate::bindings::world::with_call_context;
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::html::structured_serialize::{structured_deserialize_with_transfer, structured_serialize_with_transfer};
@@ -59,12 +63,15 @@ pub(in crate::bindings) fn same_platform_object_in_realm(
     realm: Gc<Realm>,
     object: Gc<Object>,
 ) -> Option<Gc<Object>> {
-    CallContext::new(vm, realm).with_brand(|cx| same_platform_object_in_realm_of_call(cx.call_context(), object))
+    with_call_context(vm, realm, |cx| {
+        same_platform_object_in_realm_of_call(cx.call_context(), object)
+    })
 }
 
 /// The value that an object stored, as script of the realm of the call may see it: the value itself if it is no object
 /// or an object of a realm of the world of the call, the wrapper of the same platform object in the world of the call,
-/// or else the clone of the value in the realm of the call, or null if the value cannot be cloned.
+/// or else the clone of the value in the realm of the call, or null if the value cannot be cloned. A handle that a
+/// content script has for an object of the page counts as that object.
 pub(crate) fn value_for_world_of_call(cx: &CallContext, value: Value) -> Value {
     if !value.is_object() {
         return value;
@@ -75,6 +82,9 @@ pub(crate) fn value_for_world_of_call(cx: &CallContext, value: Value) -> Value {
     if !is_of_another_world(vm, realm, object.shape().realm()) {
         return value;
     }
+    if let Some(page_object) = page_object_of_handle(value) {
+        return value_for_world_of_call(cx, page_object);
+    }
     if let Some(wrapper) = same_platform_object_in_realm_of_call(cx, object) {
         return Value::from_object(wrapper);
     }
@@ -84,15 +94,16 @@ pub(crate) fn value_for_world_of_call(cx: &CallContext, value: Value) -> Value {
     if let Some(clone) = clones.weak_map_get(value.as_cell()) {
         return clone;
     }
-    let clone = cx
-        .with_brand(|cx| structured_serialize_with_transfer(cx, value, &[] as &[Gc<Object>]))
-        .map_or(Value::NULL, |serialized| {
-            let deserialized = cx.with_brand(|cx| {
-                structured_deserialize_with_transfer(cx, serialized).map_or(Value::NULL, |record| record.deserialized)
-            });
-            TransferRecord::discard(serialized);
-            deserialized
+    let serialized = with_call_context(vm, object.shape().realm(), |cx| {
+        structured_serialize_with_transfer(cx, value, &[] as &[Gc<Object>])
+    });
+    let clone = serialized.map_or(Value::NULL, |serialized| {
+        let deserialized = cx.with_brand(|cx| {
+            structured_deserialize_with_transfer(cx, serialized).map_or(Value::NULL, |record| record.deserialized)
         });
+        TransferRecord::discard(serialized);
+        deserialized
+    });
     // NB: Serializing the value runs the getters of its objects, which may have read the same value through here.
     if let Some(clone) = clones.weak_map_get(value.as_cell()) {
         return clone;
@@ -173,32 +184,10 @@ fn mirror_promise_for_world_of_call(cx: &CallContext, promise: Gc<Promise>, kind
         PromiseState::Pending => {
             // NB: The reactions run in the realm of the mirror, which they capture.
             let name = const { PropertyKey::from_constant_string("") };
-            let on_fulfilled = NativeFunction::create(
-                vm,
-                mirror,
-                |vm: &Vm, mirror: &WebIdlPromise| {
-                    settle_mirror(vm, *mirror, PromiseState::Fulfilled, vm.argument(0));
-                    Ok(Value::UNDEFINED)
-                },
-                1,
-                &name,
-                Some(realm),
-                None,
-                None,
-            );
-            let on_rejected = NativeFunction::create(
-                vm,
-                mirror,
-                |vm: &Vm, mirror: &WebIdlPromise| {
-                    settle_mirror(vm, *mirror, PromiseState::Rejected, vm.argument(0));
-                    Ok(Value::UNDEFINED)
-                },
-                1,
-                &name,
-                Some(realm),
-                None,
-                None,
-            );
+            let on_fulfilled =
+                NativeFunction::create_closure(vm, MirrorFulfilled { mirror }, 1, &name, Some(realm), None);
+            let on_rejected =
+                NativeFunction::create_closure(vm, MirrorRejected { mirror }, 1, &name, Some(realm), None);
             let (on_fulfilled, on_rejected) = (
                 Value::from_object(on_fulfilled.upcast::<Object>()),
                 Value::from_object(on_rejected.upcast::<Object>()),
@@ -217,6 +206,32 @@ fn mirror_promise_for_world_of_call(cx: &CallContext, promise: Gc<Promise>, kind
         }
     }
     promise_object(mirror)
+}
+
+/// Upon fulfillment of a pending promise.
+#[derive(Trace)]
+struct MirrorFulfilled {
+    mirror: WebIdlPromise,
+}
+
+impl NativeClosure for MirrorFulfilled {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        settle_mirror(vm, self.mirror, PromiseState::Fulfilled, vm.argument(0));
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// Upon rejection of a pending promise.
+#[derive(Trace)]
+struct MirrorRejected {
+    mirror: WebIdlPromise,
+}
+
+impl NativeClosure for MirrorRejected {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        settle_mirror(vm, self.mirror, PromiseState::Rejected, vm.argument(0));
+        Ok(Value::UNDEFINED)
+    }
 }
 
 /// Settles the mirror as the promise settled, with the value or the reason as script of the realm of the mirror sees it.

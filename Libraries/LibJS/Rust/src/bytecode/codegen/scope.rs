@@ -55,6 +55,7 @@ use super::environment::LexicalBindingKind;
 use super::stream::Control;
 use super::stream::HeldRegisters;
 use super::stream::ScopeEnvironment;
+use super::stream::lazy_environment::LazyEnvironment;
 
 #[derive(Clone, Copy)]
 pub(super) enum Identifier {
@@ -141,11 +142,36 @@ struct BindingId(u32);
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct BlockId(u32);
 
+/// Only emit the initial write of `undefined` if a read needs it. A hoisted function
+/// or an unconditional store before the first read supplies the initial value instead.
+#[derive(Clone, Copy)]
+enum VarInitialization {
+    None,
+    Pending(SourceOffset),
+    Required(SourceOffset),
+}
+
+impl VarInitialization {
+    fn note_read(&mut self) {
+        if let Self::Pending(offset) = *self {
+            *self = Self::Required(offset);
+        }
+    }
+
+    fn note_store(&mut self) {
+        if matches!(self, Self::Pending(_)) {
+            *self = Self::None;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LocalSlot {
     name: Name,
     is_mutable: bool,
     is_lexical: bool,
+    starts_undefined: bool,
+    var_initialization: VarInitialization,
     /// Where in the source the block that declares it starts and ends, if a block does.
     block_range: Option<(u32, u32)>,
 }
@@ -288,6 +314,8 @@ pub struct CodeScope {
     arguments_from_frame: Option<ArgumentsKind>,
     /// Whether a call of the function creates an environment of its own, which the environment coordinates count.
     has_function_environment: bool,
+    /// Where the environment of the function may exist, if the code creates it itself.
+    pub(super) lazy_environment: Option<LazyEnvironment>,
     /// Whether the parameters have an environment of their own, for what an `eval` in them declares.
     has_parameter_expressions_with_eval: bool,
     /// The scopes with bindings that exist from their start, by position.
@@ -415,12 +443,42 @@ impl CodeScope {
         self.locals.get(index as usize).is_some_and(|local| local.is_lexical)
     }
 
+    /// Whether a write later in this expression could change the value of an operand we have already read.
+    pub(super) fn may_be_overwritten(&self, operand: Operand) -> bool {
+        if operand.is_local() {
+            return self.locals[operand.index() as usize].is_mutable;
+        }
+        if !operand.is_argument() {
+            return false;
+        }
+        if self.has_simple_parameters() {
+            return self.flags & function_flag::MAY_WRITE_PARAMETERS != 0;
+        }
+        // NB: A pattern binds its names in separate slots, so nothing can assign to the argument itself.
+        let (name, _) = self.parameters[operand.index() as usize];
+        name != Name(N_DOT_UNBOUND)
+    }
+
+    pub(super) fn note_local_read(&mut self, slot: Operand) {
+        if slot.is_local() {
+            self.locals[slot.index() as usize].var_initialization.note_read();
+        }
+    }
+
+    pub(super) fn note_unconditional_store(&mut self, slot: Operand) {
+        if slot.is_local() {
+            self.locals[slot.index() as usize].var_initialization.note_store();
+        }
+    }
+
     fn add_local(&mut self, name: Name, kind: BindingKind) -> Operand {
         let index = self.local_count();
         self.locals.push(LocalSlot {
             name,
             is_mutable: kind != BindingKind::Const,
             is_lexical: kind != BindingKind::Plain,
+            starts_undefined: false,
+            var_initialization: VarInitialization::None,
             block_range: None,
         });
         Operand::local(index)
@@ -458,6 +516,53 @@ impl CodeScope {
         self.simple_parameters.is_empty()
     }
 
+    /// Whether the code may create the environment of the function itself, when something needs it. An `eval` can ask for
+    /// any binding at any time, a mapped arguments object shares the parameters from the start, and a derived
+    /// constructor binds `this` in the environment.
+    pub(super) fn may_create_function_environment_lazily(&self) -> bool {
+        use function_flag::*;
+        self.program.is_none()
+            && self.has_function_environment
+            && !self.has_mapped_parameters
+            && self.flags
+                & (CONTAINS_EVAL
+                    | DIRECT_EVAL
+                    | DERIVED_CONSTRUCTOR
+                    | DEFAULT_CONSTRUCTOR
+                    | FIELD_INITIALIZER
+                    | STATIC_BLOCK)
+                == 0
+    }
+
+    /// Whether the environment of the function has the this value, for the functions nested in it.
+    pub(super) fn function_environment_binds_this(&self) -> bool {
+        self.flags & function_flag::ARROW == 0 && this_comes_from_environment(self.flags)
+    }
+
+    /// The names of the bindings that the environments of the function itself have, and not those of scopes in it.
+    pub(super) fn captured_bindings_of_function(&self) -> Vec<Name> {
+        self.bindings
+            .iter()
+            .filter(|binding| binding.location == Location::Environment && binding.block == BlockId::default())
+            .map(|binding| binding.name)
+            .collect()
+    }
+
+    /// A local for the captured binding `name`, as long as there is no environment for it.
+    pub(super) fn add_local_of_captured_binding(&mut self, name: Name) -> Operand {
+        let is_constant = self.bindings.iter().any(|binding| {
+            binding.name == name && binding.kind == Some(DeclarationKind::Const) && binding.block == BlockId::default()
+        });
+        self.add_local(
+            name,
+            if is_constant {
+                BindingKind::Const
+            } else {
+                BindingKind::Plain
+            },
+        )
+    }
+
     #[inline(always)]
     pub(super) fn is_program(&self) -> bool {
         self.program.is_some()
@@ -476,6 +581,10 @@ impl CodeScope {
     #[inline(always)]
     pub(super) fn is_in_block(&self) -> bool {
         self.current_block != BlockId::default()
+    }
+
+    pub(super) fn has_scope_environment(&self) -> bool {
+        self.scope_environment_depth != 0
     }
 
     pub(super) fn block_begin(&mut self) {
@@ -669,6 +778,7 @@ impl Generator<'_> {
         scope.may_read_arguments_from_frame = false;
         scope.arguments_from_frame = None;
         scope.has_function_environment = false;
+        scope.lazy_environment = None;
         scope.has_mapped_parameters = false;
         scope.deferred_early_bindings = None;
         scope.has_parameter_expressions_with_eval = false;
@@ -893,39 +1003,40 @@ impl Generator<'_> {
 
     /// A `var` of the function, which starts out as `undefined` or with the value of `parameter`.
     fn add_var_binding(&mut self, name: Name, is_captured: bool, parameter: Option<Binding>) -> BindingId {
-        let initial_value = |generator: &mut Self| match parameter.map(|parameter| parameter.location) {
-            None => generator.context.constants.add_undefined(),
-            Some(Location::Slot(slot)) => slot,
-            Some(_) => {
-                let value = generator.temporary();
-                let identifier = generator.intern_identifier(name);
-                generator.emit_get_parameter(value, identifier, generator.context.scope.scope_environment_depth);
-                value
-            }
-        };
         let location = if is_captured {
             let identifier = self.intern_identifier(name);
             self.create_variable_binding(identifier);
-            if parameter.is_some() {
-                self.in_head(|generator| {
-                    let first_temporary = generator.next_temporary();
-                    let value = initial_value(generator);
-                    let inner_depth = generator.context.scope.scope_environment_depth;
-                    generator.emit_set_variable(identifier, value, inner_depth);
-                    generator.release_temporaries_from(first_temporary);
-                });
-            }
             Location::Environment
         } else {
-            let slot = self.context.scope.add_local(name, BindingKind::Plain);
+            Location::Slot(self.context.scope.add_local(name, BindingKind::Plain))
+        };
+        if let Some(parameter) = parameter {
             self.in_head(|generator| {
                 let first_temporary = generator.next_temporary();
-                let value = initial_value(generator);
-                generator.emit_mov(slot, value);
+                let depth = generator.context.scope.scope_environment_depth;
+                let value = match parameter.location {
+                    Location::Slot(slot) => slot,
+                    _ => {
+                        let value = generator.temporary();
+                        let identifier = generator.intern_identifier(name);
+                        generator.emit_get_parameter(value, identifier, depth);
+                        value
+                    }
+                };
+                if let Location::Slot(slot) = location {
+                    generator.emit_mov(slot, value);
+                } else {
+                    let identifier = generator.intern_identifier(name);
+                    generator.emit_set_variable(identifier, value, depth);
+                }
                 generator.release_temporaries_from(first_temporary);
             });
-            Location::Slot(slot)
-        };
+        } else if let Location::Slot(slot) = location {
+            // NB: A forward reference can reserve the slot before we see the function declaration.
+            let local = &mut self.context.scope.locals[slot.index() as usize];
+            local.starts_undefined = true;
+            local.var_initialization = VarInitialization::Pending(self.current_source_offset);
+        }
         let scope = &mut self.context.scope;
         if let Some(parameter) = parameter
             && let Some(binding) = scope.binding_of(name)
@@ -1517,6 +1628,9 @@ impl Generator<'_> {
         self.context.scope.nested_functions[index as usize].is_hoisted = true;
         self.in_head(|generator| {
             if let Identifier::Local { slot, .. } = ident {
+                if slot.is_local() {
+                    generator.context.scope.locals[slot.index() as usize].var_initialization = VarInitialization::None;
+                }
                 generator.put_new_function(slot, index, None);
             } else {
                 let first_temporary = generator.next_temporary();
@@ -1858,6 +1972,19 @@ impl Generator<'_> {
         self.restore_lexical_environment(parent);
     }
 
+    fn emit_var_initializers(&mut self) {
+        self.in_head(|generator| {
+            for index in 0..generator.context.scope.local_count() {
+                let local = &generator.context.scope.locals[index as usize];
+                if let VarInitialization::Required(offset) = local.var_initialization {
+                    generator.current_source_offset = offset;
+                    let undefined = generator.context.constants.add_undefined();
+                    generator.emit_mov(Operand::local(index), undefined);
+                }
+            }
+        });
+    }
+
     /// Assembles the bytecode and the tables used to link it, including the functions nested in this code.
     pub(super) fn finish_executable(&mut self) -> ExecutableData {
         let tree: &SyntaxTree<'_> = self.tree;
@@ -1882,7 +2009,9 @@ impl Generator<'_> {
         let parent = self.enclosing_code.clone();
         let entries = &mut self.context.scope.scope_resolutions;
         let enclosing_code = (nested_count != 0).then(|| EnclosingCode::new(row, entries, parent, has_direct_eval));
+        self.emit_var_initializers();
         self.seal_stream();
+        self.create_function_environment_lazily();
         let scope = &self.context.scope;
         let variable_name_count = scope.locals.len() + scope.parameters.len();
         let other_tables_size = self.context.names.room_for_tables()
@@ -1950,6 +2079,7 @@ impl Generator<'_> {
                 .unwrap_or((SourceOffset::NONE.0, SourceOffset::NONE.0));
             LocalVariableMetadata {
                 is_mutable: local.is_mutable,
+                starts_undefined: local.starts_undefined,
                 scope_start: SourceOffset(start),
                 scope_end: SourceOffset(end),
             }
@@ -1992,6 +2122,7 @@ impl Generator<'_> {
                 object_property_iterator_cache_count: self.object_property_iterator_cache_count,
                 environment_layouts: link_block.slice(context.environment_layouts.drain(..)),
                 outer_binding_stores: context.outer_binding_stores.drain(..).collect(),
+                lazy_environment: context.scope.lazy_environment.take(),
             }
             .boxed_if_any(),
             property_key_table,
@@ -2006,6 +2137,7 @@ impl Generator<'_> {
 
     pub(super) fn finish_function(&mut self) -> PrecompiledFunction {
         let executable = Arc::new(self.finish_executable());
+        let creates_own_environment = executable.lazy_environment().is_some();
         let context = &mut *self.context;
         let scope = &context.scope;
         let flags = scope.flags;
@@ -2020,6 +2152,9 @@ impl Generator<'_> {
             Box::default()
         };
         let this_from_environment = this_comes_from_environment(flags);
+        // NB: The frame has the this value of a function whose calls get no environment.
+        let this_value_needs_environment_resolution =
+            this_from_environment && !(creates_own_environment && scope.function_environment_binds_this());
         PrecompiledFunction {
             executable,
             metadata: FunctionSfdMetadata {
@@ -2027,8 +2162,8 @@ impl Generator<'_> {
                 uses_this: this_from_environment
                     || self.instance_elements.is_some()
                     || flags & (function_flag::SCOPE_USES_THIS | function_flag::INSIGHT_USES_THIS) != 0,
-                this_value_needs_environment_resolution: this_from_environment,
-                function_environment_needed: scope.has_function_environment,
+                this_value_needs_environment_resolution,
+                function_environment_needed: scope.has_function_environment && !creates_own_environment,
                 function_environment_layout: context.function_environment_layout.take(),
                 contains_eval: flags & function_flag::CONTAINS_EVAL != 0,
             },

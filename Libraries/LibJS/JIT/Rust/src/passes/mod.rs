@@ -172,20 +172,17 @@ const EARLY_PASSES: &[Pass] = &[
 
 type DominatorPass = fn(&mut Graph, &Zone, &mut Dominators);
 
-/// These passes keep the control flow intact, except when LICM adds preheaders
-/// and recomputes the dominators. Keep that tree across the passes.
+/// Keep the dominator tree across these passes. LICM recomputes it when it adds preheaders,
+/// and bounds check elimination when it removes branches.
 const DOMINATOR_PASSES: &[(&str, DominatorPass)] = &[
     ("global value numbering", gvn::run_with_dominators),
     ("loop invariant code motion", licm::run),
     ("bounds check elimination", bounds_check_elimination::run),
     ("interrupt check elimination", interrupt_check_elimination::run),
+    ("exit unboxing", exit_unboxing::run),
 ];
 
 const LATE_PASSES: &[Pass] = &[
-    Pass {
-        name: "exit unboxing",
-        run: Run::Once(exit_unboxing::run),
-    },
     Pass {
         name: "dead code elimination",
         run: Run::DeadCodeElimination,

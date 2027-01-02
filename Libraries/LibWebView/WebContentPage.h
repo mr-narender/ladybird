@@ -40,6 +40,7 @@
 #include <LibWebView/Forward.h>
 #include <LibWebView/IsolationKey.h>
 #include <LibWebView/OngoingNavigation.h>
+#include <LibWebView/WebLockRegistry.h>
 #include <WebContent/WebContentClientEndpoint.h>
 #include <WebContent/WebContentServerEndpoint.h>
 #include <WebContent/WebContentTestClientEndpoint.h>
@@ -60,7 +61,8 @@ class WEBVIEW_API WebContentPage final
     : public RefCounted<WebContentPage>
     , public WebContentClientPageStub
     , public WebContentTestClientPageStub
-    , public WebContentServerPageProxy {
+    , public WebContentServerPageProxy
+    , public WebLockClient {
     AK_MAKE_NONCOPYABLE(WebContentPage);
     AK_MAKE_NONMOVABLE(WebContentPage);
     AK_ALLOC_WITH_KMALLOC;
@@ -283,7 +285,6 @@ public:
     void begin_top_level_load(URL::URL const&);
     void begin_navigation_unload_check(CanonicalNavigable&, Utf16String const& navigation_id);
 
-    void request_close();
     void discard();
 
     Web::CompositorContextId compositor_context_id();
@@ -347,6 +348,7 @@ private:
     virtual void did_set_browser_zoom(double factor) override;
     virtual void did_set_device_pixel_ratio_for_testing(double device_pixel_ratio) override;
     virtual void did_find_in_page(size_t current_match_index, Optional<size_t> total_match_count) override;
+    virtual void could_not_load_saved_page(String why) override;
     virtual void did_request_certificate_warning(Web::HTML::CrossProcessId document_state_id) override;
     virtual void did_request_cursor_change(Gfx::Cursor cursor) override;
     virtual void did_update_editing_history_state(bool can_undo, bool can_redo) override;
@@ -372,7 +374,7 @@ private:
     virtual void did_request_accept_dialog() override;
     virtual void did_request_dismiss_dialog() override;
     virtual void did_request_document_cookie_version_index(Web::HTML::EnvironmentId environment_id, i64 document_id, String domain) override;
-    virtual void did_set_cookie(Optional<Web::HTML::EnvironmentId>, URL::URL, HTTP::Cookie::ParsedCookie, HTTP::Cookie::Source) override;
+    virtual void did_set_cookie(Web::HTML::EnvironmentId, URL::URL, HTTP::Cookie::ParsedCookie) override;
     void did_remove_blob_url_entries(Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls);
     Messages::WebContentClient::ConnectToStorageAreaResponse connect_to_storage_area(Web::StorageAPI::StorageEndpointType storage_endpoint, Web::HTML::EnvironmentId environment_id);
     Optional<u64> connect_to_indexed_db(Web::HTML::EnvironmentId const& environment_id);
@@ -514,6 +516,8 @@ private:
     Messages::WebContentClient::DidRequestMediaDeviceSaltResponse did_request_media_device_salt(Web::HTML::EnvironmentId environment_id);
     Messages::WebContentClient::DidRequestStorageUsageResponse did_request_storage_usage(Web::HTML::EnvironmentId environment_id);
     virtual void did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message) override;
+    virtual void did_issue_web_lock_command(Web::WebLocks::LockCommand command) override;
+    virtual void send_web_lock_notice(Web::WebLocks::LockNotice) override;
     virtual void did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest request, IPC::Reply<Web::ServiceWorker::ServiceWorkerJobResult> reply) override;
     virtual void did_request_service_worker_registration(Web::HTML::EnvironmentId environment_id, URL::URL client_url, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot>> reply) override;
     virtual void did_request_service_worker_registrations(Web::HTML::EnvironmentId environment_id, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot>> reply) override;
@@ -551,7 +555,7 @@ private:
     void retire_picture_in_picture_window_for_testing();
     Messages::WebContentTestClient::DidRequestTabAudibilityTransitionsForTestingResponse did_request_tab_audibility_transitions_for_testing();
     virtual void did_request_crash_of_remote_frame_processes_for_testing() override;
-    virtual void did_request_close_tab_for_testing() override;
+    virtual void did_request_close_tab_for_testing(bool prompt_to_unload) override;
     virtual void did_request_stop_loading_for_testing() override;
     virtual void did_request_reload_for_testing(bool bypass_cache) override;
     virtual void did_request_traverse_history_by_delta_for_testing(i32 delta) override;

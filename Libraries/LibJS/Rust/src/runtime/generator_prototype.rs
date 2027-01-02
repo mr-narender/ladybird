@@ -4,12 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use libjs_abi::Builtin;
+
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::completion::{Completion, CompletionType, Throw, ThrowCompletionOr};
-use crate::runtime::generator_object::{GeneratorObject, IterationResult};
+use crate::runtime::generator_object::{GeneratorBrand, GeneratorObject, IterationResult};
 use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::native_function::raw_native;
 use crate::runtime::object::define_prototype;
@@ -28,7 +30,7 @@ impl GeneratorPrototype {
         object.define_static_properties(
             vm,
             static_property_table!([
-                method("next", raw_native!(GeneratorPrototype::next), 1),
+                method("next", raw_native!(GeneratorPrototype::next), 1).with_builtin(Builtin::GeneratorPrototypeNext),
                 method("return", raw_native!(GeneratorPrototype::return_), 1),
                 method("throw", raw_native!(GeneratorPrototype::throw_), 1),
                 // 27.5.1.1 Generator.prototype.constructor, https://tc39.es/ecma262/#sec-generator.prototype.constructor
@@ -46,7 +48,7 @@ impl GeneratorPrototype {
     fn next(vm: &Vm) -> ThrowCompletionOr<Value> {
         // 1. Return ? GeneratorResume(this value, value, empty).
         let generator_object = typed_this_object::<GeneratorObject>(vm, DISPLAY_NAME)?;
-        let iteration_result = generator_object.resume(vm, vm.argument(0), None)?;
+        let iteration_result = generator_object.resume(vm, vm.argument(0), GeneratorBrand::Empty)?;
         Ok(generator_resume_result_to_value(
             vm,
             &generator_object,
@@ -63,7 +65,7 @@ impl GeneratorPrototype {
         let completion = Completion::new(CompletionType::Return, vm.argument(0));
 
         // 3. Return ? GeneratorResumeAbrupt(g, C, empty).
-        let iteration_result = generator_object.resume_abrupt(vm, completion, None)?;
+        let iteration_result = generator_object.resume_abrupt(vm, completion, GeneratorBrand::Empty)?;
         Ok(generator_resume_result_to_value(
             vm,
             &generator_object,
@@ -81,7 +83,7 @@ impl GeneratorPrototype {
         let completion = Completion::from(Throw::new(vm.argument(0)));
 
         // 3. Return ? GeneratorResumeAbrupt(g, C, empty).
-        let iteration_result = generator_object.resume_abrupt(vm, completion, None)?;
+        let iteration_result = generator_object.resume_abrupt(vm, completion, GeneratorBrand::Empty)?;
         Ok(generator_resume_result_to_value(
             vm,
             &generator_object,

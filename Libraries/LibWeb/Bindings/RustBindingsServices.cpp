@@ -36,7 +36,7 @@ namespace Web::Bindings {
 extern "C" {
 
 void web_bindings_deferred_invoke(void* cell, void (*steps)(void*));
-void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(void*));
+void web_bindings_queue_a_task(HTML::Task::Source task_source, void* cell, void (*steps)(void*));
 u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, int task_source, u8 priority, void* cell, void (*steps)(void*));
 void web_bindings_queue_a_timer_task(HTML::EnvironmentSettingsObject& global_settings_object, u32 timer_nesting_level, void* cell, void (*steps)(void*));
 void web_bindings_remove_tasks(HTML::EnvironmentSettingsObject*, ReadonlySpan<u64> task_ids);
@@ -79,17 +79,14 @@ struct FfiFileSystemRequest {
 };
 void web_bindings_file_system_request(HTML::EnvironmentSettingsObject*, FfiFileSystemRequest const*, FfiFileSystemResponse*, void* ctx, void (*on_child_name)(void*, u8 const*, size_t));
 Page* web_bindings_document_page(DOM::Document*);
-void web_bindings_document_set_print_when_loaded(DOM::Document*);
 bool web_bindings_document_is_allowed_to_use_feature(DOM::Document*, u8 feature);
 bool web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention(DOM::Document*);
-bool web_bindings_document_has_been_destroyed(DOM::Document*);
 HTML::PolicyContainer* web_bindings_document_policy_container(DOM::Document*);
 HTML::PolicyContainer* web_bindings_policy_container_clone(HTML::PolicyContainer const*);
 void web_bindings_policy_container_unref(void*);
 bool web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(FlatPtr host_suffix_string, URL::FFI::FfiUrlHost const* original_host);
 bool web_bindings_a_require_trusted_types_for_directive_was_made();
 void* web_bindings_relevant_settings_object_of_node_document(void* node);
-u8 web_bindings_take_hook_exception(DOM::RustFFI::HookException* exception, u8* simple_exception_type, FlatPtr* message, WebIDL::DOMException** dom_exception);
 
 bool web_bindings_a_require_trusted_types_for_directive_was_made()
 {
@@ -170,11 +167,6 @@ Page* web_bindings_document_page(DOM::Document* document)
     return &document->page();
 }
 
-void web_bindings_document_set_print_when_loaded(DOM::Document* document)
-{
-    document->set_print_when_loaded();
-}
-
 static_assert(to_underlying(DOM::PolicyControlledFeature::EncryptedMedia) == 4);
 static_assert(to_underlying(DOM::PolicyControlledFeature::Gamepad) == 7);
 static_assert(to_underlying(DOM::PolicyControlledFeature::Geolocation) == 8);
@@ -189,11 +181,6 @@ bool web_bindings_document_is_allowed_to_use_feature(DOM::Document* document, u8
 bool web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention(DOM::Document* document)
 {
     return document->is_fully_active_descendant_of_a_top_level_traversable_with_user_attention();
-}
-
-bool web_bindings_document_has_been_destroyed(DOM::Document* document)
-{
-    return document->has_been_destroyed();
 }
 
 HTML::PolicyContainer* web_bindings_document_policy_container(DOM::Document* document)
@@ -216,18 +203,6 @@ bool web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(FlatPtr host_
     return DOM::is_a_registrable_domain_suffix_of_or_is_equal_to(Utf16String::from_raw(host_suffix_string), URL::RustIntegration::host_from_ffi(*original_host).value());
 }
 
-// Takes the exception that the slot holds: 0 for a simple exception, whose type and message it writes, 1 for a
-// DOMException, which it writes, and 2 for the pending JavaScript exception, which the Rust bindings then take.
-u8 web_bindings_take_hook_exception(DOM::RustFFI::HookException* exception, u8* simple_exception_type, FlatPtr* message, WebIDL::DOMException** dom_exception)
-{
-    return DOM::take_hook_exception(*exception).visit([&](WebIDL::SimpleException& simple_exception) -> u8 {
-            *simple_exception_type = to_underlying(simple_exception.type);
-            *message = move(simple_exception.message).into_raw();
-            return 0; }, [&](GC::Ref<WebIDL::DOMException> const& exception) -> u8 {
-            *dom_exception = exception.ptr();
-            return 1; }, [](WebIDL::PendingJavaScriptException const&) -> u8 { return 2; });
-}
-
 void web_bindings_deferred_invoke(void* cell, void (*steps)(void*))
 {
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
@@ -235,25 +210,10 @@ void web_bindings_deferred_invoke(void* cell, void (*steps)(void*))
     }));
 }
 
-// NB: The task sources of the Rust bindings' TaskSource.
-static_assert(to_underlying(HTML::Task::Source::Unspecified) == 0);
-static_assert(to_underlying(HTML::Task::Source::UserInteraction) == 2);
-static_assert(to_underlying(HTML::Task::Source::Networking) == 3);
-static_assert(to_underlying(HTML::Task::Source::Geolocation) == 10);
-static_assert(to_underlying(HTML::Task::Source::TimerTask) == 8);
-static_assert(to_underlying(HTML::Task::Source::FileReading) == 13);
-static_assert(to_underlying(HTML::Task::Source::PerformanceTimeline) == 15);
-static_assert(to_underlying(HTML::Task::Source::Clipboard) == 17);
-static_assert(to_underlying(HTML::Task::Source::Permissions) == 18);
-static_assert(to_underlying(HTML::Task::Source::RemoteEvent) == 20);
-static_assert(to_underlying(HTML::Task::Source::WebGL) == 26);
-static_assert(to_underlying(HTML::Task::Source::Crypto) == 27);
-static_assert(to_underlying(HTML::Task::Source::Storage) == 29);
-
-void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(void*))
+void web_bindings_queue_a_task(HTML::Task::Source task_source, void* cell, void (*steps)(void*))
 {
     // NB: The task's captures, which the collector traces, keep the cell alive until the steps run.
-    HTML::queue_a_task(static_cast<HTML::Task::Source>(task_source), nullptr, nullptr, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
+    HTML::queue_a_task(task_source, nullptr, nullptr, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
         steps(cell.ptr());
     }));
 }

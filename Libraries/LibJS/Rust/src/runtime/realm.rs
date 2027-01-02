@@ -172,12 +172,9 @@ realm_intrinsic_accessors! {
         mapped_arguments_object_shape: Shape,
         regexp_builtin_exec_array_shape: Shape,
         throw_type_error_accessor: Accessor,
-        generator_prototype_next_function: FunctionObject,
         array_iterator_prototype: Object,
     }
     offsets {
-        iterator_result_object_value_offset,
-        iterator_result_object_done_offset,
         normal_function_prototype_constructor_offset,
         generator_function_length_offset,
         generator_function_name_offset,

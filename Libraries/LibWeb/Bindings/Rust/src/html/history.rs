@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 use ak::Utf16String;
 use libjs_rust::api::{RecordedCell, Trace, Value, Vm};
+use libsnapshot_rust::SnapshotInParts;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::html::navigable::NavigateParams;
 use libweb_rust::html::session_history_entry::{ScrollRestorationMode, SessionHistoryEntry};
@@ -24,10 +25,10 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::relevant_settings_object;
-use crate::bindings::global_object::CppWindow;
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue, on_main_thread};
 use crate::dom::document::CppDocument;
+use crate::dom::event::AnyEvent;
 use crate::html::navigable::{SameDocumentNavigationKind, perform_url_and_history_update_steps};
 use crate::html::navigation::{
     NavigationHistoryBehavior, UserNavigationInvolvement, can_have_its_url_rewritten, navigation_of_window,
@@ -35,14 +36,10 @@ use crate::html::navigation::{
 };
 use crate::html::navigation_type::NavigationType;
 use crate::html::scripts::about_blank;
-use crate::webidl::callback_type::add_native_event_listener;
+use crate::webidl::callback_type::{NativeEventListener, add_native_event_listener};
 
 unsafe extern "C" {
-    fn web_html_history_document_window(document: *mut c_void) -> *mut c_void;
-    fn web_html_history_navigation_or_history_update_is_blocked(document: *mut c_void) -> bool;
     fn web_html_history_traverse_the_history_by_delta(document: *mut c_void, delta: i32);
-    #[expect(improper_ctypes, reason = "C++ reads the entry through its own declaration")]
-    fn web_html_history_report_scroll_restoration_mode_update(document: *mut c_void, entry: *const SessionHistoryEntry);
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#scrollrestoration
@@ -71,19 +68,23 @@ impl From<HistoryHandlingBehavior> for NavigationType {
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-history-interface
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 pub(crate) struct History {
+    #[snapshot(made_again = "with the document")]
     document: CppDocument,
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-index
     #[gc(untraced)]
+    #[snapshot(made_again = "by the navigation to the loaded page")]
     index: Cell<u64>,
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-length
     #[gc(untraced)]
+    #[snapshot(made_again = "by the navigation to the loaded page")]
     length: Cell<u64>,
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-history-state
+    #[snapshot(refused = "history.state")]
     state: RecordedCell<StoredValue>,
 }
 
@@ -130,8 +131,12 @@ impl History {
     }
 
     fn navigation_or_history_update_is_blocked(&self) -> bool {
-        // SAFETY: The Document is live.
-        unsafe { web_html_history_navigation_or_history_update_is_blocked(self.document.as_ptr()) }
+        self.document.navigable().is_some_and(|navigable| {
+            !navigable
+                .as_local_navigable_ref()
+                .navigation_rate_limit()
+                .allows_update()
+        })
     }
 
     // https://html.spec.whatwg.org/multipage/history.html#dom-history-length
@@ -266,8 +271,7 @@ impl History {
         // 3. Let serializedData be StructuredSerializeForStorage(data). Rethrow any exceptions.
         let serialized_data = structured_serialize_session_history_state(cx, data)?;
 
-        // SAFETY: The Document is live, and LibWeb returns its live Window.
-        let window = unsafe { CppWindow::from_raw(web_html_history_document_window(document.as_ptr())) };
+        let window = document.window().expect("a Document with a History has a Window");
 
         // 4. Let newURL be document's URL.
         let mut new_url = document.url();
@@ -400,43 +404,31 @@ impl History {
             ScrollRestoration::Manual => ScrollRestorationMode::Manual,
         });
 
-        // SAFETY: The Document and the entry are live.
-        unsafe {
-            web_html_history_report_scroll_restoration_mode_update(
-                self.document.as_ptr(),
-                Rc::as_ptr(&active_session_history_entry),
+        let navigable = self
+            .document
+            .navigable()
+            .expect("a fully active document has a node navigable");
+        self.document
+            .page()
+            .client()
+            .page_did_update_session_history_entry_scroll_restoration_mode(
+                navigable.id(),
+                &active_session_history_entry,
             );
-        }
 
         Ok(())
     }
 }
 
-// What follows is the interface of History for LibWeb's C++ code.
-
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_document_history(document: &LentCppCell<cpp_class::Document>) -> *mut c_void {
-    cell_into_abi(CppDocument::from_lent(document).history())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_history_index(history: &InterfaceCell) -> u64 {
-    history.implementation::<History>().index.get()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_history_set_index(history: &InterfaceCell, index: u64) {
-    history.implementation::<History>().set_index(index);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_history_length(history: &InterfaceCell) -> u64 {
-    history.implementation::<History>().length.get()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_history_set_length(history: &InterfaceCell, length: u64) {
-    history.implementation::<History>().set_length(length);
+pub extern "C" fn web_rust_document_set_history_index_and_length(
+    document: &LentCppCell<cpp_class::Document>,
+    index: u64,
+    length: u64,
+) {
+    let history = CppDocument::from_lent(document).history();
+    history.set_index(index);
+    history.set_length(length);
 }
 
 /// Has the go-back button of a network error page, if it has one, go back, or open about:blank where nothing is behind
@@ -455,28 +447,37 @@ pub extern "C" fn web_html_listen_for_go_back(document: &LentCppCell<cpp_class::
         vm,
         button.cell(),
         ak::fly_string!("click"),
-        document,
-        |_, document, _| {
-            let is_active_document = |active: CppDocument| active.as_ptr() == document.as_ptr();
-            let Some(navigable) = document
-                .navigable()
-                .filter(|navigable| navigable.active_document().is_some_and(is_active_document))
-            else {
-                return;
-            };
-            if document.history().index() > 0 {
-                // SAFETY: The Document is live.
-                unsafe { web_html_history_traverse_the_history_by_delta(document.as_ptr(), -1) };
-                return;
-            }
-            let params = NavigateParams {
-                history_handling: NavigationHistoryBehavior::Replace,
-                user_involvement: UserNavigationInvolvement::Activation,
-                ..Default::default()
-            };
-            navigable
-                .navigate(&about_blank(), document, &params)
-                .unwrap_or_else(|_| panic!("a document may navigate its own navigable"));
-        },
+        GoBackFromErrorPage { document },
     );
+}
+
+#[derive(Trace)]
+struct GoBackFromErrorPage {
+    document: CppDocument,
+}
+
+impl NativeEventListener for GoBackFromErrorPage {
+    fn handle_event(&self, _: &Vm, _: AnyEvent) {
+        let document = &self.document;
+        let is_active_document = |active: CppDocument| active.as_ptr() == document.as_ptr();
+        let Some(navigable) = document
+            .navigable()
+            .filter(|navigable| navigable.active_document().is_some_and(is_active_document))
+        else {
+            return;
+        };
+        if document.history().index() > 0 {
+            // SAFETY: The Document is live.
+            unsafe { web_html_history_traverse_the_history_by_delta(document.as_ptr(), -1) };
+            return;
+        }
+        let params = NavigateParams {
+            history_handling: NavigationHistoryBehavior::Replace,
+            user_involvement: UserNavigationInvolvement::Activation,
+            ..Default::default()
+        };
+        navigable
+            .navigate(&about_blank(), document, &params)
+            .unwrap_or_else(|_| panic!("a document may navigate its own navigable"));
+    }
 }

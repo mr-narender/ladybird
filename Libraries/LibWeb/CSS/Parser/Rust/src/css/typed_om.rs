@@ -11,9 +11,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub use crate::css::calc::{CalcNode, CalcNumericType as NumericType, FfiNumericType};
+pub use crate::css::calc::{CalcNode, CalcNumericType as NumericType, CalcNumericValue, FfiNumericType};
 use crate::css::calc::{
-    CalcNodeHandle, CalcNumericValue, base_type_from_value_type, canonical_unit_code, resolve_as_for_value_type,
+    CalcNodeHandle, base_type_from_value_type, canonical_unit_code, percentage_leaf_type_of, resolve_as_for_value_type,
 };
 use crate::css::css_enums::{keyword, keyword_from_ascii_case_insensitive};
 use crate::css::css_string::CssString;
@@ -38,14 +38,15 @@ use crate::css::property_metadata::{
     property_percentages_resolve_to,
 };
 pub use crate::css::property_metadata::{property_is_list_valued, property_is_shorthand};
-use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
+pub use crate::css::serialize::SerializationMode;
+use crate::css::serialize::{TextSink, serialize_style_value};
 use crate::css::style_compute::{
     LENGTH_UNIT_CANONICAL_PX_RATIOS, LENGTH_UNIT_NAMES, value_is_computationally_independent,
 };
-use crate::css::style_value::style_value_create_grid_track_size_list;
 use crate::css::style_value::{
-    CalculatedPayload, RetainedNumericRangeByType, RetainedNumericRangeList, RetainedStyleValueDataList, StyleValueBox,
-    StyleValueData, TransformationPayload, unresolved_style_value_from_source,
+    CalculatedPayload, GridTrackEntryKind, GridTrackSizeListPayload, RetainedGridTrackEntry,
+    RetainedGridTrackEntryList, RetainedNumericRangeByType, RetainedNumericRangeList, RetainedStyleValueDataList,
+    StyleValueBox, StyleValueData, TransformationPayload, unresolved_style_value_from_source,
 };
 pub use crate::css::style_value::{ReifiedUnresolvedSegment, RetainedStyleValueData as RetainedStyleValue};
 use crate::css::style_value_arc::StyleValueArc;
@@ -360,26 +361,20 @@ pub fn unresolved_style_value(text: &ak::Utf16String) -> Option<RetainedStyleVal
 }
 
 impl RetainedStyleValue {
-    /// The text of the value, in the numeric mode of the C++ enum SerializationMode.
-    pub fn serialize(&self, mode: u8) -> ak::Utf16String {
+    /// The text of the value.
+    pub fn serialize(&self, mode: SerializationMode) -> ak::Utf16String {
         let mut sink = TextSink::new();
-        serialize_style_value(&mut sink, self.data(), SerializationMode::from_ffi(mode));
+        serialize_style_value(&mut sink, self.data(), mode);
         ak::Utf16String::from_utf16(&sink.into_utf16())
     }
 
     /// The text of a declaration read by a possibly prefixed property name.
-    pub fn serialize_for_property(&self, mode: u8, name: &ak::Utf16String) -> ak::Utf16String {
+    pub fn serialize_for_property(&self, mode: SerializationMode, name: &ak::Utf16String) -> ak::Utf16String {
         let StyleValueData::Shorthand(shorthand) = self.data() else {
             return self.serialize(mode);
         };
         let mut sink = TextSink::new();
-        crate::css::serialize::serialize_shorthand(
-            &mut sink,
-            self.data(),
-            shorthand,
-            SerializationMode::from_ffi(mode),
-            Some(name),
-        );
+        crate::css::serialize::serialize_shorthand(&mut sink, self.data(), shorthand, mode, Some(name));
         ak::Utf16String::from_utf16(&sink.into_utf16())
     }
 
@@ -474,31 +469,20 @@ impl RetainedStyleValue {
 
     /// A grid track size list of the track sizes.
     pub fn grid_track_size_list(track_sizes: Vec<RetainedStyleValue>) -> RetainedStyleValue {
-        let pointers: Vec<_> = track_sizes.into_iter().map(|size| size.into_raw().cast()).collect();
-        // SAFETY: This hands over strong references to the track sizes, and takes over the one that the call returns.
-        unsafe {
-            RetainedStyleValue::from_retained_pointer(style_value_create_grid_track_size_list(
-                pointers.as_ptr(),
-                pointers.len(),
-            ))
-        }
-    }
-
-    /// Takes over one strong reference, which C++ hands over.
-    ///
-    /// # Safety
-    ///
-    /// `pointer` must be a non-null strong reference to a style value.
-    pub unsafe fn from_raw(pointer: *const core::ffi::c_void) -> Self {
-        // SAFETY: The caller hands over a strong reference.
-        unsafe { Self::from_retained_pointer(pointer.cast()) }
-    }
-
-    /// Gives up the strong reference, which the caller hands over to C++.
-    pub fn into_raw(self) -> *const core::ffi::c_void {
-        let pointer = self.pointer();
-        core::mem::forget(self);
-        pointer.cast()
+        let entries = track_sizes
+            .into_iter()
+            .map(|size_value| RetainedGridTrackEntry {
+                size_value,
+                ..RetainedGridTrackEntry::empty(GridTrackEntryKind::Size)
+            })
+            .collect();
+        RetainedStyleValue::from_owned(StyleValueData::GridTrackSizeList(StyleValueBox::new(
+            GridTrackSizeListPayload {
+                is_subgrid: false,
+                preserve_line_name_sets: false,
+                entries: RetainedGridTrackEntryList::from_vec(entries),
+            },
+        )))
     }
 }
 
@@ -572,7 +556,7 @@ pub fn reification_of(value: &RetainedStyleValue) -> Reification {
         StyleValueData::Easing(easing) => {
             // NB: Preserve authored step keywords until computation canonicalizes them to steps().
             if easing.is_keyword {
-                // NB: This is the C++ enumerator StepPosition::Start.
+                // NB: This is StepPosition::Start.
                 const STEP_POSITION_START: u8 = 4;
                 let keyword = if easing.step_position == STEP_POSITION_START {
                     "step-start"
@@ -591,10 +575,10 @@ pub fn reification_of(value: &RetainedStyleValue) -> Reification {
         StyleValueData::Keyword { .. } => {
             // https://drafts.css-houdini.org/css-typed-om-1/#reify-ident
             // 1. Return a new CSSKeywordValue with its value internal slot set to the serialization of ident.
-            return Reification::Keyword(value.serialize(0));
+            return Reification::Keyword(value.serialize(SerializationMode::Normal));
         }
         StyleValueData::Shorthand(_) => {
-            let serialized_value = value.serialize(0);
+            let serialized_value = value.serialize(SerializationMode::Normal);
             if keyword_from_ascii_case_insensitive(&serialized_value.to_utf16()).is_some_and(is_css_wide_keyword) {
                 return Reification::Keyword(serialized_value);
             }
@@ -606,14 +590,10 @@ pub fn reification_of(value: &RetainedStyleValue) -> Reification {
             };
         }
         StyleValueData::OpacityValue { value } => return Reification::Value(value.clone()),
-        StyleValueData::GridTrackSizeList(_) => {
+        StyleValueData::GridTrackSizeList(list) => {
             // NB: A track list that is just one track size, as for `grid-auto-columns: 10px`, is that track size.
-            let track_size = crate::css::style_value::style_value_grid_track_size_list_single_size(value.data());
-            if !track_size.is_null() {
-                // SAFETY: The value holds the track size alive, and this takes its own strong reference.
-                return Reification::Value(unsafe {
-                    RetainedStyleValue::from_raw(crate::css::style_value::rust_style_value_retain(track_size).cast())
-                });
+            if let Some(track_size) = crate::css::style_value::single_size_of_grid_track_size_list(list) {
+                return Reification::Value(track_size.clone());
             }
         }
         StyleValueData::TextIndent {
@@ -645,7 +625,7 @@ pub fn reification_of(value: &RetainedStyleValue) -> Reification {
             | StyleValueData::ContrastColor { .. }
             | StyleValueData::Shorthand(_)
     ) {
-        let serialized_value = value.serialize(0);
+        let serialized_value = value.serialize(SerializationMode::Normal);
         if keyword_from_ascii_case_insensitive(&serialized_value.to_utf16()).is_some() {
             return Reification::Keyword(serialized_value);
         }
@@ -654,13 +634,16 @@ pub fn reification_of(value: &RetainedStyleValue) -> Reification {
     Reification::Default
 }
 
-/// The nodes of a calculation in postorder, and the indices of their children, if the calculation has no math function
-/// that is not reifiable yet.
-pub fn calculation_nodes(value: &RetainedStyleValue) -> Option<(Vec<CalcReificationNode>, Vec<usize>)> {
-    crate::css::calc::reification_nodes(value.data())
+/// The root of a calculation, and the type that a percentage leaf takes in it.
+pub fn calculation_of(value: &RetainedStyleValue) -> (&CalcNode, NumericType) {
+    let StyleValueData::Calculated(calculation) = value.data() else {
+        unreachable!("only a calculated value has a calculation");
+    };
+    (
+        calculation.rust_calculation.node(),
+        percentage_leaf_type_of(calculation),
+    )
 }
-
-pub use crate::css::calc::CalcReificationNode;
 
 /// https://drafts.csswg.org/css-transforms-2/#typedef-transform-function
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1010,7 +993,7 @@ pub fn keyword_style_value(
 pub fn style_value_list(values: Vec<RetainedStyleValue>, comma: bool) -> RetainedStyleValue {
     RetainedStyleValue::from_arc(StyleValueArc::new(StyleValueData::ValueList {
         values: RetainedStyleValueDataList::from_retained_values(values),
-        // NB: These are the C++ enumerators StyleValueList::Separator::Space and Comma.
+        // NB: The separator is 0 for a space and 1 for a comma.
         separator: u8::from(comma),
         collapsible: false,
     }))

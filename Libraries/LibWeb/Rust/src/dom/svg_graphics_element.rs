@@ -11,7 +11,7 @@
 use crate::stage::OnMainThread;
 use libgfx_rust::{AffineTransform, FloatRect, multiply_affine, scale_matrix};
 
-use crate::dom::cssom_view::{forced_read, host_of, layout_node, viewport_and_page_facts};
+use crate::dom::cssom_view::{forced_read, host_of, layout_node, page_scales};
 use crate::dom::document::{UpdateLayoutReason, update_layout_if_needed_for_node};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -25,6 +25,7 @@ use crate::painting::paintable_geometry::{
 };
 use crate::painting::viewport_mapping::{ViewportSpace, resolved_viewport_mapping};
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// The element of the parent of `node`, or the host of the shadow root that is its parent.
 fn parent_or_shadow_host_element(node: NodeRef) -> Option<NodeRef> {
@@ -97,7 +98,7 @@ pub enum BoundingBox {
 }
 
 /// https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getBBox
-fn bounding_box(main_thread: &mut MainThread<'_>, element: NodeRef) -> BoundingBox {
+fn bounding_box(main_thread: &mut MayRunScript<'_>, element: NodeRef) -> BoundingBox {
     let zero = BoundingBox::Rect(FloatRect::default());
 
     // FIXME: It should be possible to compute this without layout updates. The bounding box is within the
@@ -165,7 +166,7 @@ fn bounding_box(main_thread: &mut MainThread<'_>, element: NodeRef) -> BoundingB
 }
 
 /// https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getScreenCTM
-fn screen_ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AffineTransform> {
+fn screen_ctm(main_thread: &mut MayRunScript<'_>, element: NodeRef) -> Option<AffineTransform> {
     // 1. If the current element is not in the document, then return null.
     if !element.is_connected() {
         return None;
@@ -193,7 +194,7 @@ fn screen_ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Affi
     // NB: An SVG viewport's current user coordinate system is the space produced by its viewBox transform, which is the
     //     coordinate system recorded for its descendants. Other graphics elements use their own accumulated context so
     //     their transform property is included exactly once.
-    let device_scale = viewport_and_page_facts(document).device_pixels_per_css_pixel as f32;
+    let device_scale = page_scales(document).device_pixels_per_css_pixel as f32;
     let read = host.begun_read_of_script_call(forced_read());
     let viewport_mapping = resolved_viewport_mapping(main_thread, host, read, device_scale);
     let spatial = host.read_rows(forced_read(), false, |rows| {
@@ -226,7 +227,7 @@ fn screen_ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Affi
 }
 
 /// https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getCTM
-pub(crate) fn ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AffineTransform> {
+pub(crate) fn ctm(main_thread: &mut MayRunScript<'_>, element: NodeRef) -> Option<AffineTransform> {
     // 1. If the current element is not in the document, then return null.
     if !element.is_connected() {
         return None;
@@ -265,7 +266,7 @@ pub(crate) fn ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<
 /// The transform from the coordinate space of `element` to that of its outermost svg element's SVG viewport, if both are
 /// rendered.
 pub(crate) fn transform_to_outermost_svg(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
 ) -> Option<AffineTransform> {
     update_layout_if_needed_for_node(main_thread, element, UpdateLayoutReason::SVGGraphicsElementGetCTM);
@@ -319,19 +320,19 @@ fn transform_to_ancestor(main_thread: &MainThread<'_>, element: NodeRef, target:
 
 /// The bounding box that getBBox() answers for `element`.
 pub fn svg_graphics_element_get_b_box(cx: impl OnMainThread, element: &NodeCell) -> BoundingBox {
-    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    let (mut main_thread, element) = crate::dom::bindings::may_run_script_and_node(cx, element);
     bounding_box(&mut main_thread, element)
 }
 
 /// The matrix that getScreenCTM() answers for `element`, if it answers one.
 pub fn svg_graphics_element_get_screen_ctm(cx: impl OnMainThread, element: &NodeCell) -> Option<AffineTransform> {
-    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    let (mut main_thread, element) = crate::dom::bindings::may_run_script_and_node(cx, element);
     screen_ctm(&mut main_thread, element)
 }
 
 /// The matrix that getCTM() answers for `element`, if it answers one.
 pub fn svg_graphics_element_get_ctm(cx: impl OnMainThread, element: &NodeCell) -> Option<AffineTransform> {
-    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    let (mut main_thread, element) = crate::dom::bindings::may_run_script_and_node(cx, element);
     ctm(&mut main_thread, element)
 }
 
@@ -343,7 +344,7 @@ pub fn svg_text_content_element_character_cells(
     cx: impl OnMainThread,
     element: &NodeCell,
 ) -> Vec<FfiSvgTextCharacterCell> {
-    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    let (mut main_thread, element) = crate::dom::bindings::may_run_script_and_node(cx, element);
     update_layout_if_needed_for_node(
         &mut main_thread,
         element,

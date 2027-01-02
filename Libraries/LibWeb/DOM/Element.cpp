@@ -20,17 +20,14 @@
 #include <LibGC/Heap.h>
 #include <LibGC/WeakHashMap.h>
 #include <LibGfx/Bitmap.h>
-#include <LibJS/Runtime/ExternalMemory.h>
 #include <LibURL/RustIntegration.h>
 #include <LibUnicode/Locale.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/CSS/PropertyID.h>
-#include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ElementFactory.h>
-#include <LibWeb/DOM/ElementRareData.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
@@ -42,25 +39,17 @@
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLAreaElement.h>
-#include <LibWeb/HTML/HTMLBodyElement.h>
-#include <LibWeb/HTML/HTMLDialogElement.h>
-#include <LibWeb/HTML/HTMLFieldSetElement.h>
-#include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/HTMLOptGroupElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
-#include <LibWeb/HTML/HTMLTemplateElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
-#include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HTML/XMLSerializer.h>
 #include <LibWeb/Layout/ForcedReadScope.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
@@ -73,14 +62,7 @@
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/AttributeNames.h>
-#include <LibWeb/SVG/SVGAElement.h>
-#include <LibWeb/SVG/SVGMaskElement.h>
-#include <LibWeb/SVG/SVGPatternElement.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
-#include <LibWeb/SVG/SVGTextPositioningElement.h>
-#include <LibWeb/StyleValueRustFFI.h>
-#include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/Bindings/CSS.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
@@ -93,28 +75,6 @@ namespace Web::DOM {
 #if ARCH(X86_64) && !defined(AK_OS_WINDOWS)
 static_assert(sizeof(Element) == 184);
 #endif
-
-Element::RareData::~RareData() = default;
-
-void Element::RareData::visit_edges(Cell::Visitor& visitor)
-{
-    Node::RareData::visit_edges(visitor);
-    visitor.visit(core.class_list);
-    visitor.visit(core.attribute_style_map);
-    visitor.visit(core.registered_intersection_observers);
-    visitor.visit(core.registered_resize_observers);
-}
-
-OwnPtr<Node::RareData> Element::create_rare_data() const
-{
-    // NB: Many elements have rare data only for their class list, so it fits a 128-byte allocation.
-#if ARCH(X86_64)
-    static_assert(sizeof(RareData) <= 128);
-#endif
-    // NB: libweb_rust reads and writes the core directly in the element's rare data.
-    static_assert(offsetof(RareData, core) == RustFFI::RARE_DATA_ELEMENT_CORE_OFFSET);
-    return make<RareData>();
-}
 
 // NB: Leaves the core of the element as libweb_rust made it. The default member initializers give the other members the
 //     values libweb_rust gave them.
@@ -131,34 +91,9 @@ Element::Element(RustMadePrefix prefix)
     static_assert(offsetof(Element, m_element_core) >= sizeof(ParentNode));
 }
 
-Element::~Element()
-{
-    m_element_core.~ElementCore();
-}
-
 void Element::synchronize_all_attributes() const
 {
     synchronize_style_attribute();
-}
-
-// Defined in Bindings/Rust/src/trusted_types/trusted_type_policy.rs.
-extern "C" u8 web_rust_trusted_types_get_trusted_types_compliant_attribute_value(Node* element, size_t attribute_name, size_t attribute_ns, size_t value, size_t* string);
-
-bool RustAttributeHooks::trusted_types_compliant_attribute_value(RustFFI::HookException* exception, Node* node, QualifiedName::Impl* name_parts, size_t value, size_t* verified_value)
-{
-    // OPTIMIZATION: Where no require-trusted-types-for directive was ever made, every value is compliant.
-    if (!ContentSecurityPolicy::Directives::Directive::a_require_trusted_types_for_directive_was_made()) {
-        *verified_value = Utf16String::from_raw(value).into_raw();
-        return true;
-    }
-
-    // NB: The result is 0 for the compliant value, 1 for a pending exception, and 2 for the message of a TypeError.
-    auto result = web_rust_trusted_types_get_trusted_types_compliant_attribute_value(node, name_parts->local_name.raw_identity(), name_parts->namespace_.has_value() ? name_parts->namespace_->raw_identity() : 0, value, verified_value);
-    if (result == 1)
-        store_hook_exception(*exception, WebIDL::PendingJavaScriptException {});
-    else if (result == 2)
-        store_hook_exception(*exception, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::adopt_raw(*verified_value) });
-    return result == 0;
 }
 
 // https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name
@@ -177,21 +112,6 @@ Optional<size_t> Element::find_attribute_index_ns(Optional<Utf16FlyString> const
     if (index < 0)
         return {};
     return static_cast<size_t>(index);
-}
-
-size_t Element::external_memory_size() const
-{
-    auto size = Base::external_memory_size();
-    if (!m_element_core.data.memory())
-        return size;
-
-    size_t list_size = m_element_core.data.allocation_size();
-    if (auto const* declarations = m_element_core.data.inline_declarations())
-        list_size = JS::saturating_add_external_memory_size(list_size, CSS::Parser::ValueParserFFI::rust_declaration_block_external_memory_size(declarations));
-    for (auto const& attribute : m_element_core.data.span())
-        list_size = JS::saturating_add_external_memory_size(list_size, JS::utf16_string_external_memory_size(attribute.value));
-    // NB: Elements that share a list each answer for their share of it.
-    return JS::saturating_add_external_memory_size(size, list_size / m_element_core.data.holder_count());
 }
 
 // https://dom.spec.whatwg.org/#dom-element-getattribute
@@ -243,12 +163,6 @@ ReferrerPolicy::ReferrerPolicy Element::hyperlink_referrer_policy() const
     return static_cast<ReferrerPolicy::ReferrerPolicy>(RustFFI::rust_html_hyperlink_referrer_policy(this));
 }
 
-// https://dom.spec.whatwg.org/#concept-element-attributes-append
-void Element::append_attribute(QualifiedName name, Utf16String value)
-{
-    RustFFI::rust_dom_append_an_attribute(this, const_cast<QualifiedName::Impl*>(name.identity()), move(value).into_raw());
-}
-
 // https://dom.spec.whatwg.org/#concept-element-attributes-set-value
 void Element::set_attribute_value(Utf16FlyString const& local_name, Utf16View value, Optional<Utf16FlyString> const& prefix, Optional<Utf16FlyString> const& namespace_)
 {
@@ -260,35 +174,10 @@ void Element::set_attribute_value(Utf16FlyString const& local_name, Utf16String 
     RustFFI::rust_dom_set_an_attribute_value(this, local_name.raw_identity(), move(value).into_raw(), prefix.has_value() ? prefix->raw_identity() : 0, namespace_.has_value() ? namespace_->raw_identity() : 0);
 }
 
-// https://dom.spec.whatwg.org/#dom-element-removeattribute
-void Element::remove_attribute(Utf16FlyString const& name)
-{
-    // The removeAttribute(qualifiedName) method steps are to remove an attribute given qualifiedName and this, and then return undefined.
-    RustFFI::rust_dom_remove_an_attribute_by_name(this, name.raw_identity());
-}
-
 // https://dom.spec.whatwg.org/#dom-element-hasattribute
 bool Element::has_attribute(Utf16FlyString const& name) const
 {
     return find_attribute_index(name).has_value();
-}
-
-extern "C" {
-// Defined in Bindings/Rust/src/dom/element.rs.
-bool web_rust_dom_element_set_outer_html(Node*, FlatPtr html);
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-innerhtml
-Optional<Utf16String> Element::inner_html() const
-{
-    return serialize_fragment(HTML::RequireWellFormed::No);
-}
-
-// https://dom.spec.whatwg.org/#document-element
-bool Element::is_document_element() const
-{
-    // The document element of a document is the element whose parent is that document, if it exists; otherwise null.
-    return parent() == &document();
 }
 
 bool RustFFI::web_dom_page_listens_for_dom_mutations(Node* document)
@@ -317,44 +206,11 @@ bool RustFFI::web_dom_element_is_subject_to_content_security_policies(Node* elem
     return !element->document().relevant_settings_object().policy_container()->csp_list.policies().is_empty();
 }
 
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-outerhtml
-Optional<Utf16String> Element::outer_html() const
-{
-    return serialize_fragment(HTML::RequireWellFormed::No, FragmentSerializationMode::Outer);
-}
-
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-outerhtml
-bool Element::set_outer_html(Utf16String const& html)
-{
-    // NB: Bindings/Rust/src/dom/element.rs runs the steps.
-    return web_rust_dom_element_set_outer_html(this, Utf16String { html }.into_raw());
-}
-
 // NB: The bindings run the steps, see Bindings/Rust/src/page/fullscreen.rs.
 // https://fullscreen.spec.whatwg.org/#dom-element-requestfullscreen
 void Element::request_fullscreen_for_webdriver(GC::Ref<WebIDL::Promise> promise)
 {
     web_page_request_fullscreen_for_webdriver(*this, *promise);
-}
-
-void Element::for_each_attribute(Function<void(Utf16FlyString, Utf16String)> callback) const
-{
-    synchronize_all_attributes();
-    for (size_t index = 0; index < m_element_core.data.size(); ++index) {
-        auto name = m_element_core.data.at(index).name.as_string();
-        auto value = m_element_core.data.at(index).value;
-        callback(move(name), move(value));
-    }
-}
-
-void Element::for_each_attribute(Function<void(QualifiedName, Utf16String)> callback) const
-{
-    synchronize_all_attributes();
-    for (size_t index = 0; index < m_element_core.data.size(); ++index) {
-        auto name = m_element_core.data.at(index).name;
-        auto value = m_element_core.data.at(index).value;
-        callback(move(name), move(value));
-    }
 }
 
 size_t Element::attribute_list_size() const
@@ -369,50 +225,12 @@ ReadonlySpan<Element::Attribute> Element::attribute_list() const
     return m_element_core.data.span();
 }
 
-Optional<CSS::PseudoElement> Element::associated_shadow_host_pseudo_element() const
-{
-    auto pseudo_element_plus_one = rare_data() ? RustFFI::rust_dom_element_associated_shadow_host_pseudo_element_plus_one(this) : 0;
-    if (pseudo_element_plus_one == 0)
-        return {};
-    return static_cast<CSS::PseudoElement>(pseudo_element_plus_one - 1);
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#the-directionality
-// NB: libweb_rust computes the directionality, see Rust/src/html/directionality.rs.
-Element::Directionality Element::directionality() const
-{
-    return static_cast<Directionality>(RustFFI::rust_html_directionality(this));
-}
-
 Optional<Utf16FlyString> Element::name() const
 {
     auto name = get_attribute_ns({}, HTML::AttributeNames::name);
     if (!name.has_value() || name->is_empty())
         return {};
     return Utf16FlyString::from_utf16(name->utf16_view());
-}
-
-Optional<Utf16FlyString> Element::is_value() const
-{
-    auto is = RustFFI::rust_html_is_value(this);
-    return is ? Optional<Utf16FlyString> { Utf16FlyString::from_raw(is) } : OptionalNone {};
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#the-lang-and-xml:lang-attributes
-// NB: libweb_rust works out the language, see Rust/src/dom/language.rs.
-Optional<Utf16String> Element::lang() const
-{
-    auto language = RustFFI::rust_dom_element_language(this);
-    return language ? Optional<Utf16String> { Utf16String::from_raw(language) } : OptionalNone {};
-}
-
-// https://dom.spec.whatwg.org/#element-html-uppercased-qualified-name
-Utf16FlyString const& Element::html_uppercased_qualified_name() const
-{
-    // This is allowed by the spec: "User agents could optimize qualified name and HTML-uppercased qualified name by storing them in internal slots."
-    if (namespace_uri() != Namespace::HTML || document().document_type() != Document::Type::HTML)
-        return qualified_name();
-    return m_element_core.qualified_name.ascii_uppercased_as_string();
 }
 
 // NB: A plain HTML element can run the rest of its removing steps in Rust, see Rust/src/dom/steps.rs.
@@ -445,14 +263,6 @@ void web_dom_document_blob_url_entry_origin(Node* document, void const* rust_url
     url.set_from_rust(*static_cast<URL::FFI::RustUrl const*>(rust_url));
     if (auto origin = FileAPI::blob_url_entry_origin(as<Document>(*document).page(), url); origin.has_value())
         URL::RustIntegration::lend_origin_to_ffi(*origin, [&](auto const& ffi_origin) { receive(context, &ffi_origin); });
-}
-
-bool web_html_fire_a_download_request_navigate_event(Node* source_element, void const* rust_url, UserNavigationInvolvement user_involvement, size_t filename)
-{
-    URL::URL destination_url;
-    destination_url.set_from_rust(*static_cast<URL::FFI::RustUrl const*>(rust_url));
-    auto& element = as<Element>(*source_element);
-    return element.document().window()->navigation()->fire_a_download_request_navigate_event(destination_url, static_cast<HTML::UserNavigationInvolvement>(user_involvement), element, Utf16String::from_raw(filename));
 }
 
 void web_dom_document_request_hyperlink_download(Node* node, void const* rust_url, size_t raw_proposed_filename, size_t referrer_policy)

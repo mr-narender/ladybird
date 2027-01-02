@@ -942,6 +942,17 @@ impl RetainedState {
         self.tree.dom_paint_facts(node)
     }
 
+    /// What a row built for the box of the pseudo-element of kind `generated_for` of `element` is painted and hit-tested
+    /// with, as `DomPaintFact` names them.
+    pub(crate) fn pseudo_element_dom_paint_facts(&self, element: StyleNodeID, generated_for: u8) -> u8 {
+        self.tree.pseudo_element_dom_paint_facts(element, generated_for)
+    }
+
+    /// Record whether the pseudo-element of kind `generated_for` of `element` is captured in a view transition.
+    pub(crate) fn set_pseudo_element_captured(&mut self, element: StyleNodeID, generated_for: u8, value: bool) {
+        self.tree.set_pseudo_element_captured(element, generated_for, value);
+    }
+
     /// Record what a row built for the node is painted and hit-tested with.
     pub fn set_node_dom_paint_facts(&mut self, node: StyleNodeID, facts: u8) {
         self.tree.set_dom_paint_facts(node, facts);
@@ -1905,7 +1916,7 @@ impl StyleEngine {
         use crate::css::table_group_builder::group_index;
 
         let names_changed_family = |font: &FontValues| {
-            let Some(StyleValueData::ValueList { values, .. }) = font.font_family.data() else {
+            let Some(StyleValueData::ValueList { values, .. }) = font.font_family.optional_data() else {
                 return false;
             };
             values.as_slice().iter().any(|value| {

@@ -9,6 +9,7 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libweb_rust::dom::bindings::ScriptHook;
 
 use ak::{Generation, Utf16FlyString, Utf16String};
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Realm, Trace, Value, Vm};
@@ -29,12 +30,11 @@ use libweb_rust::html::image_hooks::{
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::{
-    DomNode, HTMLElementLocalName, create_an_html_element, current_global_object_associated_document,
-    set_an_attribute_value,
+    DomNode, create_an_html_element, current_global_object_associated_document, set_an_attribute_value,
 };
 use crate::bindings::interface::{realm_of_node_document, with_temporary_execution_context_and_callbacks};
 use crate::bindings::promise::{
-    OnceSteps, TaskSource, pending_steps, queue_a_global_task, queue_a_microtask, queue_an_element_task,
+    OnceSteps, TaskSource, WaitingSteps, pending_steps, queue_a_global_task, queue_a_microtask, queue_an_element_task,
     run_pending_steps,
 };
 use crate::bindings::world::BrandedCallContext;
@@ -76,13 +76,14 @@ unsafe extern "C" {
 
 /// What the algorithms of img elements ask of the bindings.
 pub(crate) const HOOKS: ImageHooks = ImageHooks {
-    queue_continuation,
+    queue_continuation: ScriptHook::new(queue_continuation),
     shared_resource_requests: shared_resource_request::HOOKS,
-    invoke_lazy_load_resumption_steps,
-    settle_decode,
+    invoke_lazy_load_resumption_steps: ScriptHook::new(invoke_lazy_load_resumption_steps),
+    wait_for_resumed_fetch: ScriptHook::new(wait_for_resumed_fetch),
+    reject_decode,
     restart_the_animation: decoded_image_data::restart_the_animation,
     vector_image_natural_size: decoded_image_data::vector_image_natural_size,
-    render_vector_image: decoded_image_data::render_vector_image,
+    render_vector_image: ScriptHook::new(decoded_image_data::render_vector_image),
     process_an_image_that_finished_loading: paint_timing::process_an_image_that_finished_loading,
     issue_speculative_fetch: speculative_html_parser::issue_speculative_fetch_for,
     register_client: decoded_image_data::register_element,
@@ -97,7 +98,7 @@ pub(crate) fn image(cx: &BrandedCallContext<'_>, width: Option<u32>, height: Opt
     let document = current_global_object_associated_document(cx);
 
     // 2. Let img be the result of creating an element given document, "img", and the HTML namespace.
-    let img = create_an_html_element(document, HTMLElementLocalName::Image);
+    let img = create_an_html_element(document, &ak::fly_string!("img"));
 
     // 3. If width is given, then set an attribute value for img using "width" and width.
     if let Some(width) = width {
@@ -201,7 +202,15 @@ impl DecodeWaiter {
         let decoded = settle_once_decoded(true);
         let failed = settle_once_decoded(false);
         // SAFETY: The img element and the cells are live, and the decode keeps the cells alive until it runs the steps.
-        if unsafe { image.decode_for_element(self.image().as_ptr(), decoded, failed, run_pending_steps) } {
+        if unsafe {
+            image.decode_for_element(
+                on_main_thread(vm),
+                self.image().as_ptr(),
+                decoded,
+                failed,
+                run_pending_steps,
+            )
+        } {
             return;
         }
         if image.is_available() {
@@ -348,29 +357,8 @@ fn wait_for_fetch(vm: &Vm, waiter: DecodeWaiter) {
     // AD-HOC: The fetch finishing queues a task to preserve ordering relative to update_the_image_data's step 16,
     //         which is queued the same way. Otherwise decode() can resolve before the current request transitions to
     //         CompletelyAvailable, leaving the image dimensions at zero when callers inspect them.
-    let on_finish = OnceSteps::new(vm, waiter.clone(), |vm, waiter| {
-        let image = waiter.image();
-        let document = node_of(dom_bindings::node_document(on_main_thread(vm), image.cell())).as_ptr();
-        let cell = pending_steps(vm, waiter, |vm, waiter| {
-            let facts = image_decode_facts(on_main_thread(vm), waiter.image().cell());
-            if let Some(error) = waiter.error_once_fetched(&facts) {
-                return waiter.queue_reject_task(vm, error);
-            }
-            if facts.state == IMAGE_REQUEST_STATE_BROKEN {
-                return waiter.queue_reject_task(vm, DecodeError::CurrentRequestBroken);
-            }
-            waiter.settle_once_decoded(vm, &facts);
-        });
-        // SAFETY: The document and the cell are live.
-        unsafe { web_html_image_element_queue_task(document, cell, run_pending_steps) };
-    });
-    let on_fail = OnceSteps::new(vm, waiter, |vm, waiter| {
-        let facts = image_decode_facts(on_main_thread(vm), waiter.image().cell());
-        let error = waiter
-            .error_once_fetched(&facts)
-            .unwrap_or(DecodeError::CurrentRequestBroken);
-        waiter.queue_reject_task(vm, error);
-    });
+    let on_finish = OnceSteps::new(vm, DecodeFetchFinished { waiter: waiter.clone() });
+    let on_fail = OnceSteps::new(vm, DecodeFetchFailed { waiter });
     add_callbacks(
         vm,
         request_from_ref(shared_resource_request),
@@ -383,21 +371,27 @@ fn wait_for_fetch(vm: &Vm, waiter: DecodeWaiter) {
     );
 }
 
-/// Settles a decode() call that waited for the lazy load resumption steps of its img element: if those resumed the
-/// fetch, the call waits for it, and otherwise it rejects.
+/// Has a decode() call that waited for the lazy load resumption steps of its img element wait for the fetch that they
+/// resumed.
 ///
 /// # Safety
 ///
 /// `waiter` must be a live cell that wait_for_lazy_load() was given.
-unsafe fn settle_decode(waiter: NonNull<c_void>, resumed: bool) {
-    let vm = Vm::of_this_thread();
+unsafe fn wait_for_resumed_fetch(waiter: NonNull<c_void>) {
     // SAFETY: Guaranteed by the caller.
     let waiter = unsafe { Gc::<EmbedderCell<DecodeWaiter>>::from_non_null(waiter.cast()) };
-    let waiter = DecodeWaiter::clone(&waiter);
-    if !resumed {
-        return waiter.queue_reject_task(vm, DecodeError::CurrentRequestChanged);
-    }
-    wait_for_fetch(vm, waiter);
+    wait_for_fetch(Vm::of_this_thread(), DecodeWaiter::clone(&waiter));
+}
+
+/// Queues the task that rejects a decode() call that waited for the lazy load resumption steps of its img element.
+///
+/// # Safety
+///
+/// `waiter` must be a live cell that wait_for_lazy_load() was given.
+unsafe fn reject_decode(waiter: NonNull<c_void>) {
+    // SAFETY: Guaranteed by the caller.
+    let waiter = unsafe { Gc::<EmbedderCell<DecodeWaiter>>::from_non_null(waiter.cast()) };
+    waiter.queue_reject_task(Vm::of_this_thread(), DecodeError::CurrentRequestChanged);
 }
 
 /// What an algorithm of an img element continues with at an ImageContinuation.
@@ -433,9 +427,7 @@ impl ImageContinuationCaptures {
 
     /// A cell of steps that continue the algorithm once.
     fn once(self, vm: &Vm) -> OnceSteps {
-        OnceSteps::new(vm, self, |_, captures| {
-            captures.run();
-        })
+        OnceSteps::new(vm, ContinueImageUpdate { captures: self })
     }
 }
 
@@ -577,7 +569,9 @@ fn queue_environment_image_task(vm: &Vm, captures: ImageContinuationCaptures) {
     if let Some(bitmap_image) = replacement.as_ref().and_then(DecodedImageDataRef::bitmap_image) {
         let steps = pending_steps(vm, captures.clone(), queue_image_element_task);
         // SAFETY: The img element and the cell are live, and the decode keeps the cell alive until it runs the steps.
-        if unsafe { bitmap_image.decode_for_element(image.as_ptr(), steps, steps, run_pending_steps) } {
+        if unsafe {
+            bitmap_image.decode_for_element(on_main_thread(vm), image.as_ptr(), steps, steps, run_pending_steps)
+        } {
             return;
         }
     }
@@ -639,12 +633,8 @@ fn queue_continuation(img: &NodeCell, continuation: ImageContinuation, state: Im
             let on_finish = captures.at(ImageContinuation::EnvironmentFetchFinished).once(vm);
             let on_fail = OnceSteps::new(
                 vm,
-                captures.at(ImageContinuation::EnvironmentFetchFailedTask),
-                |vm, captures| {
-                    let image = captures.image;
-                    queue_an_element_task(vm, &image, TaskSource::DOMManipulation, captures, |_, captures| {
-                        captures.run();
-                    });
+                EnvironmentFetchFailed {
+                    captures: captures.at(ImageContinuation::EnvironmentFetchFailedTask),
                 },
             );
             let id = add_callbacks(
@@ -749,4 +739,75 @@ pub(crate) fn x(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<i32
 /// https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-y
 pub(crate) fn y(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
     long_layout_metric(this, cx, LayoutMetric::HTMLImageElementY)
+}
+
+/// When the image request completes during decode(), https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
+#[derive(Clone, Trace)]
+struct DecodeFetchFinished {
+    waiter: DecodeWaiter,
+}
+
+impl WaitingSteps for DecodeFetchFinished {
+    fn run(self, vm: &Vm) {
+        let Self { waiter } = self;
+        let image = waiter.image();
+        let document = node_of(dom_bindings::node_document(on_main_thread(vm), image.cell())).as_ptr();
+        let cell = pending_steps(vm, waiter, |vm, waiter| {
+            let facts = image_decode_facts(on_main_thread(vm), waiter.image().cell());
+            if let Some(error) = waiter.error_once_fetched(&facts) {
+                return waiter.queue_reject_task(vm, error);
+            }
+            if facts.state == IMAGE_REQUEST_STATE_BROKEN {
+                return waiter.queue_reject_task(vm, DecodeError::CurrentRequestBroken);
+            }
+            waiter.settle_once_decoded(vm, &facts);
+        });
+        // SAFETY: The document and the cell are live.
+        unsafe { web_html_image_element_queue_task(document, cell, run_pending_steps) };
+    }
+}
+
+/// When the image request fails during decode(), https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
+#[derive(Clone, Trace)]
+struct DecodeFetchFailed {
+    waiter: DecodeWaiter,
+}
+
+impl WaitingSteps for DecodeFetchFailed {
+    fn run(self, vm: &Vm) {
+        let Self { waiter } = self;
+        let facts = image_decode_facts(on_main_thread(vm), waiter.image().cell());
+        let error = waiter
+            .error_once_fetched(&facts)
+            .unwrap_or(DecodeError::CurrentRequestBroken);
+        waiter.queue_reject_task(vm, error);
+    }
+}
+
+/// Resume the steps to update the image data, https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
+#[derive(Clone, Trace)]
+struct ContinueImageUpdate {
+    captures: ImageContinuationCaptures,
+}
+
+impl WaitingSteps for ContinueImageUpdate {
+    fn run(self, _: &Vm) {
+        self.captures.run();
+    }
+}
+
+/// When the image fetch fails while reacting to changes in the environment, https://html.spec.whatwg.org/multipage/images.html#reacting-to-environment-changes
+#[derive(Clone, Trace)]
+struct EnvironmentFetchFailed {
+    captures: ImageContinuationCaptures,
+}
+
+impl WaitingSteps for EnvironmentFetchFailed {
+    fn run(self, vm: &Vm) {
+        let Self { captures } = self;
+        let image = captures.image;
+        queue_an_element_task(vm, &image, TaskSource::DOMManipulation, captures, |_, captures| {
+            captures.run();
+        });
+    }
 }

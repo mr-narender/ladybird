@@ -21,6 +21,7 @@
 #include <LibAudio/Audibility.h>
 #include <LibAudio/PlaybackGroupId.h>
 #include <LibCamera/DeviceInfo.h>
+#include <LibCompositing/ConnectionLosses.h>
 #include <LibCompositing/Types.h>
 #include <LibCore/Forward.h>
 #include <LibGfx/Point.h>
@@ -140,6 +141,7 @@ public:
         m_initial_top_level_document_id = document_id;
         m_initial_top_level_environment_id = move(environment_id);
     }
+    void send_browser_state();
     void set_initialization_state(Badge<Application>, u64 cross_process_id_namespace, Web::HTML::RendererSeed const&);
     Optional<u64> cross_process_id_namespace() const { return m_cross_process_id_namespace; }
     Optional<Web::HTML::RendererSeed> const& renderer_seed() const { return m_renderer_seed; }
@@ -161,6 +163,8 @@ public:
     virtual void did_misbehave(StringView message_name, StringView reason) override;
     // The process is about to be ended for using more memory than the limit.
     void did_exceed_memory_limit() { m_exceeded_memory_limit = true; }
+    // The process ends itself, since it could not load the saved page that it got.
+    void will_end_without_its_saved_page() { m_could_not_load_saved_page = true; }
     // A tab that a page of this process belongs to was shown or hidden.
     void did_change_visibility_of_a_tab();
     // Something the user may notice, or that other processes may wait for, started or stopped in this process.
@@ -285,6 +289,7 @@ public:
     void forget_audio_playback(Web::PageId);
     void replay_compositor_view_state_after_reconnect(Badge<Application>);
     void notify_compositor_process_reconnected(Badge<Application>);
+    Compositing::ConnectionLosses& compositor_connection_losses(Badge<Application>) { return m_compositor_connection_losses; }
     Web::CompositorContextId compositor_context_id_for_page(WebContentPage const&);
     Web::CompositorContextId allocate_compositor_context(Web::PageId page_id, Web::PagePresentationRegistration);
     Optional<Web::PageId> page_id_for_compositor_context_id(Web::CompositorContextId) const;
@@ -311,10 +316,12 @@ private:
 
     virtual Messages::WebContentClient::AllocateCompositorContextIdResponse allocate_compositor_context_id(Web::PageId page_id, Web::PagePresentationRegistration) override;
     virtual void did_destroy_compositor_context(Web::CompositorContextId) override;
+    virtual void did_lose_compositor_connection(i32 connection_id) override;
     virtual Messages::WebContentClient::DidRequestAllCookiesWebdriverResponse did_request_all_cookies_webdriver(URL::URL, Optional<HTTP::Cookie::PartitionContext>) override;
     virtual Messages::WebContentClient::DidRequestAllCookiesCookiestoreResponse did_request_all_cookies_cookiestore(Web::PageId page_id, Web::HTML::EnvironmentId, URL::URL) override;
     virtual Messages::WebContentClient::DidRequestPermissionSnapshotResponse did_request_permission_snapshot(Web::PageId, Web::HTML::EnvironmentId environment_id) override;
     virtual Messages::WebContentClient::DidRequestNamedCookieResponse did_request_named_cookie(URL::URL, String) override;
+    virtual void did_set_cookie_webdriver(URL::URL, HTTP::Cookie::ParsedCookie) override;
     virtual Messages::WebContentClient::DidRequestNotificationsStateForTestingResponse did_request_notifications_state_for_testing(Web::PageId) override;
     virtual void did_request_open_extension_popup_for_testing(Web::PageId, String extension_id, IPC::Reply<String>) override;
     virtual Messages::WebContentClient::DidRequestExtensionFrameInfoResponse did_request_extension_frame_info(Web::PageId, Web::HTML::CrossProcessId) override;
@@ -348,6 +355,7 @@ private:
     virtual Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab, Web::HTML::WebViewHints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url) override;
     virtual Messages::WebContentClient::StartWorkerAgentResponse start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) override;
     virtual void register_dedicated_worker(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end) override;
+    virtual void did_terminate_dedicated_worker(Web::HTML::WorkerAgentOwnerToken owner_token) override;
     virtual void did_update_cookie(HTTP::Cookie::Cookie) override;
     virtual Messages::WebContentClient::DidLoseRequestServerConnectionResponse did_lose_request_server_connection(Optional<Utf16String> top_level_site) override;
     virtual Messages::WebContentClient::DidRequestConnectionForHostPermissionResponse did_request_connection_for_host_permission(URL::URL url) override;
@@ -381,6 +389,7 @@ private:
     bool m_rejected_ipc { false };
     RefPtr<Web::SharedSiteCompatibilityData const> m_site_compatibility_data_for_testing;
     bool m_exceeded_memory_limit { false };
+    bool m_could_not_load_saved_page { false };
     Optional<u64> m_image_decoder_client_generation;
 
     bool can_host(CanonicalDocument const&, ProcessUse) const;
@@ -427,6 +436,7 @@ private:
     // The WebDriver BiDi state of the requests this process names, which their fetches share while the request lives.
     HashMap<u64, NonnullRefPtr<BiDiNetworkRequest>> m_webdriver_bidi_network_requests;
     Optional<i32> m_compositor_connection_id;
+    Compositing::ConnectionLosses m_compositor_connection_losses;
     u64 m_next_keyboard_dispatch_id { 1 };
     Optional<Web::PageId> m_unassigned_initial_page_id;
     Web::HTML::CrossProcessId m_root_navigable_id;

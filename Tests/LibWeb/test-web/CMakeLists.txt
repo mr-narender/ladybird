@@ -9,26 +9,41 @@ set(SOURCES
     Fixture.cpp
     Fuzzy.cpp
     TestRunCapture.cpp
+    TestRunner.cpp
     TestWebView.cpp
     Variants.cpp
-    main.cpp
 )
 
 if (NOT WIN32)
     list(APPEND SOURCES StderrCapture.cpp)
 endif()
 
-add_executable(test-web ${SOURCES})
-target_compile_definitions(test-web PRIVATE HAS_PDFJS=$<BOOL:${PDFJS_FOUND}>)
-target_compile_definitions(test-web PRIVATE LADYBIRD_PYTHON_EXECUTABLE="${LADYBIRD_TEST_PYTHON}")
-add_dependencies(test-web ladybird_build_resource_files ladybird_python_environment ${ladybird_helper_processes})
-target_link_libraries(test-web PRIVATE AK LibCore LibDatabase LibDiff LibFileSystem LibGfx LibImageDecoders LibImageDecoderClient LibGamepad LibIPC LibJS LibMain LibRequests LibThreading LibURL LibWeb LibWebView)
+add_library(test-web-runner OBJECT ${SOURCES})
+target_compile_definitions(test-web-runner PRIVATE HAS_PDFJS=$<BOOL:${PDFJS_FOUND}>)
+target_compile_definitions(test-web-runner PRIVATE LADYBIRD_PYTHON_EXECUTABLE="${LADYBIRD_TEST_PYTHON}")
+target_link_libraries(test-web-runner PUBLIC AK LibCore LibDatabase LibDiff LibFileSystem LibGfx LibImageDecoders LibImageDecoderClient LibGamepad LibIPC LibJS LibMain LibRequests LibThreading LibURL LibWeb LibWebView)
 
 if (APPLE)
-    target_compile_definitions(test-web PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
+    target_compile_definitions(test-web-runner PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
 elseif (WIN32)
-    target_link_libraries(test-web PRIVATE LibDevTools)
+    target_link_libraries(test-web-runner PUBLIC LibDevTools)
+endif()
+
+add_executable(test-web test-web.cpp)
+add_dependencies(test-web ladybird_build_resource_files ladybird_python_environment ${ladybird_helper_processes})
+target_link_libraries(test-web PRIVATE test-web-runner)
+
+if (WIN32)
     ladybird_windows_bin(test-web CONSOLE)
+endif()
+
+if (NOT BUILD_BROWSER_TESTS_ONLY)
+    add_executable(test-page-snapshots PageSnapshotTest.cpp test-page-snapshots.cpp)
+    target_link_libraries(test-page-snapshots PRIVATE test-web-runner)
+    add_dependencies(test-page-snapshots ladybird_build_resource_files ladybird_python_environment ${ladybird_helper_processes})
+    if (WIN32)
+        ladybird_windows_bin(test-page-snapshots CONSOLE)
+    endif()
 endif()
 
 if (BUILD_TESTING)
@@ -54,6 +69,20 @@ if (BUILD_TESTING)
             --run-extension-tests -f "Text/input/WebExtensions/*"
             --results-dir test-dumps/extension-results
     )
+
+    if (NOT BUILD_BROWSER_TESTS_ONLY)
+        add_test(
+            NAME PageSnapshots
+            COMMAND $<TARGET_FILE:test-page-snapshots> --per-test-timeout 120
+                --results-dir test-dumps/page-snapshot-results
+        )
+        set_tests_properties(PageSnapshots PROPERTIES
+            ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR}
+            RUN_SERIAL TRUE)
+        if (NOT WIN32)
+            set_tests_properties(PageSnapshots PROPERTIES TIMEOUT_SIGNAL_NAME SIGTERM)
+        endif()
+    endif()
 
     add_test(
         NAME LibWebUIProcessSessionHistory

@@ -8,22 +8,24 @@ use core::cell::Cell;
 
 use ak::Utf16FlyString;
 use libgc_api::Trace;
+use libsnapshot_rust::{AnyCell, Field, Loader, Refusal, Snapshot, SnapshotField, Wire, Writer};
 
-use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
+use crate::gc::class::{Class, Extends, GcCell, cast_ref, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::member::RecordedCell;
 use crate::layout::object::{Object, TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID, ViewWindow, typed_array_kind};
+use crate::layout::shape::Shape;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
     CanonicalIndexMode, canonical_numeric_index_string, construct, get_prototype_from_constructor, length_of_array_like,
 };
 use crate::runtime::array::Array;
 use crate::runtime::array_buffer::{
-    ArrayBuffer, ElementType, MAX_ARRAY_BUFFER_BYTE_LENGTH, Order, ReadWriteModifyOperation, allocate_array_buffer,
-    array_buffer_byte_length, clone_array_buffer, f64_to_binary16_bits,
+    ArrayBuffer, ElementType, MAX_ARRAY_BUFFER_BYTE_LENGTH, Order, ReadWriteModifyOperation, Shared,
+    array_buffer_byte_length, raw_bytes_to_numeric,
 };
 use crate::runtime::array_iterator::packed_array_iteration_is_unobservable;
 use crate::runtime::byte_length::ByteLength;
@@ -47,7 +49,8 @@ use crate::runtime::realm::Realm;
 use crate::runtime::static_properties::{intrinsic, length, method, number, prototype, static_property_table, string};
 use crate::runtime::uint8_array::{Uint8ArrayConstructorHelpers, Uint8ArrayPrototypeHelpers};
 use crate::runtime::value::same_value;
-use crate::runtime::value_conversions;
+use crate::snapshot::RealmLoader;
+use crate::snapshot::object::make_object_from;
 
 pub use crate::layout::object::TypedArrayBase;
 
@@ -162,12 +165,95 @@ define_cell!(TypedArrayBase, Object, extends: [Object], methods: TYPED_ARRAY_BAS
 // SAFETY: The viewed buffer in the storage is the only cell a TypedArrayBase adds to its Object.
 libgc_api::trace_fields!(unsafe TypedArrayBase { base, storage; untraced: window, kind, element_size });
 
+/// A typed array of a page that was saved, which has no buffer yet.
+pub fn make_loaded_typed_array<T: GcCell + Extends<TypedArrayBase> + Extends<Object>>(
+    loader: &mut Loader<'_>,
+    kind: Kind,
+) -> Result<AnyCell, Refusal> {
+    let RealmLoader { vm, realm, .. } = RealmLoader::of(loader);
+    let root_shape = realm.intrinsics().typed_array_root_shape(vm);
+    make_object_from::<T, _>(loader, TypedArrayBase::without_buffer(T::CLASS, root_shape, kind))
+}
+
+// SAFETY: make_loaded_typed_array() gives the fields values that no script can change, and read_state() the others.
+unsafe impl Snapshot for TypedArrayBase {
+    const KIND: &'static str = "TypedArray";
+
+    fn fields(fields: &mut Vec<Field>) {
+        Object::fields(fields);
+        fields.push(Field::new("[[ViewedArrayBuffer]]", Wire::Reference));
+        fields.push(Field::new("[[ByteLength]]", ByteLength::wire()));
+        fields.push(Field::new("window", ViewWindow::wire()));
+    }
+
+    fn write_state(&self, writer: &mut Writer<'_>) {
+        let Self {
+            base,
+            window,
+            kind: _,
+            element_size: _,
+            storage,
+        } = self;
+        let TypedArrayBaseStorage {
+            viewed_array_buffer: _,
+            byte_length,
+            content_type: _,
+        } = storage;
+        base.write_state(writer);
+        writer.enter_field("[[ViewedArrayBuffer]]");
+        self.viewed_array_buffer().write(writer);
+        byte_length.get().write(writer);
+        window.write(writer);
+    }
+
+    unsafe fn read_state(this: *mut Self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let (buffer, byte_length, window);
+        // SAFETY: The caller passes a typed array that make_loaded_typed_array() made. Its fields own nothing yet.
+        unsafe {
+            Object::read_state(&raw mut (*this).base, loader)?;
+            (buffer, byte_length, window) = (Gc::read(loader)?, ByteLength::read(loader)?, ViewWindow::read(loader)?);
+            (&raw mut (*this).window).write(window);
+        }
+        // SAFETY: All of its fields have values now.
+        let typed_array = unsafe { &*this };
+        typed_array.storage.viewed_array_buffer.set(Some(buffer));
+        typed_array.set_byte_length(byte_length);
+        Ok(())
+    }
+
+    fn after_load(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let buffer = self.viewed_array_buffer();
+        self.window
+            .check_loaded(&buffer, self.byte_length(), self.element_size())?;
+        self.update_cached_data_offset(RealmLoader::of(loader).vm);
+        Ok(())
+    }
+}
+
 /// The typed array an internal method of a typed array was called on.
 fn as_typed_array(object: &Object) -> &TypedArrayBase {
     cast_ref(object)
 }
 
 impl TypedArrayBase {
+    /// What new typed arrays and those of a page that was saved start from.
+    pub(crate) fn without_buffer(class: &'static Class, shape: Gc<Shape>, kind: Kind) -> TypedArrayBase {
+        let object = Object::new_with_shape(class, shape, MayInterfereWithIndexedPropertyAccess::Yes);
+        object.set_is_typed_array();
+        object.class_bits.set(typed_array_kind::TAG | kind as u8);
+        TypedArrayBase {
+            base: object,
+            window: ViewWindow::new(ByteLength::Length(0), 0),
+            kind: kind as u8,
+            element_size: Cell::new(kind.element_type().size() as u8),
+            storage: TypedArrayBaseStorage {
+                viewed_array_buffer: RecordedCell::new(None),
+                byte_length: Cell::new(ByteLength::Length(0)),
+                content_type: Cell::new(kind.content_type()),
+            },
+        }
+    }
+
     /// TypedArray<T>(Object& prototype, size_t array_length, ArrayBuffer& array_buffer, Kind kind), for `class`, which is
     /// the class of the typed array of `kind`. One without a buffer must get it before anything else can see it.
     fn new(
@@ -179,22 +265,9 @@ impl TypedArrayBase {
         array_buffer: Option<Gc<ArrayBuffer>>,
         kind: Kind,
     ) -> TypedArrayBase {
-        let element_size = kind.element_type().size() as u8;
         let shape = realm.intrinsics().shape_for_new_typed_array(vm, prototype);
-        let object = Object::new_with_shape(class, shape, MayInterfereWithIndexedPropertyAccess::Yes);
-        object.set_is_typed_array();
-        let typed_array = TypedArrayBase {
-            base: object,
-            window: ViewWindow::new(ByteLength::Length(0), 0),
-            kind: Cell::new(kind as u8),
-            element_size: Cell::new(element_size),
-            storage: TypedArrayBaseStorage {
-                viewed_array_buffer: RecordedCell::new(None),
-                byte_length: Cell::new(ByteLength::Length(0)),
-                content_type: Cell::new(kind.content_type()),
-            },
-        };
-        assert!(array_length.checked_mul(usize::from(element_size)).is_some());
+        let typed_array = Self::without_buffer(class, shape, kind);
+        assert!(array_length.checked_mul(typed_array.element_size()).is_some());
         // NB: The data offset can only be cached once the view is a cell. Its creators do that with
         //     update_cached_data_offset() right after allocating it.
         typed_array.storage.viewed_array_buffer.set(array_buffer);
@@ -223,6 +296,13 @@ impl TypedArrayBase {
 
     pub fn content_type(&self) -> ContentType {
         self.storage.content_type.get()
+    }
+
+    pub(super) fn to_numeric_value(&self, vm: &Vm, value: Value) -> ThrowCompletionOr<Value> {
+        match self.content_type() {
+            ContentType::BigInt => Ok(Value::from_bigint(value.to_bigint(vm)?)),
+            ContentType::Number => value.to_number(vm),
+        }
     }
 
     pub fn viewed_array_buffer(&self) -> Gc<ArrayBuffer> {
@@ -262,7 +342,7 @@ impl TypedArrayBase {
 
     #[inline]
     pub fn kind(&self) -> Kind {
-        Kind::from_u8(self.kind.get())
+        Kind::from_u8(self.kind)
     }
 
     pub fn element_size(&self) -> usize {
@@ -650,25 +730,83 @@ impl TypedArrayBase {
         object.ordinary_delete(vm, property_key)
     }
 
-    /// The integer indices contributed by [[OwnPropertyKeys]] are exactly 0..length.
-    pub(crate) fn enumeration_length(&self) -> usize {
-        // As in IsValidIntegerIndex, a cached offset implies a fixed, attached and in-bounds view.
+    #[inline]
+    pub(super) fn length_if_in_bounds(&self, order: Order) -> Option<usize> {
+        // OPTIMIZATION: A cached offset implies a fixed, attached and in-bounds view.
         if self.cached_data_offset() != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID {
-            return self.array_length().length();
+            return Some(self.array_length().length());
         }
-        let record = make_typed_array_with_buffer_witness_record(self, Order::SeqCst);
-        if is_typed_array_out_of_bounds(&record) {
-            0
-        } else {
-            typed_array_length(&record)
-        }
+        let record = validate_typed_array_bounds(self, order)?;
+        Some(typed_array_length(&record))
     }
 
-    /// Read all the current elements of a view into new storage. Nothing can resize the buffer between
-    /// checking its bounds in enumeration_length() and finishing these reads.
-    pub(crate) fn copy_elements_to_values(&self, vm: &Vm, defer_gc: &DeferGc<'_>, values: &mut [Value]) {
+    /// The number of valid integer indices, zero for an out-of-bounds or detached view.
+    pub(crate) fn length_or_zero(&self) -> usize {
+        self.length_if_in_bounds(Order::SeqCst).unwrap_or(0)
+    }
+
+    /// ValidateTypedArray followed by TypedArrayLength for a known typed array.
+    #[inline]
+    pub(super) fn validated_length(&self, vm: &Vm) -> ThrowCompletionOr<usize> {
+        let Some(length) = self.length_if_in_bounds(Order::SeqCst) else {
+            return vm.throw_completion(ErrorKind::TypeError, ErrorType::BufferOutOfBounds, &[&"TypedArray"]);
+        };
+        Ok(length)
+    }
+
+    /// TypedArrayGetElement for an integer index, including when a coercion
+    /// or callback might have detached or resized the buffer.
+    pub(super) fn get_element(&self, vm: &Vm, index: usize) -> Value {
+        if index >= self.length_if_in_bounds(Order::Unordered).unwrap_or(0) {
+            return Value::UNDEFINED;
+        }
+        let element_type = self.kind().element_type();
+        let size = element_type.size();
+        let offset = self.byte_offset() + index * size;
+        let bits = self
+            .viewed_array_buffer()
+            .with_data_block(|block| block.load_typed_element(offset, size));
+        raw_bytes_to_numeric(vm, element_type, bits, true)
+    }
+
+    /// Store a snapshot of values in a validated target. A conversion that
+    /// runs script may invalidate the view before the next element.
+    pub(super) fn set_from_list(&self, vm: &Vm, values: &[Value]) -> ThrowCompletionOr<()> {
+        if self.try_set_from_list(vm, 0, values) {
+            return Ok(());
+        }
+        for (index, &value) in values.iter().enumerate() {
+            let index = CanonicalIndex::new(CanonicalIndexType::Index, index as u32);
+            typed_array_set_element(vm, self, index, value)?;
+        }
+        Ok(())
+    }
+
+    /// Store the elements of a list in an already validated target range
+    /// if none of their conversions can run script or throw.
+    pub(super) fn try_set_from_list(&self, vm: &Vm, start: usize, values: &[Value]) -> bool {
+        let element_type = self.kind().element_type();
+        let offset = self.byte_offset() + start * element_type.size();
         self.viewed_array_buffer()
-            .read_elements(vm, defer_gc, self.byte_offset(), self.kind().element_type(), values);
+            .try_write_elements(vm, offset, element_type, values)
+    }
+
+    pub(super) fn element_list<'vm>(&self, vm: &'vm Vm, length: usize) -> MarkedVec<'vm, Value> {
+        let items = MarkedVec::with_capacity(vm, length);
+        items.resize(length, Value::UNDEFINED);
+        DeferGc::scope(vm, |defer_gc| {
+            self.copy_elements_to_values(vm, defer_gc, 0, &mut items.values_mut());
+        });
+        items
+    }
+
+    /// Read an already validated range of a view into new storage. Nothing can resize
+    /// the buffer between checking its bounds and finishing these reads.
+    pub(crate) fn copy_elements_to_values(&self, vm: &Vm, defer_gc: &DeferGc<'_>, start: usize, values: &mut [Value]) {
+        let element_type = self.kind().element_type();
+        let offset = self.byte_offset() + start * element_type.size();
+        self.viewed_array_buffer()
+            .read_elements(vm, defer_gc, offset, element_type, values);
     }
 
     // 10.4.5.8 [[OwnPropertyKeys]] ( ), https://tc39.es/ecma262/#sec-integer-indexed-exotic-objects-ownpropertykeys
@@ -680,7 +818,7 @@ impl TypedArrayBase {
         let typed_array = as_typed_array(object);
 
         // 1. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
-        let length = typed_array.enumeration_length();
+        let length = typed_array.length_or_zero();
 
         // 2. Let keys be a new empty List.
         let keys = MarkedVec::with_capacity(vm, length);
@@ -865,79 +1003,18 @@ pub fn is_typed_array_fixed_length(typed_array: &TypedArrayBase) -> bool {
 
 // 10.4.5.16 IsValidIntegerIndex ( O, index ), https://tc39.es/ecma262/#sec-isvalidintegerindex
 pub fn is_valid_integer_index(typed_array: &TypedArrayBase, property_index: CanonicalIndex) -> bool {
-    // OPTIMIZATION: An array that caches the offset of its data is attached, in bounds and has a fixed length.
-    if typed_array.cached_data_offset() != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID {
-        return property_index.is_index() && (property_index.as_index() as usize) < typed_array.array_length().length();
-    }
-
-    // 1. If IsDetachedBuffer(O.[[ViewedArrayBuffer]]) is true, return false.
-    let buffer = typed_array.viewed_array_buffer();
-    if buffer.is_detached() {
-        return false;
-    }
-
-    // 2. If IsIntegralNumber(index) is false, return false.
-    // 3. If index is -0𝔽, return false.
-    if !property_index.is_index() {
-        return false;
-    }
-
-    // OPTIMIZATION: For TypedArrays with non-resizable ArrayBuffers, we can avoid most of the work performed by
-    //               IsValidIntegerIndex. We just need to check whether the array itself is out-of-bounds and if
-    //               the provided index is within the array bounds.
-    let array_length = typed_array.array_length();
-    if !array_length.is_auto() {
-        let byte_length = array_buffer_byte_length(&buffer, Order::Unordered);
-        let byte_offset_end = typed_array.byte_offset() + array_length.length() * typed_array.element_size();
-
-        return typed_array.byte_offset() <= byte_length
-            && byte_offset_end <= byte_length
-            && (property_index.as_index() as usize) < array_length.length();
-    }
-
-    is_valid_integer_index_slow_case(typed_array, property_index)
-}
-
-pub fn is_valid_integer_index_slow_case(typed_array: &TypedArrayBase, property_index: CanonicalIndex) -> bool {
-    // 4. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, unordered).
-    let typed_array_record = make_typed_array_with_buffer_witness_record(typed_array, Order::Unordered);
-
-    // 5. NOTE: Bounds checking is not a synchronizing operation when O's backing buffer is a growable SharedArrayBuffer.
-
-    // 6. If IsTypedArrayOutOfBounds(taRecord) is true, return false.
-    if is_typed_array_out_of_bounds(&typed_array_record) {
-        return false;
-    }
-
-    // 7. Let length be TypedArrayLength(taRecord).
-    let length = typed_array_length(&typed_array_record);
-
-    // 8. If ℝ(index) < 0 or ℝ(index) ≥ length, return false.
-    if property_index.as_index() as usize >= length {
-        return false;
-    }
-
-    // 9. Return true.
-    true
+    // NB: The canonical index excludes non-integral numbers and negative zero.
+    //     An out-of-bounds or detached view has no valid indices.
+    property_index.is_index()
+        && (property_index.as_index() as usize) < typed_array.length_if_in_bounds(Order::Unordered).unwrap_or(0)
 }
 
 // 10.4.5.17 TypedArrayGetElement ( O, index ), https://tc39.es/ecma262/#sec-typedarraygetelement
 pub fn typed_array_get_element(vm: &Vm, typed_array: &TypedArrayBase, property_index: CanonicalIndex) -> Value {
-    // 1. If IsValidIntegerIndex(O, index) is false, return undefined.
-    if !is_valid_integer_index(typed_array, property_index) {
+    if !property_index.is_index() {
         return Value::UNDEFINED;
     }
-
-    // 2. Let offset be O.[[ByteOffset]].
-    let offset = typed_array.byte_offset();
-
-    // 3. Let elementSize be TypedArrayElementSize(O).
-    // 4. Let byteIndexInBuffer be (ℝ(index) × elementSize) + offset.
-    let byte_index_in_buffer = property_index.as_index() as usize * typed_array.element_size() + offset;
-
-    // 5. Let elementType be TypedArrayElementType(O).
-    // 6. Return GetValueFromBuffer(O.[[ViewedArrayBuffer]], byteIndexInBuffer, elementType, true, unordered).
-    typed_array.get_value_from_buffer(vm, byte_index_in_buffer, Order::Unordered)
+    typed_array.get_element(vm, property_index.as_index() as usize)
 }
 
 // 10.4.5.18 TypedArraySetElement ( O, index, value ), https://tc39.es/ecma262/#sec-typedarraysetelement
@@ -951,13 +1028,8 @@ pub fn typed_array_set_element(
     assert!(!value.is_empty());
 
     // 1. If O.[[ContentType]] is BigInt, let numValue be ? ToBigInt(value).
-    let num_value = if typed_array.content_type() == ContentType::BigInt {
-        Value::from_bigint(value.to_bigint(vm)?)
-    }
     // 2. Otherwise, let numValue be ? ToNumber(value).
-    else {
-        value.to_number(vm)?
-    };
+    let num_value = typed_array.to_numeric_value(vm, value)?;
 
     // 3. If IsValidIntegerIndex(O, index) is true, then
     // NOTE: Inverted for flattened logic.
@@ -1138,119 +1210,44 @@ fn initialize_typed_array_from_typed_array(
     typed_array: &TypedArrayBase,
     source_array: &TypedArrayBase,
 ) -> ThrowCompletionOr<()> {
-    let realm = vm.current_realm().expect("a typed array is initialized in a realm");
-
     // 1. Let srcData be srcArray.[[ViewedArrayBuffer]].
     let source_data = source_array.viewed_array_buffer();
 
     // 2. Let elementType be TypedArrayElementType(O).
-    let element_type = typed_array.element_name();
-
-    // 3. Let elementSize be TypedArrayElementSize(O).
-    let element_size = typed_array.element_size();
+    let element_type = typed_array.kind().element_type();
 
     // 4. Let srcType be TypedArrayElementType(srcArray).
-    let source_type = source_array.element_name();
-
-    // 5. Let srcElementSize be TypedArrayElementSize(srcArray).
-    let source_element_size = source_array.element_size() as u64;
+    let source_type = source_array.kind().element_type();
 
     // 6. Let srcByteOffset be srcArray.[[ByteOffset]].
     let source_byte_offset = source_array.byte_offset();
 
     // 7. Let srcRecord be MakeTypedArrayWithBufferWitnessRecord(srcArray, seq-cst).
-    let source_record = make_typed_array_with_buffer_witness_record(source_array, Order::SeqCst);
-
     // 8. If IsTypedArrayOutOfBounds(srcRecord) is true, throw a TypeError exception.
-    if is_typed_array_out_of_bounds(&source_record) {
-        return vm.throw_completion(ErrorKind::TypeError, ErrorType::BufferOutOfBounds, &[&"TypedArray"]);
-    }
-
     // 9. Let elementLength be TypedArrayLength(srcRecord).
-    let element_length = typed_array_length(&source_record);
+    let element_length = source_array.validated_length(vm)?;
 
-    // 10. Let byteLength be elementSize × elementLength.
-    validate_typed_array_length(vm, element_length, element_size)?;
-    let byte_length = element_size * element_length;
+    // OPTIMIZATION: Allocate and initialize the view once for both the byte
+    //               copy and the element conversion. Neither can run script.
+    allocate_typed_array_buffer(vm, typed_array, element_length)?;
 
-    // 11. If elementType is srcType, then
-    let data = if element_type == source_type {
-        // a. Let data be ? CloneArrayBuffer(srcData, srcByteOffset, byteLength).
-        clone_array_buffer(vm, source_data, source_byte_offset, byte_length)?
+    // b. If srcArray.[[ContentType]] is not O.[[ContentType]], throw a TypeError exception.
+    if source_array.content_type() != typed_array.content_type() {
+        return vm.throw_completion(
+            ErrorKind::TypeError,
+            ErrorType::TypedArrayContentTypeMismatch,
+            &[&typed_array.class_name(), &source_array.class_name()],
+        );
     }
-    // 12. Else,
-    else {
-        // a. Let data be ? AllocateArrayBuffer(%ArrayBuffer%, byteLength).
-        let data = allocate_array_buffer(vm, realm.intrinsics().array_buffer_constructor(vm), byte_length, None)?;
 
-        // b. If srcArray.[[ContentType]] is not O.[[ContentType]], throw a TypeError exception.
-        if source_array.content_type() != typed_array.content_type() {
-            return vm.throw_completion(
-                ErrorKind::TypeError,
-                ErrorType::TypedArrayContentTypeMismatch,
-                &[&typed_array.class_name(), &source_array.class_name()],
-            );
-        }
-
-        // c. Let srcByteIndex be srcByteOffset.
-        let mut source_byte_index = source_byte_offset as u64;
-
-        // d. Let targetByteIndex be 0.
-        let mut target_byte_index: u64 = 0;
-
-        // e. Let count be elementLength.
-        // f. Repeat, while count > 0,
-        // OPTIMIZATION: The new buffer is not shared, so a source buffer that is not shared either converts in one pass.
-        let element_count = if source_data.is_shared_array_buffer() {
-            element_length
-        } else {
-            source_data.convert_elements_to(
-                &data,
-                source_byte_offset,
-                source_array.kind().element_type(),
-                0,
-                typed_array.kind().element_type(),
-                element_length,
-            );
-            0
-        };
-        for _ in 0..element_count {
-            // i. Let value be GetValueFromBuffer(srcData, srcByteIndex, srcType, true, unordered).
-            let value = source_array.get_value_from_buffer(vm, source_byte_index as usize, Order::Unordered);
-
-            // ii. Perform SetValueInBuffer(data, targetByteIndex, elementType, value, true, unordered).
-            data.set_value(
-                vm,
-                target_byte_index as usize,
-                typed_array.kind().element_type(),
-                value,
-                true,
-                Order::Unordered,
-                true,
-            );
-
-            // iii. Set srcByteIndex to srcByteIndex + srcElementSize.
-            source_byte_index += source_element_size;
-
-            // iv. Set targetByteIndex to targetByteIndex + elementSize.
-            target_byte_index += element_size as u64;
-
-            // v. Set count to count - 1.
-        }
-        data
-    };
-
-    // 13. Set O.[[ViewedArrayBuffer]] to data.
-    typed_array.set_viewed_array_buffer(vm, data);
-
-    // 14. Set O.[[ByteLength]] to byteLength.
-    typed_array.set_byte_length(ByteLength::Length(byte_length));
-
-    // 15. Set O.[[ByteOffset]] to 0.
-    typed_array.set_byte_offset(vm, 0);
-
-    // 16. Set O.[[ArrayLength]] to elementLength.
-    typed_array.set_array_length(ByteLength::Length(element_length));
+    source_data.copy_elements_to(
+        &typed_array.viewed_array_buffer(),
+        source_byte_offset,
+        source_type,
+        0,
+        element_type,
+        element_length,
+    );
 
     // 17. Return unused.
     Ok(())
@@ -1271,7 +1268,7 @@ fn allocate_typed_array_buffer(vm: &Vm, typed_array: &TypedArrayBase, length: us
     let byte_length = element_size * length;
 
     // 4. Let data be ? AllocateArrayBuffer(%ArrayBuffer%, byteLength).
-    let data = allocate_array_buffer(vm, realm.intrinsics().array_buffer_constructor(vm), byte_length, None)?;
+    let data = ArrayBuffer::create(vm, realm, byte_length, Shared::No)?;
 
     // 5. Set O.[[ViewedArrayBuffer]] to data.
     typed_array.set_viewed_array_buffer(vm, data);
@@ -1280,7 +1277,8 @@ fn allocate_typed_array_buffer(vm: &Vm, typed_array: &TypedArrayBase, length: us
     typed_array.set_byte_length(ByteLength::Length(byte_length));
 
     // 7. Set O.[[ByteOffset]] to 0.
-    typed_array.set_byte_offset(vm, 0);
+    // NB: A new view already has a zero byte offset.
+    debug_assert_eq!(typed_array.byte_offset(), 0);
 
     // 8. Set O.[[ArrayLength]] to length.
     typed_array.set_array_length(ByteLength::Length(length));
@@ -1306,59 +1304,6 @@ pub(crate) fn iterable_to_list(
         return Ok(array.indexed_packed_elements(vm));
     }
     iterator_to_list(vm, &get_iterator_from_method_impl(vm, source, using_iterator)?)
-}
-
-/// OPTIMIZATION: Performs TypedArraySetElement(typedArray, 𝔽(k), values[k]) for every k at once, if that cannot be
-/// observed: the values are numbers, whose conversion runs no code, for a typed array of numbers whose elements at
-/// those indices are valid, in a buffer that is not shared. Returns whether it did.
-pub(crate) fn set_elements_to_numbers_if_unobservable(typed_array: &TypedArrayBase, values: &[Value]) -> bool {
-    if values.is_empty()
-        || typed_array.content_type() != ContentType::Number
-        || !values.iter().all(|value| value.is_number())
-    {
-        return false;
-    }
-    let Ok(last_index) = u32::try_from(values.len() - 1) else {
-        return false;
-    };
-    // NB: Valid integer indices are those below the length of a typed array whose buffer is not detached.
-    let buffer = typed_array.viewed_array_buffer();
-    if !is_valid_integer_index(typed_array, CanonicalIndex::new(CanonicalIndexType::Index, last_index))
-        || buffer.is_shared_array_buffer()
-    {
-        return false;
-    }
-    let bytes = match typed_array.kind().element_type() {
-        ElementType::Int8 | ElementType::Uint8 => encode_numbers(values, |value| [number_to_i32(value) as u8]),
-        ElementType::Uint8Clamped => encode_numbers(values, |value| [value_conversions::to_u8_clamp(value.as_f64())]),
-        ElementType::Int16 | ElementType::Uint16 => {
-            encode_numbers(values, |value| (number_to_i32(value) as u16).to_le_bytes())
-        }
-        ElementType::Int32 | ElementType::Uint32 => encode_numbers(values, |value| number_to_i32(value).to_le_bytes()),
-        ElementType::Float16 => encode_numbers(values, |value| f64_to_binary16_bits(value.as_f64()).to_le_bytes()),
-        ElementType::Float32 => encode_numbers(values, |value| (value.as_f64() as f32).to_bits().to_le_bytes()),
-        ElementType::Float64 => encode_numbers(values, |value| value.as_f64().to_bits().to_le_bytes()),
-        ElementType::BigInt64 | ElementType::BigUint64 => unreachable!("the typed array holds numbers"),
-    };
-    buffer.overwrite(typed_array.byte_offset(), &bytes);
-    true
-}
-
-/// The little-endian bytes of the elements that `encode` makes of each of the numbers `values`.
-fn encode_numbers<const SIZE: usize>(values: &[Value], encode: impl Fn(Value) -> [u8; SIZE]) -> Vec<u8> {
-    let mut bytes = vec![0; values.len() * SIZE];
-    for (element, value) in bytes.as_chunks_mut::<SIZE>().0.iter_mut().zip(values) {
-        *element = encode(*value);
-    }
-    bytes
-}
-
-/// ToInt32 of the number `value`.
-fn number_to_i32(value: Value) -> i32 {
-    if value.is_int32() {
-        return value.as_i32();
-    }
-    value_conversions::to_i32(value.as_f64())
 }
 
 // 23.2.5.1.5 InitializeTypedArrayFromArrayLike, https://tc39.es/ecma262/#sec-initializetypedarrayfromarraylike
@@ -1409,32 +1354,7 @@ fn initialize_typed_array_from_list(
     // 2. Perform ? AllocateTypedArrayBuffer(O, len).
     allocate_typed_array_buffer(vm, typed_array, length)?;
 
-    if set_elements_to_numbers_if_unobservable(typed_array, &list.values()) {
-        return Ok(());
-    }
-
-    // 3. Let k be 0.
-    // 4. Repeat, while k < len,
-    for k in 0..length {
-        // a. Let Pk be ! ToString(𝔽(k)).
-        // b. Let kValue be the first element of values and remove that element from values.
-        let value = list.get(k).expect("the index is in bounds");
-
-        // c. Perform ? Set(O, Pk, kValue, true).
-        // NB: See initialize_typed_array_from_array_like().
-        typed_array_set_element(
-            vm,
-            typed_array,
-            CanonicalIndex::new(CanonicalIndexType::Index, k as u32),
-            value,
-        )?;
-
-        // d. Set k to k + 1.
-    }
-
-    // 5. Assert: values is now an empty List.
-    // 6. Return unused.
-    Ok(())
+    typed_array.set_from_list(vm, &list.values())
 }
 
 // 23.2.4.2 TypedArrayCreate ( constructor, argumentList ), https://tc39.es/ecma262/#typedarray-create
@@ -1449,18 +1369,11 @@ pub fn typed_array_create(
     let new_typed_array = construct(vm, constructor, arguments, None)?;
 
     // 2. Let taRecord be ? ValidateTypedArray(newTypedArray, seq-cst).
-    let typed_array_record = validate_typed_array(vm, &new_typed_array, Order::SeqCst)?;
+    let array = typed_array_from(vm, Value::from_object(new_typed_array))?;
+    let length = array.validated_length(vm)?;
 
     // 3. If the number of elements in argumentList is 1 and argumentList[0] is a Number, then
     if let Some(first_argument) = first_argument {
-        // a. If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
-        if is_typed_array_out_of_bounds(&typed_array_record) {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::BufferOutOfBounds, &[&"TypedArray"]);
-        }
-
-        // b. Let length be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
-
         // c. If length < ℝ(argumentList[0]), throw a TypeError exception.
         if (length as f64) < first_argument {
             return vm.throw_completion(ErrorKind::TypeError, ErrorType::InvalidLength, &[&"typed array"]);
@@ -1468,27 +1381,19 @@ pub fn typed_array_create(
     }
 
     // 4. Return newTypedArray.
-    Ok(typed_array_record.object)
+    Ok(array)
 }
 
-// 23.2.4.3 TypedArrayCreateSameType ( exemplar, argumentList ), https://tc39.es/ecma262/#sec-typedarray-create-same-type
+// 23.2.4.3 TypedArrayCreateSameType ( exemplar, length ), https://tc39.es/ecma262/#sec-typedarray-create-same-type
 pub fn typed_array_create_same_type(
     vm: &Vm,
     exemplar: &TypedArrayBase,
-    arguments: &[Value],
+    length: usize,
 ) -> ThrowCompletionOr<Gc<TypedArrayBase>> {
+    // OPTIMIZATION: The intrinsic constructor's prototype is fixed. With just a length,
+    //               construction cannot run script or consult the exemplar's species.
     let realm = vm.current_realm().expect("a typed array is created in a realm");
-
-    // 1. Let constructor be the intrinsic object associated with the constructor name exemplar.[[TypedArrayName]] in Table 68.
-    let constructor = exemplar.intrinsic_constructor(vm, realm);
-
-    // 2. Let result be ? TypedArrayCreate(constructor, argumentList).
-    let result = typed_array_create(vm, constructor, arguments)?;
-
-    // 3. Assert: result has [[TypedArrayName]] and [[ContentType]] internal slots.
-    // 4. Assert: result.[[ContentType]] is exemplar.[[ContentType]].
-    // 5. Return result.
-    Ok(result)
+    exemplar.create_default(vm, realm, length)
 }
 
 // 23.2.4.4 ValidateTypedArray ( obj, order ), https://tc39.es/ecma262/#sec-validatetypedarray
@@ -1563,7 +1468,8 @@ macro_rules! define_typed_arrays {
     ($($class:ident, $snake:ident, $prototype:ident, $prototype_accessor:ident, $constructor:ident, $constructor_accessor:ident;)*) => {
         $(
             #[repr(C)]
-            #[derive(Trace)]
+            #[derive(Trace, Snapshot)]
+            #[snapshot(kind)]
             pub struct $class {
                 base: TypedArrayBase,
             }
@@ -1582,7 +1488,7 @@ macro_rules! define_typed_arrays {
                     let element_size = Kind::$class.element_type().size();
                     let array_buffer = length
                         .map(|length| {
-                            ArrayBuffer::create(vm, realm, length * element_size, crate::runtime::array_buffer::Shared::No)
+                            ArrayBuffer::create(vm, realm, length * element_size, Shared::No)
                         })
                         .transpose()?;
                     let typed_array = realm.create_object(
@@ -1599,7 +1505,7 @@ macro_rules! define_typed_arrays {
                 pub fn create(vm: &Vm, realm: Gc<Realm>, length: usize) -> ThrowCompletionOr<Gc<$class>> {
                     let element_size = Kind::$class.element_type().size();
                     let array_buffer =
-                        ArrayBuffer::create(vm, realm, length * element_size, crate::runtime::array_buffer::Shared::No)?;
+                        ArrayBuffer::create(vm, realm, length * element_size, Shared::No)?;
                     Ok(Self::create_on_buffer(vm, realm, length, array_buffer))
                 }
 

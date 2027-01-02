@@ -15,8 +15,10 @@ use std::rc::Rc;
 use ak::unicode_utils::{is_utf16_high_surrogate, is_utf16_low_surrogate};
 use ak::{Utf16String, Utf16StringUnits};
 use libgc_api::{Trace, Visitor};
+use libipc_rust::wire::{Decode, Encode};
 
-use crate::dom::bindings::{InputType, OnMainThread, main_thread_and_node};
+use crate::dom::bindings::{InputType, OnMainThread};
+use crate::dom::bindings::{main_thread_and_node, may_run_script_and_node};
 use crate::dom::character_data::substring_of_data;
 use crate::dom::dispatch::{
     PlatformInputEvent, UserInputEventType, create_beforeinput_event, create_composition_event, fire_user_input_event,
@@ -51,6 +53,7 @@ use crate::html::presentational_hints::attribute;
 use crate::html::{input_state, text_control};
 use crate::selection::core::{BoundaryPoint, get_selection, selected_string};
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// The composition of text that goes on in a document, if any.
 #[derive(Default)]
@@ -178,7 +181,7 @@ fn target_is_still(main_thread: &mut MainThread<'_>, document: NodeRef, target: 
 
 /// Dispatches the composition event in `document`, and answers whether it was not canceled.
 fn dispatch_composition_event(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     event_type: UserInputEventType,
     data: &Utf16String,
@@ -201,7 +204,7 @@ fn dispatch_composition_event(
 /// Dispatches the beforeinput that precedes an insertion of an input method. Every such insertion needs one: neither
 /// editing hosts nor text controls dispatch it themselves, as the editing command and the text control's value change
 /// each fire only the matching input event.
-fn dispatch_beforeinput(main_thread: &mut MainThread<'_>, document: NodeRef, text: &Utf16String) {
+fn dispatch_beforeinput(main_thread: &mut MayRunScript<'_>, document: NodeRef, text: &Utf16String) {
     // https://w3c.github.io/input-events/#event-order-during-composition
     // The beforeinput and input events:
     // - Have a targetRange that surrounds the active text passage of the composition
@@ -225,7 +228,7 @@ fn dispatch_beforeinput(main_thread: &mut MainThread<'_>, document: NodeRef, tex
 }
 
 /// Ends the composition of `document`, whose final text is `final_text`, or else the marked text, which stays in place.
-fn end(main_thread: &mut MainThread<'_>, document: NodeRef, final_text: Option<&Utf16String>) {
+fn end(main_thread: &mut MayRunScript<'_>, document: NodeRef, final_text: Option<&Utf16String>) {
     // Only a session that actually began (and so dispatched compositionstart) ends with compositionend.
     // https://w3c.github.io/uievents/#events-compositionevents
     let Some(last_marked_text) = editing_of(&document).and_then(|editing| editing.composition.take()) else {
@@ -251,7 +254,7 @@ fn end(main_thread: &mut MainThread<'_>, document: NodeRef, final_text: Option<&
     );
 }
 
-fn abandon(main_thread: &mut MainThread<'_>, document: NodeRef) {
+fn abandon(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     end(main_thread, document, Some(&Utf16String::default()));
 }
 
@@ -459,9 +462,10 @@ impl InputMethodSelection {
 
 /// The kind of virtual keyboard an editable element asks for, as HTML::InputMode numbers them.
 #[repr(u8)]
-#[derive(Clone, Copy)]
-enum InputMode {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+pub enum InputMode {
     None,
+    #[default]
     Text,
     Telephone,
     Url,
@@ -510,38 +514,25 @@ fn input_mode_of(main_thread: &MainThread<'_>, focused_area: NodeRef) -> InputMo
     }
 }
 
-/// What the input method of the platform needs to know of the focused area of a document. The caller adopts both
-/// strings.
-#[repr(C)]
+/// What the input method of the platform needs to know of the focused area of a document.
+#[derive(Default)]
 pub struct InputMethodState {
     /// Whether the focused area takes text.
-    is_enabled: bool,
-    is_sensitive: bool,
-    /// The HTML::InputMode of the focused area.
-    input_mode: u8,
+    pub is_enabled: bool,
+    pub is_sensitive: bool,
+    pub input_mode: InputMode,
     /// The offset of the cursor in the committed text around it, in UTF-16 code units.
-    cursor: i32,
+    pub cursor: i32,
     /// The offset of the other end of the selection.
-    anchor: i32,
-    /// The raw word of the text before the cursor.
-    text_before_cursor: usize,
-    /// The raw word of the text after the cursor.
-    text_after_cursor: usize,
+    pub anchor: i32,
+    pub text_before_cursor: Utf16String,
+    pub text_after_cursor: Utf16String,
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_editing_input_method_state(document: EntryNode<'_>) -> InputMethodState {
-    let (mut main_thread, document) = document.enter();
+pub fn input_method_state(cx: impl OnMainThread, document: &NodeCell) -> InputMethodState {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
     let main_thread = &mut main_thread;
-    let mut state = InputMethodState {
-        is_enabled: false,
-        is_sensitive: false,
-        input_mode: InputMode::Text as u8,
-        cursor: 0,
-        anchor: 0,
-        text_before_cursor: Utf16String::default().into_raw(),
-        text_after_cursor: Utf16String::default().into_raw(),
-    };
+    let mut state = InputMethodState::default();
     let Some(focused_area) = focused_area(document) else {
         return state;
     };
@@ -565,7 +556,7 @@ pub extern "C" fn rust_editing_input_method_state(document: EntryNode<'_>) -> In
     } else {
         return state;
     }
-    state.input_mode = input_mode_of(main_thread, focused_area) as u8;
+    state.input_mode = input_mode_of(main_thread, focused_area);
     state
 }
 
@@ -585,12 +576,12 @@ fn read_surrounding_text(main_thread: &mut MainThread<'_>, document: NodeRef, st
     }
     state.cursor = i32::try_from(cursor).unwrap_or(i32::MAX);
     state.anchor = i32::try_from(selection.surrounding_offset(selection.anchor)).unwrap_or(i32::MAX);
-    state.text_before_cursor = selection.window(start, cursor).into_raw();
-    state.text_after_cursor = selection.window(cursor, end).into_raw();
+    state.text_before_cursor = selection.window(start, cursor);
+    state.text_after_cursor = selection.window(cursor, end);
 }
 
 /// Replaces the marked text of `document`, which begins a composition where none goes on, with `text`.
-fn replace_marked_text(main_thread: &mut MainThread<'_>, document: NodeRef, text: &Utf16String) {
+fn replace_marked_text(main_thread: &mut MayRunScript<'_>, document: NodeRef, text: &Utf16String) {
     let composition = &ensure_editing(&document).composition;
     if !is_fully_active(document) {
         // There is no page left to dispatch compositionend at.
@@ -677,7 +668,7 @@ fn replace_marked_text(main_thread: &mut MainThread<'_>, document: NodeRef, text
     }
 }
 
-fn select(main_thread: &mut MainThread<'_>, target: InputEventsTarget, start: BoundaryPoint, end: BoundaryPoint) {
+fn select(main_thread: &mut MayRunScript<'_>, target: InputEventsTarget, start: BoundaryPoint, end: BoundaryPoint) {
     target.set_selection_anchor(main_thread, start.0, start.1, false);
     target.set_selection_focus(main_thread, end.0, end.1, false);
 }
@@ -686,7 +677,7 @@ fn select(main_thread: &mut MainThread<'_>, target: InputEventsTarget, start: Bo
 /// still proceed.
 // INTEROP: Other browsers fire the same pair for such a commit.
 fn dispatch_replacement_events(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     target: InputEventsTarget,
     text: &Utf16String,
@@ -710,7 +701,7 @@ fn dispatch_replacement_events(
 
 /// Commits `text` over a range relative to the cursor in the surrounding text. Answers false for an invalid range.
 fn commit_replacement(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     text: &Utf16String,
     replacement_start: i32,
@@ -798,16 +789,9 @@ fn commit_replacement(
 }
 
 /// Sets the marked text of `document`, the active document of its navigable. Runs script.
-///
-/// # Safety
-///
-/// `text` must be the raw word of a live string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_set_marked_text(document: EntryNode<'_>, text: usize) {
-    let (mut main_thread, document) = document.enter();
+pub fn set_marked_text(cx: impl OnMainThread, document: &NodeCell, text: &Utf16String) {
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     let main_thread = &mut main_thread;
-    // SAFETY: Guaranteed by the caller.
-    let text = unsafe { Utf16String::from_raw_borrowed(text) };
     // Platform input methods call this on each composition update, with the current marked/preedit text. LibWeb owns
     // the marked-text range, so each update replaces the previously-marked text. The UI doesn't track the preedit
     // extent or pass a replacement length. An empty marked string means there's no preedit: so, clear any text marked
@@ -815,46 +799,40 @@ pub unsafe extern "C" fn rust_editing_set_marked_text(document: EntryNode<'_>, t
     let is_empty = text.as_units().is_empty();
     let has_range = editing_of(&document).is_some_and(|editing| editing.composition.range(main_thread).is_some());
     if !is_empty || has_range {
-        replace_marked_text(main_thread, document, &text);
+        replace_marked_text(main_thread, document, text);
     }
     if is_empty {
         // https://w3c.github.io/uievents/#event-type-compositionend
         // CompositionEvent.data: the string comprising the final result of the composition session, which MAY be
         // the empty string if the content has been deleted or if the composition process has been canceled
-        end(main_thread, document, Some(&text));
+        end(main_thread, document, Some(text));
     }
 }
 
 /// Commits `text` to `document`, the active document of its navigable, which ends the composition. `replacement_start`
 /// and `replacement_length` are both zero where it replaces the marked text, if any. Runs script.
-///
-/// # Safety
-///
-/// `text` must be the raw word of a live string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_commit_composition(
-    document: EntryNode<'_>,
-    text: usize,
+pub fn commit_text(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    text: &Utf16String,
     replacement_start: i32,
     replacement_length: i32,
 ) {
-    let (mut main_thread, document) = document.enter();
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     let main_thread = &mut main_thread;
-    // SAFETY: Guaranteed by the caller.
-    let text = unsafe { Utf16String::from_raw_borrowed(text) };
     let committed_into = active_input_events_target(main_thread, document, None);
     let caret_before = cursor_position(main_thread, document);
 
     let replaces_a_range = replacement_start != 0 || replacement_length != 0;
-    if !replaces_a_range || !commit_replacement(main_thread, document, &text, replacement_start, replacement_length) {
+    if !replaces_a_range || !commit_replacement(main_thread, document, text, replacement_start, replacement_length) {
         // The input method has committed text and finished the composition. Replace the marked text with the committed
         // text, then end the composition, so the text becomes ordinary editable content.
         // INTEROP: Like in other browsers, committed text is inserted as one last composition update: inputType
         //          insertCompositionText, with isComposing true, and then, compositionend is dispatched. No separate
         //          insertText pair is fired for the commit.
-        replace_marked_text(main_thread, document, &text);
+        replace_marked_text(main_thread, document, text);
     }
-    end(main_thread, document, Some(&text));
+    end(main_thread, document, Some(text));
 
     // Committed text that ends a word ends it as a typed character does, so the word gets the user's text replacement.
     let units = text.as_units();
@@ -872,9 +850,8 @@ pub unsafe extern "C" fn rust_editing_commit_composition(
 }
 
 /// Ends the composition of `document`, if one goes on, which leaves the marked text in place. Runs script.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_editing_finish_composition(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
+pub fn finish(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     end(&mut main_thread, document, None);
 }
 

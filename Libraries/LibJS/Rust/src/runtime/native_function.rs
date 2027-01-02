@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use core::any::{Any, TypeId};
 use core::cell::Cell;
 use core::ptr::NonNull;
 
@@ -11,9 +12,9 @@ use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
 use libjs_abi::Builtin;
 use libjs_abi::direct_getter::{DirectGetter, FieldKind, WrapperLink};
+use libsnapshot_rust::{Field, Kind, Loader, Refusal, Snapshot, SnapshotField, Writer};
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
-use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
@@ -36,6 +37,8 @@ use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFun
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ObjectMethods, allocate_object};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::snapshot::object::make_object;
+use crate::snapshot::{RealmLoader, RealmWriter};
 
 /// The methods of a NativeFunction that the classes extending it override.
 pub struct NativeFunctionMethods {
@@ -125,6 +128,16 @@ impl NativeFunction {
         Self::from_function_object(base, None, realm)
     }
 
+    /// An anonymous builtin with its length and name already in the inline slots when it enters the heap.
+    #[inline]
+    pub(super) fn new_anonymous(vm: &Vm, class: &'static Class, realm: Gc<Realm>, length: i32) -> Self {
+        let function = Self::new_with_native_function_shape(class, realm, None);
+        function.inline_named_storage[realm.native_function_length_offset() as usize].set(Value::from_i32(length));
+        function.inline_named_storage[realm.native_function_name_offset() as usize]
+            .set(Value::from_string(vm.empty_string()));
+        function
+    }
+
     pub fn new_with_prototype(
         vm: &Vm,
         class: &'static Class,
@@ -161,23 +174,15 @@ impl NativeFunction {
 
     // 10.3.3 CreateBuiltinFunction ( behaviour, length, name, additionalInternalSlotsList [ , realm [ , prototype [ , prefix ] ] ] ), https://tc39.es/ecma262/#sec-createbuiltinfunction
     // NOTE: This doesn't consider additionalInternalSlotsList, which is rarely used, and can either be implemented using only the `function` lambda, or needs a NativeFunction subclass.
-    /// A native function with a behaviour that captures state. The behaviour itself must not capture anything: the
-    /// state it needs is `captures`, which the function keeps alive.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create<C, F>(
+    /// A native function with the behaviour of `steps`, which keeps alive what they capture.
+    pub fn create_closure<S: NativeClosure>(
         vm: &Vm,
-        captures: C,
-        behaviour: F,
+        steps: S,
         length: i32,
         name: &PropertyKey,
         realm: Option<Gc<Realm>>,
         prefix: Option<&str>,
-        builtin: Option<Builtin>,
-    ) -> Gc<NativeFunction>
-    where
-        C: Trace + 'static,
-        F: Fn(&Vm, &C) -> ThrowCompletionOr<Value> + 'static,
-    {
+    ) -> Gc<NativeFunction> {
         // 1. If realm is not present, set realm to the current Realm Record.
         let realm = realm.unwrap_or_else(|| vm.current_realm().expect("there is a current realm"));
 
@@ -192,36 +197,37 @@ impl NativeFunction {
         // 7. Set func.[[Extensible]] to true.
         // 8. Set func.[[Realm]] to realm.
         // 9. Set func.[[InitialName]] to null.
-        let function = CapturingNativeFunction::create(
-            vm,
-            NativeFunction::new_with_native_function_shape(CapturingNativeFunction::CLASS, realm, builtin),
-            captures,
-            behaviour,
-        );
-
+        let function = Self::allocate_closure(vm, realm, steps);
         function.initialize_name_and_length(vm, realm, Value::from_i32(length), name, prefix)
     }
 
-    pub fn create_with_constructor<C: Trace + 'static>(
+    /// CreateBuiltinFunction(steps, length, "", « ») of the current realm.
+    pub fn create_anonymous_closure<S: NativeClosure>(vm: &Vm, steps: S, length: i32) -> Gc<NativeFunction> {
+        let realm = vm.current_realm().expect("there is a current realm");
+        allocate_object(vm, |_| CapturingNativeFunction {
+            base: Self::new_anonymous(vm, CapturingNativeFunction::CLASS, realm, length),
+            steps: Box::new(steps),
+        })
+        .upcast()
+    }
+
+    pub fn create_with_constructor<S: NativeClosure>(
         vm: &Vm,
         realm: Gc<Realm>,
-        captures: C,
-        call: fn(&Vm, &C) -> ThrowCompletionOr<Value>,
-        construct: Option<NativeConstructor<C>>,
+        steps: S,
         length: f64,
         name: &PropertyKey,
     ) -> Gc<NativeFunction> {
-        let function = allocate_object(vm, |_| CapturingNativeFunction {
+        let function = Self::allocate_closure(vm, realm, steps);
+        function.initialize_name_and_length(vm, realm, Value::from_f64(length), name, None)
+    }
+
+    fn allocate_closure<S: NativeClosure>(vm: &Vm, realm: Gc<Realm>, steps: S) -> Gc<NativeFunction> {
+        allocate_object(vm, |_| CapturingNativeFunction {
             base: Self::new_with_native_function_shape(CapturingNativeFunction::CLASS, realm, None),
-            native_function: Box::new(ConstructorBehaviour {
-                captures,
-                call,
-                construct,
-            }),
-        });
-        function
-            .base
-            .initialize_name_and_length(vm, realm, Value::from_f64(length), name, None)
+            steps: Box::new(steps),
+        })
+        .upcast()
     }
 
     fn initialize_name_and_length(
@@ -246,55 +252,37 @@ impl NativeFunction {
         self.as_native_function_gc()
     }
 
-    /// CreateBuiltinFunction(behaviour, length, "", « »).
-    pub fn create_anonymous<C, F>(vm: &Vm, captures: C, behaviour: F, length: i32) -> Gc<NativeFunction>
-    where
-        C: Trace + 'static,
-        F: Fn(&Vm, &C) -> ThrowCompletionOr<Value> + 'static,
-    {
-        Self::create(
-            vm,
-            captures,
-            behaviour,
-            length,
-            &PropertyKey::from(Utf16FlyString::default()),
-            None,
-            None,
-            None,
-        )
-    }
-
     /// A native function with a behaviour that captures state, and a name only call stacks show.
-    pub fn create_with_name<C, F>(
+    pub fn create_with_name<S: NativeClosure>(
         vm: &Vm,
         realm: Gc<Realm>,
         name: &Utf16FlyString,
-        captures: C,
-        behaviour: F,
-    ) -> Gc<NativeFunction>
-    where
-        C: Trace + 'static,
-        F: Fn(&Vm, &C) -> ThrowCompletionOr<Value> + 'static,
-    {
-        CapturingNativeFunction::create(
-            vm,
-            NativeFunction::new_with_prototype(
+        steps: S,
+    ) -> Gc<NativeFunction> {
+        allocate_object(vm, |_| CapturingNativeFunction {
+            base: Self::new_with_prototype(
                 vm,
                 CapturingNativeFunction::CLASS,
                 realm,
                 realm.function_prototype(),
                 Some(name.clone()),
             ),
-            captures,
-            behaviour,
-        )
+            steps: Box::new(steps),
+        })
+        .upcast()
     }
 
-    /// The captures of the object, if it is a native function that create() or create_with_name() made with captures
-    /// of type C, which tell such a function from all others, as an internal slot of its own would.
-    pub fn captures_if<C: 'static>(object: &Object) -> Option<&C> {
+    /// The steps of the object, if it is a native function with steps of type S, which tell such a function from all
+    /// others, as an internal slot of its own would.
+    pub fn captures_if<S: NativeClosure>(object: &Object) -> Option<&S> {
         let function = crate::gc::class::downcast_ref::<Object, CapturingNativeFunction>(object)?;
-        function.native_function.captures().downcast_ref::<C>()
+        (&*function.steps as &dyn Any).downcast_ref()
+    }
+
+    /// The type of the steps of the object, if it is a native function with captured state.
+    pub(crate) fn type_of_steps(object: &Object) -> Option<TypeId> {
+        let function = crate::gc::class::downcast_ref::<Object, CapturingNativeFunction>(object)?;
+        Some((&*function.steps as &dyn Any).type_id())
     }
 
     /// The entry JIT code can call in an already initialized native frame, if this is a capturing native function.
@@ -521,76 +509,16 @@ impl FunctionObject {
     }
 }
 
-/// The behaviour of a native function that captures state, which a CapturingNativeFunction calls.
-pub trait NativeFunctionBehaviour: Trace + 'static {
+/// The behaviour of a built-in function that captures state, and in its fields what it captures.
+pub trait NativeClosure: Trace + Any {
     fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value>;
 
     fn has_constructor(&self) -> bool {
         false
     }
 
-    fn construct(&self, _vm: &Vm, _new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
-        unreachable!("this behaviour has no constructor")
-    }
-
-    /// The state the behaviour captures.
-    fn captures(&self) -> &dyn core::any::Any;
-}
-
-/// A behaviour together with the state it captures. The behaviour is zero-sized, so the captures are all the state
-/// there is, and tracing them keeps everything the behaviour can reach alive.
-struct CapturingBehaviour<C, F> {
-    captures: C,
-    behaviour: F,
-}
-
-// SAFETY: The behaviour holds nothing, so the captures are all the cells this reaches.
-unsafe impl<C: Trace, F> Trace for CapturingBehaviour<C, F> {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.captures.trace(visitor);
-    }
-}
-
-impl<C, F> NativeFunctionBehaviour for CapturingBehaviour<C, F>
-where
-    C: Trace + 'static,
-    F: Fn(&Vm, &C) -> ThrowCompletionOr<Value> + 'static,
-{
-    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
-        (self.behaviour)(vm, &self.captures)
-    }
-
-    fn captures(&self) -> &dyn core::any::Any {
-        &self.captures
-    }
-}
-
-type NativeConstructor<C> = fn(&Vm, &C, Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>>;
-
-#[derive(Trace)]
-struct ConstructorBehaviour<C: Trace> {
-    captures: C,
-    #[gc(untraced)]
-    call: fn(&Vm, &C) -> ThrowCompletionOr<Value>,
-    #[gc(untraced)]
-    construct: Option<NativeConstructor<C>>,
-}
-
-impl<C: Trace + 'static> NativeFunctionBehaviour for ConstructorBehaviour<C> {
-    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
-        (self.call)(vm, &self.captures)
-    }
-
-    fn has_constructor(&self) -> bool {
-        self.construct.is_some()
-    }
-
-    fn construct(&self, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
-        self.construct.expect("the function is a constructor")(vm, &self.captures, new_target)
-    }
-
-    fn captures(&self) -> &dyn core::any::Any {
-        &self.captures
+    fn construct(&self, _: &Vm, _: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        unreachable!("this closure has no constructor")
     }
 }
 
@@ -599,14 +527,14 @@ impl<C: Trace + 'static> NativeFunctionBehaviour for ConstructorBehaviour<C> {
 #[derive(Trace)]
 struct CapturingNativeFunction {
     base: NativeFunction,
-    native_function: Box<dyn NativeFunctionBehaviour>,
+    steps: Box<dyn NativeClosure>,
 }
 
 static CAPTURING_NATIVE_FUNCTION_VIRTUAL_METHODS: NativeFunctionMethods = NativeFunctionMethods {
     call: CapturingNativeFunction::call,
     construct: |function, vm, new_target| {
         let function: &CapturingNativeFunction = cast_ref(function);
-        function.native_function.construct(vm, new_target)
+        function.steps.construct(vm, new_target)
     },
     ..NATIVE_FUNCTION_VIRTUAL_METHODS
 };
@@ -614,7 +542,7 @@ static CAPTURING_NATIVE_FUNCTION_VIRTUAL_METHODS: NativeFunctionMethods = Native
 static CAPTURING_NATIVE_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
     has_constructor: |object| {
         let function: &CapturingNativeFunction = cast_ref(object);
-        function.native_function.has_constructor()
+        function.steps.has_constructor()
     },
     native_function: Some(&CAPTURING_NATIVE_FUNCTION_VIRTUAL_METHODS),
     ..NATIVE_FUNCTION_METHODS
@@ -628,29 +556,11 @@ define_cell!(
 );
 
 impl CapturingNativeFunction {
-    fn create<C, F>(vm: &Vm, base: NativeFunction, captures: C, behaviour: F) -> Gc<NativeFunction>
-    where
-        C: Trace + 'static,
-        F: Fn(&Vm, &C) -> ThrowCompletionOr<Value> + 'static,
-    {
-        const {
-            assert!(
-                size_of::<F>() == 0,
-                "a native function captures its state through its captures, not its behaviour"
-            );
-        };
-        let function = allocate_object(vm, |_| CapturingNativeFunction {
-            base,
-            native_function: Box::new(CapturingBehaviour { captures, behaviour }),
-        });
-        function.upcast()
-    }
-
     fn call(function: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
         let function: &CapturingNativeFunction = cast_ref(function);
-        // NB: The behaviour is borrowed for the whole call. That is sound: the function is the [[Function]] of the
-        //     running execution context, which keeps it and its behaviour alive, and the behaviour is never replaced.
-        function.native_function.call(vm)
+        // NB: The steps are borrowed for the whole call. That is sound: the function is the [[Function]] of the running
+        //     execution context, which keeps it and its steps alive, and the steps are never replaced.
+        function.steps.call(vm)
     }
 }
 
@@ -1059,5 +969,88 @@ impl DirectGetterFunction {
             function.set_is_direct_getter_function();
         }
         function
+    }
+}
+
+// SAFETY: The function is a whole object first. All of its own fields get values.
+unsafe impl Snapshot for NativeFunction {
+    const KIND: &'static str = "NativeFunction";
+
+    fn fields(fields: &mut Vec<Field>) {
+        Object::fields(fields);
+        fields.push(Field::new("name on call stacks", Option::<Utf16FlyString>::wire()));
+        fields.push(Field::new("[[InitialName]]", Option::<Utf16FlyString>::wire()));
+    }
+
+    fn write_state(&self, writer: &mut Writer<'_>) {
+        let Self {
+            base,
+            inline_named_storage: _,
+            name,
+            initial_name,
+            realm,
+            raw_native_function_index: _,
+        } = self;
+        base.write_state(writer);
+        if realm.get() != RealmWriter::of(writer).realm {
+            writer.refuse("a function of another realm");
+        }
+        writer.enter_field("name on call stacks");
+        name.get().write(writer);
+        writer.enter_field("[[InitialName]]");
+        initial_name.get().write(writer);
+    }
+
+    unsafe fn read_state(this: *mut Self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        // SAFETY: The caller passes storage of a function that starts with a whole object, whose named properties are
+        //         outside of it.
+        unsafe {
+            Object::read_state(this.cast(), loader)?;
+            let no_values = [const { Cell::new(Value::UNDEFINED) }; FUNCTION_LENGTH_AND_NAME_SLOTS];
+            (&raw mut (*this).inline_named_storage).write(no_values);
+            (&raw mut (*this).name).write(FlyStringSlot::new(Option::read(loader)?));
+            (&raw mut (*this).initial_name).write(FlyStringSlot::new(Option::read(loader)?));
+            (&raw mut (*this).realm).write(Member::new(RealmLoader::of(loader).realm));
+            (&raw mut (*this).raw_native_function_index).write(Cell::new(0));
+        }
+        Ok(())
+    }
+
+    fn after_load(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+/// The kind of the native functions whose steps are values of S.
+pub(crate) const fn kind_of_closures<S: NativeClosure + SnapshotField>(name: &'static str) -> Kind {
+    Kind {
+        name,
+        fields: || {
+            let mut fields = Vec::new();
+            <NativeFunction as Snapshot>::fields(&mut fields);
+            fields.push(Field::new("captures", S::wire()));
+            fields
+        },
+        write: |cell, writer| {
+            // SAFETY: The cell is one of the kind, and all of those have the class.
+            let function = unsafe { cell.cast::<CapturingNativeFunction>().as_ref() };
+            function.base.write_state(writer);
+            writer.enter_field("captures");
+            let steps: &dyn Any = &*function.steps;
+            let steps: &S = steps.downcast_ref().expect("the kind is that of the steps");
+            steps.write(writer);
+        },
+        holds_weakly: false,
+        make: make_object::<CapturingNativeFunction>,
+        read: |cell, loader| {
+            let function = cell.cast::<CapturingNativeFunction>().as_ptr();
+            // SAFETY: The cell is one that `make` made, whose steps have no value yet.
+            unsafe {
+                NativeFunction::read_state(function.cast(), loader)?;
+                (&raw mut (*function).steps).write(Box::new(S::read(loader)?));
+            }
+            Ok(())
+        },
+        after_load: |_, _| Ok(()),
     }
 }

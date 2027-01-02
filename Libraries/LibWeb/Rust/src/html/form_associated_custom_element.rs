@@ -7,13 +7,14 @@
 //! The submission value and the state of form-associated custom elements,
 //! https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
 
+use crate::dom::bindings::main_thread_and_node;
 use core::cell::OnceCell;
 use core::cell::RefCell;
+use libsnapshot_rust::SnapshotInParts;
 
 use ak::Utf16String;
 use libgc_api::Trace;
 
-use crate::dom::bindings::main_thread_and_node;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rare_extras::ensure_rare_extras;
@@ -72,8 +73,8 @@ struct FormValues {
     state: RefCell<FormValueMember>,
 }
 
-#[derive(Default)]
-pub(crate) struct FormValuesField(OnceCell<Box<FormValues>>);
+#[derive(Default, SnapshotInParts)]
+pub(crate) struct FormValuesField(#[snapshot(refused = "a custom element")] OnceCell<Box<FormValues>>);
 
 // SAFETY: Visits the cells in place, in memory that the element owns, which only the setters below write while it
 //         lives, never a finalizer or sweep callback, and never while a collection runs.

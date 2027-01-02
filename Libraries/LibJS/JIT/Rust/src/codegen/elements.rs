@@ -73,32 +73,47 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     pub(super) fn branch_unless_elements_kind(&mut self, object: Gpr, kind: ElementsKind, fail: Label) {
         let layout = self.runtime.layout;
         if let ElementsKind::TypedArray(element) = kind {
-            self.branch_unless_typed_array(object, fail);
             self.masm.branch8_memory_imm(
                 Condition::NotEqual,
-                &Address::new(object, layout.typed_array_kind as i32),
-                self.typed_array_kind_value(element),
+                &Address::new(object, self.runtime.offsets.object_class_bits as i32),
+                layout.typed_array_kind_tag | self.typed_array_kind_value(element),
                 fail,
             );
             return;
         }
-        self.branch_on_object_flags(
-            Condition::NonZero,
-            object,
-            layout.object_flag_is_typed_array | layout.object_flag_may_interfere,
-            fail,
-        );
+        let flags = layout.object_flag_is_typed_array | layout.object_flag_may_interfere;
         let storage = Address::new(object, layout.object_indexed_storage_kind as i32);
         let ok = self.masm.new_label();
-        self.masm
-            .branch8_memory_imm(Condition::Equal, &storage, layout.indexed_storage_kind_packed, ok);
+        let allows_holes = matches!(kind, ElementsKind::Holey | ElementsKind::HoleyOrShared);
+
+        // Packed is zero and Holey differs in just one bit. With the low byte of
+        // the flags next to the storage kind, one test checks both requirements.
+        let combined = cfg!(target_endian = "little")
+            && layout.object_indexed_storage_kind + 1 == self.runtime.offsets.object_flags
+            && layout.indexed_storage_kind_packed == 0
+            && layout.indexed_storage_kind_holey.is_power_of_two()
+            && u8::try_from(flags).is_ok();
+        if combined {
+            let ignored = if allows_holes {
+                layout.indexed_storage_kind_holey
+            } else {
+                0
+            };
+            let mask = flags << 8 | u16::from(!ignored);
+            self.masm.branch_test16_memory(Condition::Zero, &storage, mask, ok);
+        }
+        self.branch_on_object_flags(Condition::NonZero, object, flags, fail);
+        if !combined {
+            self.masm
+                .branch8_memory_imm(Condition::Equal, &storage, layout.indexed_storage_kind_packed, ok);
+            if allows_holes {
+                self.masm
+                    .branch8_memory_imm(Condition::Equal, &storage, layout.indexed_storage_kind_holey, ok);
+            }
+        }
         if matches!(kind, ElementsKind::PackedOrShared | ElementsKind::HoleyOrShared) {
             self.masm
                 .branch8_memory_imm(Condition::Equal, &storage, layout.indexed_storage_kind_shared, ok);
-        }
-        if matches!(kind, ElementsKind::Holey | ElementsKind::HoleyOrShared) {
-            self.masm
-                .branch8_memory_imm(Condition::Equal, &storage, layout.indexed_storage_kind_holey, ok);
         }
 
         // A hoisted check can run before the loop tests its length. Treat an empty array as packed
@@ -166,9 +181,29 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.load32(output, &Address::new(object, offset));
     }
 
+    /// A `CheckTypedArrayBounds` node.
+    pub(super) fn emit_check_typed_array_bounds(&mut self, node: NodeId) {
+        let exit = self.exit_site(node);
+        let address = Address::new(
+            self.input(node, 1),
+            self.runtime.layout.typed_array_indexable_length as i32,
+        );
+        self.branch_on_bound(node, &address, Condition::BelowOrEqual, exit);
+    }
+
+    fn branch_on_bound(&mut self, node: NodeId, address: &Address, condition: Condition, exit: Label) {
+        match self.input_value(node, 0) {
+            InputValue::Register(index) => self.masm.branch32_memory(condition, address, index, exit),
+            InputValue::Constant(index) => self.masm.branch32_memory_imm(condition, address, index as i32, exit),
+        }
+    }
+
     /// An unsigned bounds check, with either operand possibly constant.
     pub(super) fn emit_check_bounds(&mut self, node: NodeId, condition: Condition, swapped: Condition) {
         let exit = self.exit_site(node);
+        if let Some(address) = self.input_address(node, 1) {
+            return self.branch_on_bound(node, &address, swapped, exit);
+        }
         match (self.input_value(node, 0), self.input_value(node, 1)) {
             (InputValue::Register(index), InputValue::Register(count)) => {
                 self.masm.branch32(condition, index, count, exit);
@@ -247,6 +282,51 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     }
                 }
             },
+        }
+    }
+
+    /// Keep the storage in the output register until the load.
+    fn load_ordinary_element(&mut self, node: NodeId, missing: Label) {
+        let (object, index, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
+        let layout = self.runtime.layout;
+        self.masm
+            .load64(output, &Address::new(object, layout.object_indexed_elements as i32));
+        self.masm.branch_test64(Condition::Zero, output, u64::MAX, missing);
+        let capacity = Address::new(output, layout.indexed_elements_capacity);
+        // The capacity fits in an int32, so the unsigned comparison also rejects negative indices.
+        self.masm
+            .branch32_memory(Condition::BelowOrEqual, &capacity, index, missing);
+        let address = M::address_with_extended_index32(output, index, Scale::Eight, 0);
+        self.masm.load64(output, &address);
+    }
+
+    /// A `LoadElementChecked` node.
+    pub(super) fn emit_load_element_checked(&mut self, node: NodeId) {
+        let exit = self.exit_site(node);
+        let length = Address::new(
+            self.input(node, 0),
+            self.runtime.layout.object_indexed_array_like_size as i32,
+        );
+        self.masm
+            .branch32_memory(Condition::BelowOrEqual, &length, self.input(node, 1), exit);
+        self.load_ordinary_element(node, exit);
+    }
+
+    /// A `LoadElementOrEmpty` node.
+    pub(super) fn emit_load_element_or_empty(&mut self, node: NodeId) {
+        let (missing, done) = (self.masm.new_label(), self.masm.new_label());
+        self.load_ordinary_element(node, missing);
+        self.masm.bind(done);
+        self.deferred_missing_elements.push((node, missing, done));
+    }
+
+    /// A load without storage or outside the capacity returns the same empty value as a hole.
+    pub(super) fn emit_deferred_missing_elements(&mut self) {
+        for (node, missing, done) in self.deferred_missing_elements.take() {
+            self.annotate(super::CodeAnnotation::Deferred(node));
+            self.masm.bind(missing);
+            self.masm.move_imm64(self.output(node), value::EMPTY);
+            self.masm.jump(done);
         }
     }
 

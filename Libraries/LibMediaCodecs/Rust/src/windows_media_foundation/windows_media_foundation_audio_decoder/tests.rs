@@ -26,6 +26,11 @@ fn decodes_aac_lc() {
 }
 
 #[test]
+fn aac_output_stops_at_the_mp4_edit_end() {
+    with_decoder(platform_aac_decoding::aac_output_stops_at_the_mp4_edit_end);
+}
+
+#[test]
 fn discarded_output_is_dropped() {
     with_decoder(platform_aac_decoding::discarded_output_is_dropped);
 }
@@ -58,4 +63,9 @@ fn aac_without_a_configuration_is_left_to_another_decoder() {
 #[test]
 fn input_after_the_end_of_stream_is_rejected_until_flushed() {
     with_decoder(platform_aac_decoding::input_after_the_end_of_stream_is_rejected_until_flushed);
+}
+
+#[test]
+fn delayed_output_is_trimmed_before_overlapping_input() {
+    with_decoder(platform_aac_decoding::delayed_output_is_trimmed_before_overlapping_input);
 }

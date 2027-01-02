@@ -47,6 +47,7 @@
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI/ExtensionsUI.h>
+#include <LibWebView/WorkerAgentManager.h>
 #include <RustFFI.h>
 
 namespace WebView::ExtensionTabs {
@@ -1009,6 +1010,12 @@ static void report_window_for_testing(ViewImplementation& view, StringView repor
     }
     if (auto handle_discards = object.get_bool("handleDiscards"sv); handle_discards.has_value())
         test_uis().ensure(view.view_id()).handles_discards = *handle_discards;
+    if (object.get_bool("ignoreTabActivations"sv).value_or(false)) {
+        for (auto const& view_id : report.view_ids) {
+            if (auto tab = ViewImplementation::find_view_by_id(view_id.value_or(0)); tab.has_value() && view_id != view.view_id())
+                tab->on_activate_tab = [] { };
+        }
+    }
     // A test that exercises real background activity can also model the visibility changes from the UI.
     if (object.get_bool("updateVisibility"sv).value_or(false)) {
         for (size_t i = 0; i < report.view_ids.size(); ++i) {
@@ -1280,7 +1287,7 @@ void view_did_change(ViewImplementation const& view)
 struct AwaitedTab {
     WeakPtr<ViewImplementation> view;
     bool needs_activation { false };
-    Function<void(ViewImplementation const&)> callback;
+    Function<void(Optional<ViewImplementation const&>)> callback;
 };
 
 static Vector<AwaitedTab>& awaited_tabs()
@@ -1344,8 +1351,11 @@ static void settle_awaited_tabs(Optional<u64> closing_view_id)
             continue;
         }
         auto finished = tabs.take(i);
-        if (finished.view)
+        // NB: A closing view is being destroyed already, so a call hears that its tab is gone.
+        if (finished.view && finished.view->view_id() != closing_view_id)
             finished.callback(*finished.view);
+        else
+            finished.callback({});
     }
 
     auto& waiters = placement_waiters();
@@ -1409,7 +1419,7 @@ bool when_placed(WebContentPage& page, ReadonlySpan<u64> tab_ids, Function<void(
     return true;
 }
 
-static void when_ready(ViewImplementation& view, bool needs_activation, Function<void(ViewImplementation const&)> callback)
+static void when_ready(ViewImplementation& view, bool needs_activation, Function<void(Optional<ViewImplementation const&>)> callback)
 {
     if (is_ready(view, needs_activation)) {
         callback(view);
@@ -1425,8 +1435,8 @@ void when_tab_placed(u64 tab_id, Function<void(ViewImplementation const*)> callb
         callback(nullptr);
         return;
     }
-    when_ready(*view, false, [callback = move(callback)](ViewImplementation const& view) {
-        callback(placement_of(view).has_value() ? &view : nullptr);
+    when_ready(*view, false, [callback = move(callback)](Optional<ViewImplementation const&> view) {
+        callback(view.ptr());
     });
 }
 
@@ -1640,6 +1650,8 @@ Optional<u64> tab_of_request(int client_id, Optional<u64> page_id)
         return IterationDecision::Break;
     });
     if (!client_is_of_a_process) {
+        if (auto const* document = WorkerAgentManager::the().owner_document_of_request_server_client(client_id))
+            return document->host() && document->host()->is_open() ? tab_of_page(*document->host()) : Optional<u64> {};
         Application::request_server_manager().for_each_instance([&](RequestServerInstance& instance) {
             if (!instance.has_navigation_client(client_id))
                 return IterationDecision::Continue;
@@ -1888,7 +1900,12 @@ struct PendingCall : public RefCounted<PendingCall> {
         if (auto json = tab_json(extension, view); json.has_value())
             respond({}, json.release_value());
         else
-            respond(MUST(String::formatted("Invalid tab ID: {}", view.view_id())));
+            answer_that_tab_is_gone(view.view_id());
+    }
+
+    void answer_that_tab_is_gone(u64 tab_id) const
+    {
+        respond(MUST(String::formatted("Invalid tab ID: {}", tab_id)));
     }
 
     // Answers with the window, as windows.get() describes it, with its tabs if `populate`.
@@ -2257,7 +2274,7 @@ static void handle_request(WebContentPage& page, Extension const& extension, Can
         return &view.value();
     };
     auto prepare_for_navigation = [&](ViewImplementation& view) {
-        if (view.ensure_page_for_discarded_tab())
+        if (view.ensure_page_to_load_in())
             return true;
         reject("Could not restore the discarded tab"_string);
         return false;
@@ -2306,14 +2323,18 @@ static void handle_request(WebContentPage& page, Extension const& extension, Can
         } else if (!restored_history) {
             view->load_from_browser_ui(action.url.value_or(Application::settings().new_tab_page_url()));
         }
-        when_ready(*view, action.active == true, [call, opens_window = action.opens_window, window_key = action.window_key, pinned = action.pinned.value_or(false), moves = move(action.moves)](ViewImplementation const& view) {
-            auto placement = placement_of(view);
+        when_ready(*view, action.active == true, [call, view_id = view->view_id(), opens_window = action.opens_window, window_key = action.window_key, pinned = action.pinned.value_or(false), moves = move(action.moves)](Optional<ViewImplementation const&> view) {
+            if (!view.has_value()) {
+                call->answer_that_tab_is_gone(view_id);
+                return;
+            }
+            auto placement = placement_of(*view);
             if (opens_window && placement.has_value())
                 call->answer_with_window(placement->window_id, true);
             else if (window_key != 0)
-                place_created_tab(call, view.view_id(), window_key, pinned, moves.is_empty() ? Optional<u32> {} : moves.first().index);
+                place_created_tab(call, view_id, window_key, pinned, moves.is_empty() ? Optional<u32> {} : moves.first().index);
             else
-                call->answer_with_tab(view);
+                call->answer_with_tab(*view);
         });
         return;
     }
@@ -2414,8 +2435,11 @@ static void handle_request(WebContentPage& page, Extension const& extension, Can
         // NB: The tab is one of those that the request was given, so extensions know where it is.
         if (!placement_of(*view)->active && view->on_activate_tab)
             view->on_activate_tab();
-        when_ready(*view, true, [call](ViewImplementation const& view) {
-            call->answer_with_tab(view);
+        when_ready(*view, true, [call, tab_id = action.tab_id](Optional<ViewImplementation const&> view) {
+            if (view.has_value())
+                call->answer_with_tab(*view);
+            else
+                call->answer_that_tab_is_gone(tab_id);
         });
         return;
     }

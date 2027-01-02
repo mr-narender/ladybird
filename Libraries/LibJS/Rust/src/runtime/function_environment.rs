@@ -5,6 +5,7 @@
  */
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -13,7 +14,7 @@ use crate::layout::function_object::{FUNCTION_ENVIRONMENT_WORDS, FunctionObject}
 use crate::layout::member::{NullableMember, RecordedCell};
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::completion::ThrowCompletionOr;
+use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::declarative_environment::{
     DECLARATIVE_ENVIRONMENT_METHODS, DeclarativeEnvironment, INLINE_BINDING_CAPACITIES, allocate_environment,
     inline_binding_cell_sizes,
@@ -24,12 +25,16 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "FunctionEnvironment")]
 pub struct FunctionEnvironment {
     base: DeclarativeEnvironment,
-    this_value: RecordedCell<Value>,                 // [[ThisValue]]
+    #[snapshot("[[ThisValue]]")]
+    this_value: RecordedCell<Value>, // [[ThisValue]]
+    #[snapshot("[[FunctionObject]]")]
     function_object: NullableMember<FunctionObject>, // [[FunctionObject]]
     /// [[NewTarget]], which is undefined if null.
+    #[snapshot("[[NewTarget]]")]
     new_target: NullableMember<Object>,
 }
 
@@ -80,6 +85,28 @@ impl FunctionEnvironment {
             &FUNCTION_ENVIRONMENT_CELL_SIZES,
             |environment| &environment.base,
         )
+    }
+
+    /// The environment that `CreateFunctionEnvironment` creates for a function whose closures use its this value.
+    pub fn create_for_running_frame(
+        vm: &Vm,
+        outer_environment: Gc<Environment>,
+        this_value: Value,
+        layout: u32,
+    ) -> Gc<FunctionEnvironment> {
+        let context = vm.running_execution_context_ref();
+        let shape = vm.current_executable().environment_shape(layout);
+        let environment = Self::create(vm, Some(outer_environment), shape);
+        environment.set_function_object(
+            context
+                .function
+                .get()
+                .expect("the code of a function runs in its frame"),
+        );
+        environment.set_this_binding_status(ThisBindingStatus::Uninitialized);
+        environment.set_new_target(context.new_target.get());
+        environment.bind_this_value(vm, this_value).must();
+        environment
     }
 
     pub fn this_binding_status(&self) -> ThisBindingStatus {

@@ -13,6 +13,7 @@
 use super::host_reads::read_arena;
 use super::node_data::{NodeKind, NodeSlotId};
 use super::node_facts::kind_is_text;
+use super::tree_update_marks::MarkedBox;
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::{line_style, visibility};
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
@@ -20,7 +21,7 @@ use crate::css::style::fast_hash::FastMap as HashMap;
 use crate::css::style_value::{BackgroundSizePayload, StyleValueData};
 use crate::dom::bindings::main_thread_and_node;
 use crate::dom::box_description::dom_node_of_row;
-use crate::dom::cssom_view::{forced_read, host_of, layout_node, viewport_and_page_facts, viewport_rect};
+use crate::dom::cssom_view::{forced_read, host_of, layout_node, page_scales, viewport_rect};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeType;
@@ -31,7 +32,7 @@ use crate::painting::host::FfiLayerImageList;
 use crate::painting::layer_image_paint_facts::LayerImagePaintFacts;
 use crate::painting::paint_read::{GeometryRead, PaintRead, PaintSource};
 use crate::painting::replaced_paint_facts::{ReplacedPaintFacts, VideoPaintFacts};
-use crate::painting::style_queries::{comma_items, handle_value, is_abstract_image};
+use crate::painting::style_queries::{comma_items, is_abstract_image};
 use crate::painting::viewport_mapping::resolved_viewport_mapping;
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::{MainThread, OnMainThread};
@@ -136,7 +137,7 @@ fn is_contentful_image(facts: Option<LayerImagePaintFacts>) -> bool {
 
 /// Whether the used background-size of the background layer `layer_index` has a zero width or height.
 fn background_size_is_empty(style: ComputedValuesView<'_>, layer_index: usize) -> bool {
-    let Some(background_size) = handle_value(&style.background().background_size) else {
+    let Some(background_size) = style.background().background_size.optional_data() else {
         return false;
     };
     let items = comma_items(background_size);
@@ -229,8 +230,11 @@ fn contentful(
 
     // - target has a background-image which is a contentful image, and its used background-size has non-zero width
     //   and height values.
-    let background_image_count =
-        handle_value(&style.background().background_image).map_or(0, |images| comma_items(images).len());
+    let background_image_count = style
+        .background()
+        .background_image
+        .optional_data()
+        .map_or(0, |images| comma_items(images).len());
     for layer_index in 0..background_image_count {
         let facts = rows.layer_image_paint_facts(row, FfiLayerImageList::Background, layer_index as u32);
         if is_contentful_image(facts) && !background_size_is_empty(style, layer_index) {
@@ -259,7 +263,10 @@ fn paints_non_default_content(kind: NodeKind, style: ComputedValuesView<'_>) -> 
     if kind == NodeKind::NavigableContainerViewport || style.background_color() >> 24 != 0 {
         return true;
     }
-    if handle_value(&style.background().background_image)
+    if style
+        .background()
+        .background_image
+        .optional_data()
         .is_some_and(|images| comma_items(images).iter().any(|image| is_abstract_image(image)))
     {
         return true;
@@ -612,13 +619,45 @@ fn element_which_determines_the_containing_block_of(
     None
 }
 
+/// Which box of an element shows an image. The default is its own box, as the image of the element or as a background.
+#[derive(Clone, Copy, Default)]
+pub struct BoxShowingImage {
+    /// The kind of pseudo-element of the element that the box is of, or 0 for the element itself.
+    pub generated_for: u8,
+    /// The row of the image, where that is generated content. Next to other content, it has a box of its own in that of
+    /// the pseudo-element.
+    pub(crate) generated_image_row: Option<NodeSlotId>,
+}
+
+/// An element that shows an image, and which of its boxes does.
+#[derive(Clone, Copy)]
+pub struct ImageElement<'a> {
+    pub element: &'a NodeCell,
+    pub shown_by: BoxShowingImage,
+}
+
+/// The row of the box that shows the image of `element`, or of its kind of pseudo-element `generated_for`.
+fn image_row(
+    main_thread: &MainThread<'_>,
+    host: &DocumentHost,
+    element: NodeRef,
+    generated_for: u8,
+) -> Option<NodeSlotId> {
+    if generated_for == 0 {
+        return layout_node(main_thread, host, element);
+    }
+    let style_node = element.style_node_id()?;
+    host.row_identities(forced_read())
+        .bound_pseudo_element_row(style_node, generated_for)
+}
+
 /// Answers which of `images` and of the text nodes of `document` that were not painted yet have paintable boxes, and,
 /// where `painted_content` does not have both already, what the document paints. `takes_noted_text` says whether its
 /// layout may have noted text rows since the last frame.
 pub fn paint_timing_frame(
     cx: impl OnMainThread,
     document: &NodeCell,
-    images: &[&NodeCell],
+    images: &[ImageElement<'_>],
     takes_noted_text: bool,
     painted_content: PaintedContent,
 ) -> PaintedFrame {
@@ -640,8 +679,22 @@ pub fn paint_timing_frame(
     //     element is paintable.
     let image_rows: Vec<Option<usize>> = images
         .iter()
-        .map(|&element| {
-            let row = layout_node(&main_thread, host, crate::dom::bindings::node(cx, element))?;
+        .map(|image| {
+            let element = crate::dom::bindings::node(cx, image.element);
+            let generated_for = image.shown_by.generated_for;
+            let row = image_row(&main_thread, host, element, generated_for)?;
+            // NB: An image that loaded beside the frame is not in its layout, where its box can be empty. A later frame
+            //     paints it.
+            let element_box = match element.style_node_id() {
+                Some(generator) if generated_for != 0 => MarkedBox::PseudoElement {
+                    generator,
+                    generated_for,
+                },
+                style_node => MarkedBox::Node(style_node),
+            };
+            if host.sets_aside_layout_of(image.shown_by.generated_image_row.unwrap_or(row), element_box) {
+                return None;
+            }
             rows.push(PaintTimingRow::new(row, 0));
             Some(rows.len() - 1)
         })
@@ -706,7 +759,7 @@ pub fn paint_timing_frame(
         read,
         document,
         scroll_offset,
-        viewport_and_page_facts(document).device_pixels_per_css_pixel as f32,
+        page_scales(document).device_pixels_per_css_pixel as f32,
         &mut rows,
         &mut frame.painted_content,
     );
@@ -768,21 +821,29 @@ pub fn paint_timing_frame(
     frame
 }
 
-/// The bounding client rect of the element `element`, as of layout that is up to date, and the content box of its box
-/// within it, or the bounding client rect where its box was not laid out.
-pub fn bounding_client_rect_and_content_box(cx: impl OnMainThread, element: &NodeCell) -> (CssPixelRect, CssPixelRect) {
-    let (main_thread, element) = main_thread_and_node(cx, element);
+/// The bounding client rect of the box that shows the image of `image`, as of layout that is up to date, and the content
+/// box within it, or the bounding client rect where its box was not laid out.
+pub fn bounding_client_rect_and_content_box(
+    cx: impl OnMainThread,
+    image: ImageElement<'_>,
+) -> (CssPixelRect, CssPixelRect) {
+    let (main_thread, element) = main_thread_and_node(cx, image.element);
     let document = element.document();
     let Some(host) = host_of(&main_thread, element).filter(|_| node_navigable(document).is_some()) else {
         return Default::default();
     };
-    let Some(slot) = layout_node(&main_thread, host, element) else {
+    let Some(slot) = image_row(&main_thread, host, element, image.shown_by.generated_for) else {
         return Default::default();
     };
     let read = host.begun_read_of_script_call(forced_read());
-    let device_pixels_per_css_pixel = viewport_and_page_facts(document).device_pixels_per_css_pixel;
+    let device_pixels_per_css_pixel = page_scales(document).device_pixels_per_css_pixel;
     let mapping = resolved_viewport_mapping(&main_thread, host, read, device_pixels_per_css_pixel as f32);
     host.read_rows(read, false, |rows| {
+        let slot = image
+            .shown_by
+            .generated_image_row
+            .filter(|&row| rows.node_kind_if_live(row) == Some(NodeKind::ImageBox))
+            .unwrap_or(slot);
         let principal_box = crate::dom::cssom_view::principal_box(rows, slot);
         let border_box = crate::painting::client_rects::bounding_client_rect(rows, principal_box, &mapping.mapping());
         if !rows.paintable_row_is_populated(slot) {

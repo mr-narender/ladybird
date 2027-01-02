@@ -355,7 +355,11 @@ impl Op<'_> {
                 ..P::PURE
             }),
             Op::IsCallable => OpInfo::pure(I::TAGGED).never_empty(),
-            Op::ToBoolean => OpInfo::pure(I::TAGGED).with_properties(P::CALL),
+            Op::TryAwait => OpInfo::pure(I::TAGGED).with_properties(P {
+                reads: Locations::ALL,
+                writes: Locations::ALL,
+                ..P::CALL
+            }),
             Op::PrimitiveToString => OpInfo::pure(I::TAGGED).with_properties(P::ALLOCATING_CALL),
             Op::CallIntrinsic { intrinsic } => OpInfo::helper_call(*intrinsic),
             // NB: The helper asks whether @@species is unchanged. The first
@@ -419,11 +423,10 @@ impl Op<'_> {
             Op::CheckArray => OpInfo::check(ExitKind::BadType, I::OBJECT),
             // NB: The class of an object never changes.
             Op::CheckDate => OpInfo::check(ExitKind::BadType, I::TAGGED),
-            // NB: Any code may revoke the proxy.
-            Op::LoadProxyHandler => OpInfo::pure(I::POINTER)
-                .with_properties(P::reading(Locations::ALL))
+            // NB: Only a call into the runtime can revoke a proxy.
+            Op::LoadProxyHandler | Op::LoadProxyTarget => OpInfo::pure(I::POINTER)
+                .with_properties(P::reading(Locations::RUNTIME_FIELDS))
                 .exiting(ExitKind::UnexpectedValue),
-            Op::LoadProxyTarget => OpInfo::pure(I::POINTER),
             Op::LoadDateValue => OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::DATES)),
             Op::CheckPropertyAbsenceCacheable => OpInfo::check(ExitKind::BadShape, I::TAGGED),
             Op::CheckNonNegativeInt32 => OpInfo::check(ExitKind::Overflow, I::INT32),
@@ -440,8 +443,18 @@ impl Op<'_> {
             Op::TypedArrayDataAddress => OpInfo::pure(I::POINTER),
             Op::CheckTypedArrayStorage => OpInfo::check(ExitKind::OutOfBounds, I::POINTER),
             Op::CheckLoopLimit => OpInfo::pure(I::INT32_2).exiting(ExitKind::Hoisted),
+            Op::CheckSliceLimit => OpInfo::pure(I::INT32_2).exiting(ExitKind::SliceBounds),
             Op::CheckBounds => OpInfo::check(ExitKind::OutOfBounds, I::INT32_2),
             Op::CheckBothBounds => OpInfo::check(ExitKind::OutOfBounds, I::INT32_3),
+            Op::CheckTypedArrayBounds => {
+                OpInfo::check(ExitKind::OutOfBounds, I::Exactly(&[Repr::Int32, Repr::Pointer]))
+                    .with_properties(P::reading(Locations::TYPED_ARRAY_STORAGE))
+            }
+            Op::LoadElementChecked => OpInfo::pure(I::POINTER_INT32)
+                .with_properties(P::reading(Locations::ELEMENTS.union(Locations::ELEMENT_COUNTS)))
+                .exiting(ExitKind::OutOfBounds),
+            Op::LoadElementOrEmpty => OpInfo::pure(I::POINTER_INT32)
+                .with_properties(P::reading(Locations::ELEMENTS.union(Locations::ELEMENT_COUNTS))),
             // NB: Typed array accesses take the address of the typed array last, which keeps it alive.
             Op::LoadElementAt { kind } => {
                 let inputs = match kind {
@@ -525,6 +538,12 @@ impl Op<'_> {
                     ..P::PURE
                 })
                 .never_empty(),
+            Op::AllocateFunctionEnvironment { .. } => OpInfo::pure(I::TAGGED_2)
+                .with_properties(P {
+                    allocates: true,
+                    ..P::PURE
+                })
+                .never_empty(),
             Op::SliceArguments => OpInfo::pure(I::TAGGED)
                 .with_properties(P {
                     is_call: true,
@@ -581,7 +600,7 @@ impl Op<'_> {
                 .with_properties(if descriptor.field.immutable {
                     P::PURE
                 } else {
-                    P::reading(Locations::HOST_FIELDS)
+                    P::reading(Locations::RUNTIME_FIELDS)
                 })
                 .exiting(ExitKind::SlowPath)
                 .never_empty(),
@@ -616,7 +635,7 @@ impl Op<'_> {
             }
             Op::Jump { .. } | Op::Unreachable => OpInfo::control(I::NONE),
             Op::Branch { condition, .. } => OpInfo::control(I::Exactly(condition.input_reprs())),
-            Op::BranchTruthy { .. } | Op::Return => OpInfo::control(I::TAGGED),
+            Op::Return => OpInfo::control(I::TAGGED),
             Op::BranchOnPc { .. } | Op::Int32Switch { .. } => OpInfo::control(I::INT32),
             Op::ShapeSwitch { .. } => OpInfo::control(I::OBJECT)
                 .with_properties(P::reading(Locations::SHAPES))
@@ -770,11 +789,11 @@ impl Op<'_> {
             //     prototypes there are, and whether they have indexed properties.
             Op::ProbeDirectIndexedGetter { reads_past_end } => {
                 let reads = if *reads_past_end {
-                    Locations::HOST_FIELDS
+                    Locations::RUNTIME_FIELDS
                         .union(Locations::SHAPES)
                         .union(Locations::ELEMENT_COUNTS)
                 } else {
-                    Locations::HOST_FIELDS
+                    Locations::RUNTIME_FIELDS
                 };
                 OpInfo::pure(I::Exactly(&[Repr::Tagged, Repr::Int32])).with_properties(P::reading(reads))
             }
@@ -874,7 +893,7 @@ impl Op<'_> {
 /// objects where it reads them for direct getters among `native_getters`.
 fn probe_reads(native_getters: &[(CellId, Option<&DirectGetter>)]) -> Locations {
     if native_getters.iter().any(|(_, descriptor)| descriptor.is_some()) {
-        Locations::NAMED.union(Locations::HOST_FIELDS)
+        Locations::NAMED.union(Locations::RUNTIME_FIELDS)
     } else {
         Locations::NAMED
     }
@@ -885,7 +904,8 @@ impl BranchCondition {
     pub fn input_reprs(self) -> &'static [Repr] {
         match self {
             BranchCondition::Bool => &[Repr::Bool],
-            BranchCondition::Nullish
+            BranchCondition::Truthy
+            | BranchCondition::Nullish
             | BranchCondition::Undefined
             | BranchCondition::Object
             | BranchCondition::NonNegativeInt32

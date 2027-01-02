@@ -80,6 +80,7 @@ use crate::dom::attributes::reserve_attributes;
 use crate::dom::attributes::synchronize_attribute;
 use crate::dom::attributes::{append_initial_attributes, drop_shared_element_data, shared_element_data};
 use crate::dom::character_data::replace_data;
+use crate::dom::document::parser_is_no_longer_before_body;
 use crate::dom::element_core::ELEMENT_STATE_OPEN_IN_PARSER;
 use crate::dom::element_factory::ElementRegistry;
 use crate::dom::element_factory::create_an_element;
@@ -156,24 +157,35 @@ use crate::main_thread_cell::CellHeader;
 use crate::main_thread_cell::MainThreadAllocator;
 use crate::namespace;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
+use crate::stage::script_calls;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
 /// https://html.spec.whatwg.org/multipage/parsing.html#parser-scripting-mode
-/// NB: Laid out as C++'s ParserScriptingMode.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code, reason = "C++ passes them")]
 pub enum ParserScriptingMode {
+    /// Scripts are processed when inserted, respecting async and defer attributes and blocking the parser when
+    /// encountering a classic script.
     Normal,
+    /// Scripts are disabled, and the noscript element can represent fallback content.
     Disabled,
+    /// Scripts are enabled, however they are marked as already started, essentially preventing them from executing.
+    /// This is the default mode of the HTML fragment parsing algorithm.
     Inert,
+    /// Scripts are executed as soon as they are inserted into the document as part of a the HTML fragment parsing
+    /// algorithm, ignoring async and defer attributes. This mode is used by createContextualFragment().
     Fragment,
 }
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     /// Records `source`, the raw word of a live string, as the source of `document`.
     fn web_html_parser_set_document_source(document: &NodeCell, source: usize);
+}
+
+script_calls! {
+    fn web_dom_document_create_for_fragment_parsing(associated_document: &NodeCell) -> NonNull<NodeCell>;
 }
 
 /// What the functions of DOCUMENT_TREE_HOST know of the run of tree construction that calls them.
@@ -182,7 +194,7 @@ unsafe extern "C" {
 /// read the DOM, and one that takes it by `&mut` holds no read handle from before the call.
 struct ParserRun<'a> {
     parser: &'a HtmlParser,
-    main_thread: MainThread<'static>,
+    main_thread: MayRunScript<'a>,
 }
 
 impl ParserRun<'_> {
@@ -200,7 +212,7 @@ impl ParserRun<'_> {
     }
 
     #[inline(always)]
-    fn of_mut<'b>(host: &'b mut HostParser<'_>) -> (&'b HtmlParser, &'b mut MainThread<'static>) {
+    fn of_mut<'b>(host: &'b mut HostParser<'_>) -> (&'b HtmlParser, &'b mut MayRunScript<'b>) {
         // SAFETY: As for of(), and `host` is borrowed exclusively for the result. Nothing can store a parser that lives
         //         shorter in the run, as the result has no reference to where the run keeps it.
         let run = unsafe { host.context().cast::<ParserRun<'b>>().as_mut() };
@@ -406,7 +418,9 @@ fn create_an_element_for_the_token(host: &mut HostParser<'_>, token: ElementForT
         }
 
         // 3. If the JavaScript execution context stack is empty, then perform a microtask checkpoint.
-        (microtask_hooks(main_thread).perform_a_checkpoint_if_no_script_runs)();
+        (microtask_hooks(main_thread)
+            .perform_a_checkpoint_if_no_script_runs
+            .get(main_thread))();
 
         // 4. Push a new element queue onto document's relevant agent's custom element reactions stack.
         // NB: The relevant agent of every node is the agent of the main thread.
@@ -624,7 +638,7 @@ fn create_an_element_for_the_token(host: &mut HostParser<'_>, token: ElementForT
 /// Inserts `node`, which the parser has just created or moves, into `parent` before `child`.
 /// https://dom.spec.whatwg.org/#concept-node-insert
 pub(crate) fn insert_node_for_parser(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     parent: NodeRef,
     node: NodeRef,
     child: Option<NodeRef>,
@@ -970,7 +984,7 @@ fn set_document_quirks_mode(host: &mut HostParser<'_>, mode: QuirksMode) {
     //               rules the process has not compiled yet, so the first style update does not wait on it.
     // NB: A document nothing renders, as DOMParser makes, never styles anything.
     if node_navigable(document).is_some() {
-        record_non_author_sheets(document);
+        record_non_author_sheets(main_thread, document);
         host_of(document).stream_writes_now();
     }
 }
@@ -1112,7 +1126,7 @@ fn handle_element_popped(host: &mut HostParser<'_>, element: TreeNode) {
     // must honor user preferences for automatic text track selection, populate the list of pending text tracks, and set
     // the element's blocked-on-parser flag to false.
     if node.class_id().is_a(NodeClassId::HTMLMediaElement) {
-        (media_data::ops().popped_off_parser_stack)(node.cell());
+        (media_data::ops().popped_off_parser_stack.get(main_thread))(node.cell());
     }
 }
 
@@ -1456,7 +1470,7 @@ impl HtmlParser {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#start-the-speculative-html-parser
-    fn start_the_speculative_html_parser(&self) {
+    fn start_the_speculative_html_parser(&self, main_thread: &mut MayRunScript<'_>) {
         // 1. Optionally, return.
         // NOTE: We do not opt out.
 
@@ -1487,9 +1501,7 @@ impl HtmlParser {
         self.has_active_speculative_html_parser.set(true);
 
         // 6. In parallel, run speculativeParser until it is stopped or until it reaches the end of its input stream.
-        // SAFETY: This is called on the main thread, from an entry point of this module.
-        let mut main_thread = unsafe { main_thread() };
-        speculative_parser.run(&mut main_thread, self.document(), || {
+        speculative_parser.run(main_thread, self.document(), || {
             self.has_active_speculative_html_parser.get()
         });
         self.speculative_html_parser.set(Some(speculative_parser));
@@ -1499,7 +1511,7 @@ impl HtmlParser {
     /// script still blocks this parser.
     /// NB: In the spec, the speculative HTML parser runs in parallel for as long as the parser is blocked, so it sees such
     ///     input as it arrives.
-    pub(crate) fn continue_the_speculative_html_parser(&self) {
+    pub(crate) fn continue_the_speculative_html_parser(&self, main_thread: &mut MayRunScript<'_>) {
         // NB: While a script runs, whatever ran it starts the speculative HTML parser if the parser stays blocked.
         if !self.parser_pause_flag.get()
             || !self.has_active_speculative_html_parser.get()
@@ -1509,7 +1521,7 @@ impl HtmlParser {
         {
             return;
         }
-        self.start_the_speculative_html_parser();
+        self.start_the_speculative_html_parser(main_thread);
     }
 
     /// https://html.spec.whatwg.org/multipage/parsing.html#stop-the-speculative-html-parser
@@ -1537,6 +1549,11 @@ impl HtmlParser {
     /// https://html.spec.whatwg.org/multipage/parsing.html#stop-parsing
     pub(crate) fn is_stopped(&self) -> bool {
         self.stop_parsing.get()
+    }
+
+    /// Whether the parser has yet to get past the head element.
+    pub(crate) fn is_before_body(&self) -> bool {
+        self.with_tree_construction(|tree_construction| tree_construction.is_before_body())
     }
 
     /// https://html.spec.whatwg.org/multipage/parsing.html#parser-pause-flag
@@ -1593,30 +1610,25 @@ impl HtmlParser {
             .is_some_and(|owner| owner.change_the_encoding_on_the_fly(new_encoding))
     }
 
-    /// # Safety
-    ///
-    /// The call must be made on the main thread, while no code holds a read handle to the DOM.
-    unsafe fn new_run(&self) -> ParserRun<'_> {
+    fn new_run<'a>(&'a self, main_thread: &'a mut MayRunScript<'_>) -> ParserRun<'a> {
         ParserRun {
             parser: self,
-            // SAFETY: Guaranteed by the caller.
-            main_thread: unsafe { main_thread() },
+            main_thread: main_thread.reborrow(),
         }
     }
 
-    pub(crate) fn pop_all_open_elements(&self) {
-        // SAFETY: The parser runs on the main thread.
-        let mut run = unsafe { self.new_run() };
+    pub(crate) fn pop_all_open_elements(&self, main_thread: &mut MayRunScript<'_>) {
+        let mut run = self.new_run(main_thread);
         // SAFETY: The state is live, and its nodes are for the tree host.
         unsafe {
             TreeConstruction::pop_all_open_elements(self.tree_construction(), &DOCUMENT_TREE_HOST, run.host_parser());
         }
     }
 
-    pub(crate) fn run(&self, mut stop_at_insertion_point: bool) {
+    pub(crate) fn run(&self, main_thread: &mut MayRunScript<'_>, mut stop_at_insertion_point: bool) {
         self.stop_parsing.set(false);
-        // SAFETY: The parser runs on the main thread.
-        let mut run = unsafe { self.new_run() };
+        let was_before_body = self.is_before_body();
+        let mut run = self.new_run(main_thread);
 
         // NB: document.close() leaves the explicit "EOF" character to us when a script that we are executing has
         //     paused the parser. Once such a script is done, the outermost invocation tokenizes up to that character
@@ -1680,8 +1692,15 @@ impl HtmlParser {
 
         self.with_tokenizer(HtmlTokenizer::parser_did_run);
 
+        if was_before_body
+            && !self.is_before_body()
+            && self.document().document_core().parser() == Some(NonNull::from(self))
+        {
+            parser_is_no_longer_before_body(&mut run.main_thread, self.document());
+        }
+
         if finish_script_created_parser && !self.parser_pause_flag.get() {
-            self.invoke_post_parse_action();
+            self.invoke_post_parse_action(&mut run.main_thread);
         }
 
         if self.document().document_core().parser() == Some(NonNull::from(self)) {
@@ -1689,22 +1708,22 @@ impl HtmlParser {
         }
     }
 
-    pub(crate) fn run_until_completion(&self, stop_at_insertion_point: bool) {
+    pub(crate) fn run_until_completion(&self, main_thread: &mut MayRunScript<'_>, stop_at_insertion_point: bool) {
         self.run_the_end_when_parsing_stops.set(true);
-        self.run(stop_at_insertion_point);
+        self.run(main_thread, stop_at_insertion_point);
         if !self.parser_pause_flag.get() {
-            self.invoke_post_parse_action();
+            self.invoke_post_parse_action(main_thread);
         }
     }
 
     /// Records the input the parser was created with as the source of its document, and runs the parser on it, then the
     /// post-parse action unless the parser paused.
-    pub(crate) fn run_and_record_source(&self) {
+    pub(crate) fn run_and_record_source(&self, main_thread: &mut MayRunScript<'_>) {
         set_document_source(self.document(), &self.source);
-        self.run_until_completion(false);
+        self.run_until_completion(main_thread, false);
     }
 
-    fn invoke_post_parse_action(&self) {
+    fn invoke_post_parse_action(&self, main_thread: &mut MayRunScript<'_>) {
         // AD-HOC: A resume from a parser-blocking script also lands here, with the input byte stream still open when
         //         more bytes are on the way. The input retained for a late encoding declaration is only safe to drop
         //         once it closes.
@@ -1716,7 +1735,7 @@ impl HtmlParser {
         }
         if self.run_the_end_when_parsing_stops.replace(false) {
             // NB: Runs script.
-            the_end::run_the_end(self.document().cell(), self);
+            the_end::run_the_end(main_thread, self.document().cell(), self);
         }
     }
 
@@ -1743,11 +1762,13 @@ impl HtmlParser {
     // -> An end tag whose tag name is "script"
     // NB: The steps after the tree builder popped the script element off the stack of open elements and switched the
     //     insertion mode back. Returns whether the parser is paused.
-    fn process_script_end_tag(&self, main_thread: &mut MainThread<'_>, script: NodeRef) -> bool {
+    fn process_script_end_tag(&self, main_thread: &mut MayRunScript<'_>, script: NodeRef) -> bool {
         // If the active speculative HTML parser is null and the JavaScript execution context stack is empty, then
         // perform a microtask checkpoint.
         // NB: The active speculative HTML parser is null here; start/stop are paired around the pause below.
-        (microtask_hooks(main_thread).perform_a_checkpoint_if_no_script_runs)();
+        (microtask_hooks(main_thread)
+            .perform_a_checkpoint_if_no_script_runs
+            .get(main_thread))();
 
         // Let the old insertion point have the same value as the current insertion point.
         self.with_tokenizer(HtmlTokenizer::store_insertion_point);
@@ -1797,7 +1818,7 @@ impl HtmlParser {
             //     when the script is ready.
 
             // 3. Start the speculative HTML parser for this instance of the HTML parser.
-            self.start_the_speculative_html_parser();
+            self.start_the_speculative_html_parser(main_thread);
 
             self.parser_pause_flag.set(true);
             self.schedule_resume_check();
@@ -1810,7 +1831,7 @@ impl HtmlParser {
     // -> An end tag whose tag name is "script", if the current node is an SVG script element
     // NB: The steps after the tree builder popped the script element off the stack of open elements. Returns whether
     //     the parser is paused.
-    fn process_svg_script_end_tag(&self, main_thread: &mut MainThread<'_>, script: NodeRef) -> bool {
+    fn process_svg_script_end_tag(&self, main_thread: &mut MayRunScript<'_>, script: NodeRef) -> bool {
         // Let the old insertion point have the same value as the current insertion point.
         self.with_tokenizer(HtmlTokenizer::store_insertion_point);
 
@@ -1851,7 +1872,7 @@ impl HtmlParser {
         if self.has_pending_parsing_blocking_script() {
             // AD-HOC: Start the speculative HTML parser while the script blocks the parser, as for an HTML script.
             if self.script_nesting_level.get() == 0 {
-                self.start_the_speculative_html_parser();
+                self.start_the_speculative_html_parser(main_thread);
             }
             self.parser_pause_flag.set(true);
             self.schedule_resume_check();
@@ -1871,22 +1892,32 @@ impl HtmlParser {
         let parser = unsafe { ForeignCellRoot::new(NonNull::from(self).cast()) };
         CoreEventLoop::current().deferred_invoke_local(move || {
             // SAFETY: The root was made from the parser, and keeps it alive.
-            unsafe { parser.cell().cast::<Self>().as_ref() }.run_resume_check();
+            let parser = unsafe { parser.cell().cast::<Self>().as_ref() };
+            // SAFETY: The event loop runs the invocation, while no code holds a read handle to the DOM.
+            unsafe { parser.run_deferred_resume_check() };
         });
     }
 
-    fn run_resume_check(&self) {
+    /// # Safety
+    ///
+    /// Only the event loop can call this.
+    unsafe fn run_deferred_resume_check(&self) {
+        // SAFETY: Guaranteed by the caller.
+        self.run_resume_check(&mut unsafe { may_run_script() });
+    }
+
+    fn run_resume_check(&self, main_thread: &mut MayRunScript<'_>) {
         self.resume_check_pending.set(false);
-        // SAFETY: The parser runs on the main thread.
-        let mut main_thread = unsafe { main_thread() };
-        (microtask_hooks(&mut main_thread).perform_a_checkpoint_outside_of_script)();
-        self.resume_after_parser_blocking_script();
+        (microtask_hooks(main_thread)
+            .perform_a_checkpoint_outside_of_script
+            .get(main_thread))();
+        self.resume_after_parser_blocking_script(main_thread);
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-incdata
     // NB: Async equivalent of "spin the event loop until ... ready to be parser-executed" from the per-iteration block
     //     of the "text" insertion mode (steps 4-13). Driven by schedule_resume_check().
-    fn resume_after_parser_blocking_script(&self) {
+    fn resume_after_parser_blocking_script(&self, main_thread: &mut MayRunScript<'_>) {
         if !self.parser_pause_flag.get() {
             return;
         }
@@ -1918,11 +1949,9 @@ impl HtmlParser {
         let Some(pending_script) = self.pending_parsing_blocking_script() else {
             return;
         };
-        // SAFETY: The parser runs on the main thread.
-        let mut main_thread = unsafe { main_thread() };
         let document = self.document();
         if script::has_a_style_sheet_that_is_blocking_scripts(document)
-            || !script::is_ready_to_be_parser_executed(&mut main_thread, pending_script)
+            || !script::is_ready_to_be_parser_executed(main_thread, pending_script)
         {
             return;
         }
@@ -1967,10 +1996,10 @@ impl HtmlParser {
             .expect("the document has a pending parsing-blocking script");
 
         // 2. Set the pending parsing-blocking script to null.
-        script::set_pending_parsing_blocking_script(&mut main_thread, document, None);
+        script::set_pending_parsing_blocking_script(main_thread, document, None);
 
         // 11. Execute the script element the script.
-        script::execute_script(&mut main_thread, script);
+        script::execute_script(main_thread, script);
 
         // 12. Decrement the parser's script nesting level by one.
         self.decrement_script_nesting_level();
@@ -1994,7 +2023,7 @@ impl HtmlParser {
         // NB: The spec's "While the pending parsing-blocking script is not null" iteration is realized by run()
         //     pausing again on the next </script> end tag if the executed script set up a new pending blocking script
         //     (e.g. via document.write).
-        self.run(false);
+        self.run(main_thread, false);
 
         // AD-HOC: The spec converts input bytes as the tokenizer consumes them, so a declaration can still re-encode
         //         anything unconsumed. IncrementalDocumentParser pushes decoded characters instead and withholds bytes
@@ -2004,14 +2033,14 @@ impl HtmlParser {
             && let Some(owner) = self.owner()
         {
             // NB: Runs script.
-            owner.feed_parser();
+            owner.feed_parser(main_thread);
         }
 
         if self.parser_pause_flag.get() {
             return;
         }
 
-        self.invoke_post_parse_action();
+        self.invoke_post_parse_action(main_thread);
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inhead
@@ -2121,16 +2150,16 @@ impl HtmlParser {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#abort-a-parser
-    pub(crate) fn abort(&self, update_readiness: bool) {
+    pub(crate) fn abort(&self, main_thread: &mut MayRunScript<'_>, update_readiness: bool) {
         // 1. Assert: the parser's aborted is false.
         assert!(!self.aborted.get());
 
         // 2. Set the parser's aborted to true.
         self.aborted.set(true);
         if update_readiness {
-            the_end::abort(self.document().cell());
+            the_end::abort(main_thread, self.document().cell());
         } else {
-            script::discard_scripts_waiting_for_parsing(self.document());
+            script::discard_scripts_waiting_for_parsing(main_thread, self.document());
         }
 
         // 3. Throw away any pending content in the input stream, and discard any future content that would have been
@@ -2153,20 +2182,32 @@ impl HtmlParser {
 
         // 7. If updateReadiness is true, then update the current document readiness to "interactive".
         if update_readiness {
-            the_end::update_the_current_document_readiness(self.document().cell(), DocumentReadyState::Interactive);
+            the_end::update_the_current_document_readiness(
+                main_thread,
+                self.document().cell(),
+                DocumentReadyState::Interactive,
+            );
         }
 
         // 8. Repeatedly pop the current node off the stack of open elements until it is empty.
-        self.pop_all_open_elements();
+        self.pop_all_open_elements(main_thread);
 
         // 9. If updateReadiness is true, then update the current document readiness to "complete".
         if update_readiness {
-            the_end::update_the_current_document_readiness(self.document().cell(), DocumentReadyState::Complete);
+            the_end::update_the_current_document_readiness(
+                main_thread,
+                self.document().cell(),
+                DocumentReadyState::Complete,
+            );
         }
 
         // NB: Run Job delays the service worker jobs of a document until it has dispatched DOMContentLoaded, which the
         //     document of an aborted parser does not do.
-        the_end::release_service_worker_jobs(self.document().cell());
+        the_end::release_service_worker_jobs(main_thread, self.document().cell());
+
+        if self.is_before_body() && self.document().document_core().parser() == Some(NonNull::from(self)) {
+            parser_is_no_longer_before_body(main_thread, self.document());
+        }
     }
 }
 
@@ -2387,7 +2428,7 @@ fn begin_fragment(
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#parse-html-from-a-string
 pub(crate) fn parse_html_from_a_string(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     html: &ak::Utf16String,
     configuration: Option<Box<SanitizerConfiguration>>,
@@ -2429,23 +2470,19 @@ pub(crate) fn parse_html_from_a_string(
     }
 
     // 4. Start parser and let it run until it has consumed all the characters just inserted into the input stream.
-    parser.run_and_record_source();
-}
-
-unsafe extern "C" {
-    fn web_dom_document_create_for_fragment_parsing(associated_document: &NodeCell) -> NonNull<NodeCell>;
+    parser.run_and_record_source(main_thread);
 }
 
 /// A new document for the nodes that a parser makes, with the page and the relevant global object of
 /// `associated_document`.
 pub(crate) fn create_document_for_fragment_parsing(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     associated_document: NodeRef,
 ) -> NodeRef {
     // SAFETY: The associated document is live, and C++ gives a live document.
     unsafe {
         NodeRef::from_cell(
-            web_dom_document_create_for_fragment_parsing(associated_document.cell()).as_ref(),
+            web_dom_document_create_for_fragment_parsing(main_thread, associated_document.cell()).as_ref(),
             main_thread,
         )
     }
@@ -2455,7 +2492,7 @@ pub(crate) fn create_document_for_fragment_parsing(
 /// NB: `target` is an Element or a DocumentFragment, and `allow_fast_path` whether the fragment fast path may make the
 ///     nodes.
 pub(crate) fn parse_html_fragment(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     target: NodeRef,
     input: Utf16View<'_>,
     allow_declarative_shadow_roots: bool,
@@ -2490,7 +2527,7 @@ pub(crate) fn parse_html_fragment(
 /// Steps 1 to 21 of parsing HTML fragments. With a sanitizer configuration, the fragment is in a temporary document until
 /// the caller adopts it.
 pub(crate) fn parse_html_fragment_without_adopting(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     target: NodeRef,
     input: Utf16View<'_>,
     allow_declarative_shadow_roots: bool,
@@ -2631,43 +2668,15 @@ pub(crate) fn parse_html_fragment_without_adopting(
     // NB: The input was supplied when creating the parser above.
     // 21. Start the HTML parser and let it run until it has consumed all the characters just inserted into the input
     //     stream.
-    parser.run_until_completion(false);
+    parser.run_until_completion(main_thread, false);
 
     fragment
-}
-
-/// https://html.spec.whatwg.org/multipage/parsing.html#parsing-html-fragments
-///
-/// # Safety
-///
-/// `target` must be live, `input` must name as many live code units as its length says, and the call must be made on
-/// the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_parse_html_fragment(
-    target: EntryNode<'_>,
-    input: RustFfiHtmlUtf16View,
-    allow_declarative_shadow_roots: bool,
-    scripting_mode: ParserScriptingMode,
-    allow_fast_path: bool,
-) -> NonNull<NodeCell> {
-    let (mut main_thread, target) = target.enter();
-    let fragment = parse_html_fragment(
-        &mut main_thread,
-        target,
-        // SAFETY: Guaranteed by the caller.
-        unsafe { utf16_view_from_ffi(input) },
-        allow_declarative_shadow_roots,
-        scripting_mode,
-        allow_fast_path,
-        None,
-    );
-    NonNull::from(fragment.cell())
 }
 
 /// Steps 3 to 6 of the createContextualFragment() method steps, given `node`: the element that is the context of the
 /// fragment.
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-range-createcontextualfragment
-pub(crate) fn context_element_of_contextual_fragment(main_thread: &mut MainThread<'_>, node: NodeRef) -> NodeRef {
+pub(crate) fn context_element_of_contextual_fragment(main_thread: &mut MayRunScript<'_>, node: NodeRef) -> NodeRef {
     // 3. Let element be null.
     // 4. If node implements Element, set element to node.
     // 5. Otherwise, if node implements Text or Comment, set element to node's parent element.
@@ -2695,37 +2704,6 @@ pub(crate) fn context_element_of_contextual_fragment(main_thread: &mut MainThrea
 /// Runs the parser until it runs out of input or pauses.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_parser_run(parser: &HtmlParser) {
-    parser.run(false);
-}
-
-/// Records the input the parser was created with as the source of its document, and runs the parser on it, then the
-/// post-parse action unless the parser paused.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_parser_run_and_record_source(parser: &HtmlParser) {
-    parser.run_and_record_source();
-}
-
-/// https://html.spec.whatwg.org/multipage/parsing.html#abort-a-parser
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_parser_abort(parser: &HtmlParser, update_readiness: bool) {
-    parser.abort(update_readiness);
-}
-
-/// A state of a parser that C++ asks whether it holds, see [`rust_html_parser_flag`].
-/// NB: Laid out as HtmlParserFlag in HTML/Parser/HTMLParser.cpp.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum HtmlParserFlag {
-    Aborted,
-    Stopped,
-}
-
-/// Whether the parser holds `flag`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_parser_flag(parser: &HtmlParser, flag: HtmlParserFlag) -> bool {
-    match flag {
-        HtmlParserFlag::Aborted => parser.aborted.get(),
-        HtmlParserFlag::Stopped => parser.stop_parsing.get(),
-    }
+    // SAFETY: C++ calls this on the main thread, while no code holds a read handle to the DOM.
+    parser.run(&mut unsafe { may_run_script() }, false);
 }

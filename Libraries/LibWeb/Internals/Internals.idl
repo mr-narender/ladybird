@@ -6,6 +6,8 @@ interface Internals {
     [FIXME] readonly attribute boolean unimplementedAttributeForTesting;
 
     undefined signalTestIsDone(DOMString text);
+    // Unlike signalTestIsDone(), leaves the visibility, input and gamepads of the tab alone, so the test can go on.
+    undefined tellTestHarness(DOMString text);
     undefined setTestTimeout(double milliseconds);
     undefined forceIncompatibleVisualContextTreeRebuild();
     undefined setForceDarkEnabled(boolean enabled);
@@ -45,6 +47,10 @@ interface Internals {
     [CreatesPromise] Promise<undefined> gcAsync(optional boolean moveCells = false);
     // Lets go of the image decoder of this process, as if it had crashed.
     undefined disconnectImageDecoder();
+    // Closes the connections of this process to the compositor, those of its workers included, as the compositor does
+    // where it refuses what it was sent. Each thread hears of it on a turn of its event loop. Without the workers, the
+    // page hears of it at once, as where it fails to send a message.
+    undefined disconnectCompositor(optional boolean includingWorkers = true);
     // Discards every decoded image frame that can be decoded again, and returns how many were discarded.
     unsigned long long discardDecodedImageFrames();
     // Discards the decoded image frames that can be decoded again and that nothing needs, as happens to idle ones, and
@@ -131,6 +137,8 @@ interface Internals {
     undefined grantTransientActivation();
     // Whether this page blocks popups that script opens without the user's activation. Tests run with it off.
     undefined setBlocksPopUps(boolean blocks);
+    // Turns the same on or off for this tab as the browser's menu does for all tabs.
+    undefined setBlocksPopUpsThroughUIProcess(boolean blocks);
     // These send input as the UI process would send the user's, after the compositor has every frame rendered so far,
     // and resolve once the UI process reports that the input has been handled.
     [CreatesPromise] Promise<undefined> clickThroughUIProcess(double x, double y);
@@ -275,6 +283,8 @@ interface Internals {
     // Whether a classic script from the given URL is in the compiled script cache for this window's partition.
     boolean compiledScriptCacheContains(DOMString url);
     boolean setDiskCacheEnabledForNavigations(boolean enabled);
+    // Closes the connections of this agent to RequestServer, which simulateRequestServerConnectionLoss() replaces.
+    undefined disconnectFromRequestServer();
     undefined simulateRequestServerConnectionLoss();
     undefined simulateWorkerRequestServerConnectionLoss();
     undefined terminateServiceWorker(ServiceWorker worker);
@@ -375,6 +385,7 @@ interface Internals {
     boolean hasPopulatedDocument(HTMLIFrameElement iframe);
     // Whether the canvas drew content that it has not presented to the compositor yet.
     boolean canvasHasUnpresentedContent(HTMLCanvasElement canvas);
+    // Also crashes the processes with a document that the tab or a frame is about to go on to.
     undefined crashRemoteFrameProcesses();
     long webContentProcessId();
     boolean isWindowInThisProcess(WindowProxy window);
@@ -382,8 +393,9 @@ interface Internals {
     sequence<USVString> documentsInThisProcess();
     // Whether the object lives in the realm of a window whose document has been destroyed, which the object keeps alive.
     boolean isInRealmOfDestroyedDocument(object _object);
-    // Closes this tab as the browser's close button does when it has no beforeunload check to run.
-    undefined closeTabThroughUIProcess();
+    // Closes this tab as the browser's close button does, which takes the tab away at once unless it has a beforeunload
+    // check to run.
+    undefined closeTabThroughUIProcess(optional boolean promptToUnload = false);
     // Stops loading and reloads as the browser's Stop and Reload buttons do.
     undefined stopLoadingThroughUIProcess();
     undefined reloadThroughUIProcess();
@@ -545,8 +557,9 @@ interface Internals {
     // Sends the browser a report of a window, as a UI would, as JSON: {window, tabs, current, focused, closing, popup,
     // state, moved, close}, where a window of null is a new one, a tab of "new" is a new tab and "this" the tab of this
     // page, and close names tabs that close before the report. Set handleDiscards to true to have this test's UI
-    // answer requests to discard tabs in its windows. Resolves with the window and the tabs of the report as JSON,
-    // or with why it was not sent.
+    // answer requests to discard tabs in its windows, and ignoreTabActivations to true to have it never show a tab of
+    // the report that the browser asks it to show. Resolves with the window and the tabs of the report as JSON, or with
+    // why it was not sent.
     Promise<DOMString> reportWindowForTesting(DOMString report);
     // Resolves with the JSON of the next request of extensions for the windows that this page reported, as the UI gets
     // it: {id, kind, moves, tab, window, pinned, urls, focused, state, popup, left, top, width, height, drawAttention}.
@@ -617,10 +630,6 @@ interface Internals {
     undefined injectHoverPointer(double x, double y, optional double frameTimeMs, optional unsigned long long inputEventId, optional unsigned long buttons = 0);
     // Hands the clock lanes of the current document the pointer leaving it, and waits as injectHoverPointer() does.
     undefined injectHoverPointerLeft(double frameTimeMs);
-    // Reports to the current document's navigable, as the compositor would, that a frame of a transform animation it
-    // runs moved content under the pointer at rest, or away from it, as of the given frame time.
-    undefined noteAnimatedContentMovedUnderPointer(double frameTimeMs);
-    undefined injectPointerRestsOnMovingContent(double frameTimeMs);
     // Queues a mouse move to the given point in CSS pixels, with the given mouse buttons held, as the UI process would
     // send it, which the next rendering update handles, and answers its input event id.
     unsigned long long queueMouseMove(double x, double y, optional unsigned long buttons = 0);
@@ -741,6 +750,20 @@ interface Internals {
     undefined setPreferredColorScheme(DOMString colorScheme);
     // Simulates the window gaining or losing focus (e.g. browser chrome or another window taking focus).
     undefined setPageFocus(boolean hasFocus);
+    // Freezes the page, or lets it go on, in a task of its own. A frozen page can't let itself go on: another page has to
+    // do that, with the Internals object of a window of the frozen one.
+    undefined freezePage();
+    undefined resumePage();
+    // Has the page hear of the freezing and then settle, which freezePage() or resumePage() ends, see
+    // Page::begin_freezing() and Page::has_settled().
+    undefined beginFreezingPage();
+    boolean hasPageSettled();
+    // Freezes the page, does all that saving it takes but write a file, and lets it go on. What is mostly over a little later
+    // only keeps the page from being saved if it is still there when the time is over.
+    undefined tryToSavePage(optional unsigned long limitInMilliseconds = 30000);
+    // Everything that kept the page from being saved at the last try, one thing per line, or nothing. It is null until the
+    // page goes on.
+    DOMString? whyPageCouldNotBeSaved();
     // Simulates the page being shown or hidden (e.g. switching to another tab). Accepts "visible" or "hidden".
     undefined setSystemVisibilityState(DOMString state);
     // Overrides the interval between the wake-ups a hidden document holds its delayed timers back to (1000 ms by default).

@@ -24,8 +24,5 @@ WEB_API Utf16String get_the_text_steps(HTMLElement const&);
 
 // NB: libweb_rust calls these, see Rust/src/dom/hooks.rs.
 bool show_validation_message(HTMLElement&);
-void keyboard_scroll_editability_changed(DOM::Node* document);
-
-WEB_API GC::Ref<DOM::DocumentFragment> template_contents(HTMLTemplateElement const&);
 
 }

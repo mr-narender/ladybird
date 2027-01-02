@@ -33,6 +33,7 @@
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
+#include <LibWeb/WebLocks/AbstractOperations.h>
 #include <LibWeb/WebRTC/RTCRtpScriptTransformer.h>
 #include <LibWeb/WebRTC/TransformedAudioSink.h>
 #include <WebContent/Worker/ConnectionFromClient.h>
@@ -55,11 +56,6 @@ void ConnectionFromClient::connect_to_request_server(IPC::ChannelEnd<RequestClie
         dbgln("Failed to connect to resource loader: {}", request_client.error());
     else
         Web::ResourceLoader::the().set_client(top_level_site, request_client.release_value());
-
-    // A real connection loss defers this callback. Exercise the case where the replacement connection arrives before
-    // that deferred callback runs.
-    if (auto request_server_died_callback = move(m_request_server_died_callback_for_testing))
-        request_server_died_callback();
 }
 
 RefPtr<Requests::RequestClient> ConnectionFromClient::connect_for_host_permission(URL::URL const& url)
@@ -80,35 +76,58 @@ RefPtr<Requests::RequestClient> ConnectionFromClient::connect_for_host_permissio
 
 void ConnectionFromClient::simulate_request_server_connection_loss_and_reconnect_for_testing(IPC::ChannelEnd<RequestClientEndpoint> replacement_end, int client_id, Optional<Utf16String> top_level_site)
 {
-    if (auto disconnected_client = Web::ResourceLoader::the().take_client_for_testing(top_level_site))
-        m_request_server_died_callback_for_testing = move(disconnected_client->on_request_server_died);
-
     connect_to_request_server(move(replacement_end), client_id, move(top_level_site));
 }
 
-void ConnectionFromClient::connect_to_compositor()
+void ConnectionFromClient::connect_to_compositor(ReplacesLostConnection replaces_lost_connection)
 {
     // NB: This process may host a page too, so a worker without a compositor goes on without one.
     auto channel = IPC::create_channel<CompositorWebContentClientEndpoint, CompositorWebContentServerEndpoint>();
-    auto connection = channel.is_error() ? channel.release_error() : Web::Compositor::CompositorConnection::create(channel.value().first, *this);
-    if (connection.is_error()) {
-        dbgln("Failed to connect to the compositor: {}", connection.error());
+    if (channel.is_error()) {
+        dbgln("Failed to connect to the compositor: {}", channel.error());
         m_did_ask_for_compositor_connection = false;
         return;
     }
-    m_compositor_connection = connection.release_value();
-    m_compositor_generation = {};
-    async_request_compositor_connection(channel.value().second, agent_requests().track([this](IPC::ReplyOr<u64> compositor_generation) {
-        if (compositor_generation.is_error())
+    // NB: What the worker draws first waits in the channel. After a loss it draws again once it is told of the new
+    //     connection, which would be lost as well while the browser has yet to notice that the Compositor is gone.
+    if (replaces_lost_connection == ReplacesLostConnection::No && !take_up_compositor_connection(channel.value().first))
+        return;
+    auto previous_compositor_generation = exchange(m_compositor_generation, {});
+    auto request = ++m_last_compositor_connection_request;
+    async_request_compositor_connection(channel.value().second, agent_requests().track([this, request, previous_compositor_generation, replaces_lost_connection, end = move(channel.value().first)](IPC::ReplyOr<u64> compositor_generation) {
+        if (request != m_last_compositor_connection_request)
+            return;
+        if (compositor_generation.is_error()) {
             m_did_ask_for_compositor_connection = false;
-        else
-            m_compositor_generation = compositor_generation.value();
+            return;
+        }
+        m_compositor_generation = compositor_generation.value();
+        // NB: A connection that was lost before its answer came may have been to the same Compositor.
+        if (previous_compositor_generation.has_value() && m_compositor_generation != previous_compositor_generation)
+            m_compositor_connection_losses.forget();
+        if (replaces_lost_connection == ReplacesLostConnection::Yes && take_up_compositor_connection(end))
+            m_page_host->compositor_process_reconnected();
     }));
+}
+
+bool ConnectionFromClient::take_up_compositor_connection(IPC::ChannelEnd<CompositorWebContentClientEndpoint> const& end)
+{
+    auto connection = Web::Compositor::CompositorConnection::create(end, *this);
+    if (connection.is_error()) {
+        dbgln("Failed to connect to the compositor: {}", connection.error());
+        m_did_ask_for_compositor_connection = false;
+        return false;
+    }
+    m_compositor_connection = connection.release_value();
+    return true;
 }
 
 void ConnectionFromClient::compositor_was_lost()
 {
     m_page_host->compositor_process_lost();
+    // NB: Without another connection, the worker waits for the next Compositor.
+    if (m_compositor_connection_losses.may_reconnect_after_another())
+        connect_to_compositor(ReplacesLostConnection::Yes);
 }
 
 void ConnectionFromClient::compositor_process_reconnected(u64 compositor_generation)
@@ -122,6 +141,7 @@ void ConnectionFromClient::compositor_process_reconnected(u64 compositor_generat
         m_compositor_connection->stop_telling_client();
     m_page_host->compositor_process_lost();
     m_compositor_connection = nullptr;
+    m_compositor_connection_losses.forget();
     m_did_ask_for_compositor_connection = false;
     m_page_host->compositor_process_reconnected();
 }
@@ -129,9 +149,9 @@ void ConnectionFromClient::compositor_process_reconnected(u64 compositor_generat
 Web::Compositor::CompositorConnection* ConnectionFromClient::compositor_process_connection()
 {
     // NB: Few workers ever draw, so a worker connects when it first has something for the compositor. It asks once for
-    //     each Compositor process.
+    //     each Compositor process, and again when it loses the connection to one.
     if (!exchange(m_did_ask_for_compositor_connection, true))
-        connect_to_compositor();
+        connect_to_compositor(ReplacesLostConnection::No);
     if (!m_compositor_connection || !m_compositor_connection->is_open())
         return nullptr;
     return m_compositor_connection.ptr();
@@ -259,7 +279,6 @@ void ConnectionFromClient::release_agent_state()
     m_pending_transform_inits.clear();
     // The callbacks can hold roots in the heap that goes away next. What still runs before that can make requests.
     m_agent_requests.close();
-    m_request_server_died_callback_for_testing = nullptr;
     if (m_compositor_connection)
         m_compositor_connection->stop_telling_client();
     m_page_host = nullptr;
@@ -483,6 +502,11 @@ void ConnectionFromClient::read_script_body(Web::HTML::WorkerScriptBody body, Fu
         return;
     }
 
+    if (auto* bytes = body.get_pointer<ByteBuffer>()) {
+        steps(Core::ImmutableBytes::adopt(move(*bytes)));
+        return;
+    }
+
     if (auto* blob = body.get_pointer<IPC::BufferCopiedOnReceipt>()) {
         if (blob->is_valid())
             steps(Core::ImmutableBytes::adopt_anonymous_buffer(blob->buffer()));
@@ -521,6 +545,11 @@ void ConnectionFromClient::connect_shared_worker(Web::HTML::TransferDataEncoder 
 void ConnectionFromClient::broadcast_channel_message(Web::HTML::BroadcastChannelMessage message)
 {
     Web::HTML::deliver_broadcast_channel_message_locally(move(message));
+}
+
+void ConnectionFromClient::web_lock_notice(Web::WebLocks::LockNotice notice)
+{
+    Web::WebLocks::deliver_lock_notice(move(notice));
 }
 
 void ConnectionFromClient::report_violation_of_environment(Web::HTML::EnvironmentId environment_id, u64 policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective directive, URL::URL resource)

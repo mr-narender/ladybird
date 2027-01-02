@@ -67,7 +67,7 @@ own identity everywhere else.
 | Accent | System accent color | Windows accent color | Desktop accent where offered, otherwise blue |
 | More contrast | Accessibility › Increase contrast | Contrast themes | The desktop's high-contrast theme |
 | Materials | Opaque chrome, no vibrancy behind tabs | Opaque chrome | Opaque chrome |
-| App menu | Menu bar; the Ladybird button opens the same items | Ladybird button (Alt+F) | Ladybird button |
+| Ladybird menu | Ladybird button | Ladybird button | Ladybird button |
 
 ---
 
@@ -134,9 +134,9 @@ All sizes are in logical pixels.
 | Collapsed rail | 52 px. Tiles are 36 × 32 with the favicon centered. Badges sit on the favicon's corners, 18 px round on a toolbar-colored backing with a hairline ring: × top left (on hover only), speaker bottom right (while playing or muted), microphone bottom left and camera top right (while in use). The × and the speaker are buttons, and opposite corners keep them apart. The microphone and the camera are not buttons. The microphone sits 2 px from the speaker and touches the × while that shows on hover. The camera sits 2 px from the × and touches the speaker. |
 | Header | Traffic lights, Ladybird button, optional All Tabs button, then empty space, then the hide-sidebar toggle at the sidebar's right edge. With the sidebar collapsed, the toolbar starts the same way: traffic lights, Ladybird button, optional All Tabs, show-sidebar toggle. |
 | Background | Use the `toolbar` fill throughout the sidebar and rail, with a 1 px `divider` against the page. |
-| Sidebar on the right | All Tabs and the toggle move to the right, before any window controls. The Ladybird button stays on the left. Rail badges keep their corners. Drag tabs toward the page to detach them. |
-| Everything in the sidebar | A third tab layout: no toolbar row; the page runs to the top of the window. The sidebar holds, top to bottom: the top row (traffic lights, Ladybird button, then back, forward and reload at the right end, 26 × 28 each so they fit), the full-width address field below it, inset 8 px on the sides and bottom (domain only while idle; the full URL when focused), pinned tabs, the tab list and new tab, and a bottom bar with the sidebar toggle and optional All Tabs and Bookmarks on the left and extensions, Downloads, Feedback and updates on the right. This is the one layout where All tabs and the toggle leave the top row. The page meets the sidebar at the `divider` line. Focus alone never grows the field: it grows into the suggestions surface (see Suggestions) once there are rows to show, and Esc, Return or a click outside shrink it back. Collapsing the sidebar hides it completely (see Hidden sidebar): this layout has no rail and never a toolbar row. On Windows and Linux, nothing holds the minimize, maximize and close buttons here, so they stay out of sight: when the pointer comes within 10 px of the window's top edge above where they go, they slide down over the page's top right corner in the `toolbar` color, with the `divider` line along their two edges on the page. The corner stays square. They slide away 300 ms after the pointer leaves them, with 16 px of leeway. A drag that ends up in the corner doesn't reveal them. |
-| Hidden sidebar | With everything in the sidebar, the collapsed sidebar leaves nothing in the window but the page. The page fills the window, and the window controls leave with the sidebar, the traffic lights included. Within 8 px of the window's left edge, or up to 24 px outside it, the pointer brings the sidebar back over the page, which stays in place. So does focusing the address field, or opening anything that hangs from the sidebar. A press at the edge or a drag that ends up there doesn't, unless it carries something to drop. The sidebar slides away 300 ms after it is last in use, with 16 px of leeway for the pointer. It is in use while the pointer is over it, it has the keyboard focus, or a menu or popover of the window is open. A pointer that returns to the sidebar while it slides away brings it back, unless the user hid it. On the new tab page it always shows, over the page like anywhere else. |
+| Sidebar on the right | With only the tabs in it, All Tabs and the toggle move to the right, before any window controls. The Ladybird button stays on the left. Rail badges keep their corners. Drag tabs toward the page to detach them. |
+| Everything in the sidebar | A third tab layout: no toolbar row; the page runs to the top of the window. The sidebar holds, top to bottom: the top row (traffic lights, Ladybird button, then back, forward and reload at the right end, 26 × 28 each so they fit), the full-width address field below it, inset 8 px on the sides and bottom (domain only while idle; the full URL when focused), pinned tabs, the tab list and new tab, and a bottom bar with the sidebar toggle and optional All Tabs and Bookmarks on the left and extensions, Downloads, Feedback and updates on the right. This is the one layout where All tabs and the toggle leave the top row. The page meets the sidebar at the `divider` line. On the right, the top row keeps its order, with the minimize, maximize and close buttons after it on Windows and Linux. macOS can only show the traffic lights on the left, so the window goes without them, except in full screen. The bottom bar is mirrored, with the toggle in the window's bottom right corner, and the suggestions surface, popovers and footer menus open to the left, over the page. Focus alone never grows the field: it grows into the suggestions surface (see Suggestions) once there are rows to show, and Esc, Return or a click outside shrink it back. Collapsing the sidebar hides it completely (see Hidden sidebar): this layout has no rail and never a toolbar row. On Windows and Linux, nothing holds the minimize, maximize and close buttons here, so they stay out of sight: when the pointer comes within 10 px of the window's top edge above where they go, they slide down over the page's top right corner in the `toolbar` color, with the `divider` line along their two edges on the page. The corner stays square. They slide away 300 ms after the pointer leaves them, with 16 px of leeway. A drag that ends up in the corner doesn't reveal them. |
+| Hidden sidebar | With everything in the sidebar, the collapsed sidebar leaves nothing in the window but the page. The page fills the window, and the window controls leave with the sidebar, the traffic lights included. Within 8 px of the sidebar's edge of the window, or up to 24 px outside it, the pointer brings the sidebar back over the page, which stays in place. So does focusing the address field, or opening anything that hangs from the sidebar. A press at the edge or a drag that ends up there doesn't, unless it carries something to drop. The sidebar slides away 200 ms after it is last in use, unless another delay is configured for vertical tabs to collapse after a hover, with 16 px of leeway for the pointer. It is in use while the pointer is over it, it has the keyboard focus, or a menu or popover of the window is open. A pointer that returns to the sidebar while it slides away brings it back, unless the user hid it. On the new tab page it always shows, over the page like anywhere else. |
 
 ### Popovers and pages
 
@@ -734,6 +734,10 @@ white). The tab is titled "New Tab", and the address field never shows "about:ne
 - Expanding the collapsed sidebar on hover, over `fast` (100 ms) with `enter`, and `exit` as it
   collapses again: only the sidebar moves, over the page. A pointer that returns to it on the way
   widens it again. Opening it for good from there moves only the page.
+- Over the page, it stays for as long as a hidden sidebar would (see Hidden sidebar): until 200 ms
+  after it is last in use, unless another delay is configured, with 16 px of leeway for the pointer.
+  A press or an open menu keeps the collapsed sidebar from expanding. The new tab page doesn't
+  expand it.
 
 ### Sidebar collapse with everything in the sidebar
 
@@ -781,31 +785,52 @@ address field → page.
 
 ### Shortcuts
 
-| Action | macOS | Windows and Linux |
-|---|---|---|
-| New tab | ⌘T | Ctrl+T |
-| Close tab | ⌘W | Ctrl+W, Ctrl+F4 |
-| Close window | ⇧⌘W | Ctrl+Shift+W |
-| Reopen closed tab | ⇧⌘T | Ctrl+Shift+T |
-| New window | ⌘N | Ctrl+N |
-| New private window | ⇧⌘N | Ctrl+Shift+N |
-| Next / previous tab | ⌃Tab, ⌥⌘→ / ⌃⇧Tab, ⌥⌘← | Ctrl+Tab / Ctrl+Shift+Tab |
-| Go to tab 1–8 / last tab | ⌘1–8 / ⌘9 | Ctrl+1–8 / Ctrl+9, and Alt+1–8 / Alt+9 on Linux |
-| Search all tabs | ⇧⌘A | Ctrl+Shift+A |
-| Focus address field | ⌘L | Ctrl+L, Alt+D |
-| Back / forward | ⌘[ / ⌘] | Alt+← / Alt+→ |
-| Reload / hard reload | ⌘R / ⇧⌘R | Ctrl+R, F5 / Ctrl+Shift+R |
-| Find / next match | ⌘F / ⌘G | Ctrl+F / F3 |
-| Zoom in / out / reset | ⌘+ / ⌘− / ⌘0 | Ctrl++ / Ctrl+− / Ctrl+0 |
-| Bookmark page | ⌘D | Ctrl+D |
-| Bookmarks | ⌥⌘B | Ctrl+Shift+O |
-| Show bookmarks bar | ⇧⌘B | Ctrl+Shift+B |
-| History | ⌘Y | Ctrl+H |
-| Downloads | ⌥⌘L | Ctrl+J |
-| Show or hide sidebar | ⌥⌘S | Ctrl+Shift+S |
-| Ladybird menu | (menu bar) | Alt+F |
-| Settings | ⌘, | Ctrl+, |
-| Move between chrome and page | F6 | F6 |
+| Action | macOS | Windows | Linux |
+|---|---|---|---|
+| New tab | ⌘T | Ctrl+T | Ctrl+T |
+| Close tab | ⌘W, ⌘F4 | Ctrl+W, Ctrl+F4 | Ctrl+W, Ctrl+F4 |
+| Close window | ⇧⌘W | Ctrl+Shift+W | Ctrl+Shift+W |
+| Reopen closed tab | ⇧⌘T | Ctrl+Shift+T | Ctrl+Shift+T |
+| Open file | ⌘O | Ctrl+O | Ctrl+O |
+| New window | ⌘N | Ctrl+N | Ctrl+N |
+| New private window | ⇧⌘N | Ctrl+Shift+N | Ctrl+Shift+N |
+| Next tab | ⌃Tab, ⌥⌘→, ⇧⌘], ⌘Page Down | Ctrl+Tab, Ctrl+Page Down | Ctrl+Tab, Ctrl+Page Down |
+| Previous tab | ⌃⇧Tab, ⌥⌘←, ⇧⌘[, ⌘Page Up | Ctrl+Shift+Tab, Ctrl+Page Up | Ctrl+Shift+Tab, Ctrl+Page Up |
+| Go to tab 1–8 / last tab | ⌘1–8 / ⌘9 | Ctrl+1–8 / Ctrl+9 | Ctrl+1–8 / Ctrl+9, Alt+1–8 / Alt+9 |
+| Search all tabs | ⇧⌘A | Ctrl+Shift+A | Ctrl+Shift+A |
+| Focus address field | ⌘L, ⌥D | Ctrl+L, Alt+D | Ctrl+L, Alt+D |
+| Back | ⌘[, ⌘← | Alt+←, Backspace | Alt+← |
+| Forward | ⌘], ⌘→ | Alt+→, Shift+Backspace | Alt+→ |
+| Home | ⇧⌘H | Alt+Home | Alt+Home |
+| Reload | ⌘R, F5 | Ctrl+R, F5 | Ctrl+R, F5 |
+| Hard reload | ⇧⌘R, ⌥⌘R | Ctrl+Shift+R, Ctrl+F5 | Ctrl+Shift+R, Ctrl+F5 |
+| Find | ⌘F | Ctrl+F | Ctrl+F |
+| Next match | ⌘G | F3, Ctrl+G | F3 (also Ctrl+G on GNOME) |
+| Previous match | ⇧⌘G | Shift+F3, Ctrl+Shift+G | Shift+F3 (also Ctrl+Shift+G on GNOME) |
+| Zoom in | ⌘+, ⌘= | Ctrl++, Ctrl+= | Ctrl++, Ctrl+= |
+| Zoom out | ⌘− | Ctrl+− | Ctrl+− |
+| Reset zoom | ⌘0 | Ctrl+0 | Ctrl+0 |
+| Bookmark page | ⌘D | Ctrl+D | Ctrl+D |
+| Bookmark all tabs | ⇧⌘D | Ctrl+Shift+D | Ctrl+Shift+D |
+| Bookmarks | ⌥⌘B | Ctrl+Shift+O | Ctrl+Shift+O |
+| Show bookmarks bar | ⇧⌘B | Ctrl+Shift+B | Ctrl+Shift+B |
+| History | ⌘Y | Ctrl+H | Ctrl+H |
+| Clear browsing data | ⇧⌘⌫ | Ctrl+Shift+Delete | Ctrl+Shift+Delete |
+| Downloads | ⌥⌘L | Ctrl+J | Ctrl+J |
+| Show or hide sidebar | ⌥⌘S | Ctrl+Shift+S | Ctrl+Shift+S |
+| Settings | ⌘, | Ctrl+, | Ctrl+, |
+| Move between chrome and page | F6 | F6 | F6 |
+| Undo | ⌘Z | Ctrl+Z | Ctrl+Z |
+| Redo | ⇧⌘Z | Ctrl+Shift+Z, Ctrl+Y | Ctrl+Shift+Z |
+| Cut / copy / paste | ⌘X / ⌘C / ⌘V | Ctrl+X / Ctrl+C / Ctrl+V | Ctrl+X / Ctrl+C / Ctrl+V |
+| Paste and match style | ⌥⇧⌘V, ⇧⌘V | Ctrl+Shift+V | Ctrl+Shift+V |
+| Select all | ⌘A | Ctrl+A | Ctrl+A |
+| View page source | ⌥⌘U | Ctrl+U | Ctrl+U |
+| Enable or disable DevTools | ⇧⌘I, ⇧⌘C, F12 | Ctrl+Shift+I, Ctrl+Shift+C, F12 | Ctrl+Shift+I, Ctrl+Shift+C, F12 |
+| Open Task Manager | ⇧⌘M | Ctrl+Shift+M | Ctrl+Shift+M |
+| Minimize window | ⌘M | — | — |
+| Hide Ladybird | ⌘H | — | — |
+| Quit | ⌘Q | — | Ctrl+Q |
 
 Don't print shortcuts inside panels or footers. They belong in menus and tooltips.
 

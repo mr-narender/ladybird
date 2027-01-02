@@ -16,11 +16,11 @@
 //! Bindings/Rust/src/html/custom_element_registry.rs, and the steps of a registry that walk the elements of a tree.
 
 use crate::bindings_hooks::bindings_hooks;
-use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libsnapshot_rust::SnapshotInParts;
 
 use libgc_api::Trace;
 
@@ -43,7 +43,7 @@ use crate::dom::strings::{BorrowedString, units_equal_ascii};
 use crate::dom::trace::WrappableMember;
 use crate::dom::tree::for_each_shadow_including_descendant;
 use crate::dom::tree::for_each_shadow_including_inclusive_descendant;
-use crate::stage::MainThread;
+use crate::stage::{MainThread, ScriptHook};
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -63,6 +63,8 @@ pub enum LifecycleCallback {
 }
 
 /// What the Rust bindings, which define the custom element registries and definitions, do for custom elements.
+///
+/// Only a ScriptHook can run script, or update style or layout.
 pub struct CustomElementHooks {
     /// https://html.spec.whatwg.org/multipage/custom-elements.html#is-scoped
     pub registry_is_scoped: fn(CustomElementRegistry) -> bool,
@@ -82,10 +84,10 @@ pub struct CustomElementHooks {
     /// Whether the observed attributes of the definition contain the interned string.
     pub definition_observes_attribute: fn(CustomElementDefinition, attribute_name: BorrowedString<'_>) -> bool,
     /// Upgrades the element, reports what that throws, and answers whether it threw. Runs script.
-    pub upgrade_an_element_and_report: fn(element: &NodeCell, CustomElementDefinition) -> bool,
+    pub upgrade_an_element_and_report: ScriptHook<fn(element: &NodeCell, CustomElementDefinition) -> bool>,
     pub construct_autonomous_custom_element_and_report: ConstructAutonomousCustomElement,
     /// Invokes the callback of a callback reaction of the element. Runs script.
-    pub invoke_callback_reaction: fn(element: &NodeCell, CallbackType, &CallbackReactionArguments),
+    pub invoke_callback_reaction: ScriptHook<fn(element: &NodeCell, CallbackType, &CallbackReactionArguments)>,
 }
 
 /// Constructs an autonomous custom element, or reports what that throws and answers none. Runs script.
@@ -251,14 +253,19 @@ impl CustomElementDefinition {
 
 /// What an element that is or can become a custom element keeps of its custom elements state beyond the state itself,
 /// in its rare extras. Most elements use the global custom element registry of their document, which a flag says.
+#[derive(SnapshotInParts)]
 pub(crate) struct CustomElementFields {
     /// https://dom.spec.whatwg.org/#element-custom-element-registry
+    #[snapshot(made_again = "with the document, which has only the global one")]
     registry: CustomElementRegistryMember,
     /// https://dom.spec.whatwg.org/#concept-element-custom-element-definition
+    #[snapshot(refused = "a custom element")]
     definition: WrappableMember,
     /// https://dom.spec.whatwg.org/#concept-element-is-value
+    #[snapshot(refused = "a customized built-in element")]
     is_value: RefCell<Option<ak::Utf16FlyString>>,
     /// https://dom.spec.whatwg.org/#element-keep-custom-element-registry-null
+    #[snapshot(refused = "an element without a custom element registry")]
     keep_registry_null: Cell<bool>,
 }
 
@@ -608,33 +615,4 @@ pub(crate) fn initialize(
     }
 
     Ok(())
-}
-
-/// The is value of `element`, as the raw word of an interned string that the element lends, or 0 for null, for C++.
-/// https://dom.spec.whatwg.org/#concept-element-is-value
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_is_value(element: EntryNode<'_>) -> usize {
-    let (_, element) = element.enter();
-    fields(element).map_or(0, |fields| {
-        fields
-            .is_value
-            .borrow()
-            .as_ref()
-            .map_or(0, ak::Utf16FlyString::raw_identity)
-    })
-}
-
-/// Sets the custom element registry of `document` to `registry`, for C++.
-///
-/// # Safety
-///
-/// `document` must be a live document, `registry` null or live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_set_custom_element_registry_of_document(
-    document: &NodeCell,
-    registry: RawCustomElementRegistry,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let ((_, document), registry) = unsafe { (main_thread_and_node(document), registry.get()) };
-    set_custom_element_registry_of_document(document, registry);
 }

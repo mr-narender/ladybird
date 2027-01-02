@@ -39,6 +39,10 @@ const SCRATCH: Gpr = R11;
 /// Second scratch register, only used where `SCRATCH` is already taken.
 const SCRATCH2: Gpr = R10;
 const FP_SCRATCH: Fpr = XMM15;
+/// The conversion instructions read an XMM register just to fill bits above the double,
+/// which we never use. Take them from a register the allocator leaves to lowerings
+/// (see LOWERING_FPRS) to avoid a dependency on the previous value of the destination.
+const UNUSED_UPPER: Fpr = XMM2;
 
 /// Which of two doubles `min_or_max_double()` takes.
 #[derive(Clone, Copy)]
@@ -147,7 +151,7 @@ impl<'a> BranchGroups<'a> for MacroAssembler<'a> {
     }
 }
 
-impl<'a> MacroAssembler<'a> {
+impl MacroAssembler<'_> {
     fn store_target(&mut self, address: &StoreAddress) -> Address {
         self.pool.store_target(address)
     }
@@ -161,6 +165,17 @@ impl<'a> MacroAssembler<'a> {
     /// The bytes the prologue of `frame` moves the stack pointer down by after saving the general purpose registers.
     fn reserved_frame_bytes(frame: &MachineFrame) -> u32 {
         frame.locals_size + 8 * frame.saved_fprs.len() as u32
+    }
+
+    fn convert_integer_to_double(&mut self, width: Width, dst: Fpr, src: Gpr) {
+        if self.assembler.cpu_features().avx {
+            self.assembler
+                .vcvtsi2s(Precision::Double, width, dst, UNUSED_UPPER, src);
+        } else {
+            // Break the dependency on the old value of dst.
+            self.assembler.xorpd(dst, dst);
+            self.assembler.cvtsi2sd(width, dst, src);
+        }
     }
 
     /// `dst = lhs op rhs` for a commutative operation.
@@ -411,29 +426,22 @@ impl<'a> MacroAssembler<'a> {
         self.assembler.bind(done);
     }
 
-    /// `dst = lhs op rhs` for an SSE operation where `dst` must be the left operand.
-    fn double_operation(
-        &mut self,
-        operation: fn(&mut Assembler<'a>, Fpr, Fpr),
-        commutative: bool,
-        dst: Fpr,
-        lhs: Fpr,
-        rhs: Fpr,
-    ) {
-        if dst == lhs {
-            operation(&mut self.assembler, dst, rhs);
-        } else if dst == rhs {
-            if commutative {
-                operation(&mut self.assembler, dst, lhs);
-            } else {
-                self.assembler.movapd_rr(FP_SCRATCH, lhs);
-                operation(&mut self.assembler, FP_SCRATCH, rhs);
-                self.assembler.movapd_rr(dst, FP_SCRATCH);
-            }
+    /// AVX can write a third register directly. For SSE, if the right
+    /// operand is the destination, swap the operands where possible
+    /// or use our scratch register so the assembler need not spill one.
+    fn double_operation(&mut self, op: FloatOp, dst: Fpr, lhs: Fpr, rhs: Fpr) {
+        let (lhs, rhs) = if dst == rhs && matches!(op, FloatOp::Add | FloatOp::Mul) {
+            (rhs, lhs)
         } else {
-            self.assembler.movapd_rr(dst, lhs);
-            operation(&mut self.assembler, dst, rhs);
-        }
+            (lhs, rhs)
+        };
+        let output = if dst == rhs && dst != lhs && !self.assembler.cpu_features().avx {
+            FP_SCRATCH
+        } else {
+            dst
+        };
+        self.assembler.vfloat_rrr(op, Precision::Double, output, lhs, rhs);
+        self.move_double(dst, output);
     }
 }
 
@@ -694,8 +702,12 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn load_float_as_double(&mut self, dst: Fpr, address: &Address) {
-        self.assembler.movss_rm(dst, address);
-        self.assembler.cvtss2sd(dst, dst);
+        if self.assembler.cpu_features().avx {
+            self.assembler.vcvtss2sd_rm(dst, UNUSED_UPPER, address);
+        } else {
+            self.assembler.movss_rm(dst, address);
+            self.assembler.cvtss2sd(dst, dst);
+        }
     }
 
     fn store_double_as_float(&mut self, address: &StoreAddress, src: Fpr) {
@@ -1327,19 +1339,19 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn add_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
-        self.double_operation(Assembler::addsd, true, dst, lhs, rhs);
+        self.double_operation(FloatOp::Add, dst, lhs, rhs);
     }
 
     fn sub_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
-        self.double_operation(Assembler::subsd, false, dst, lhs, rhs);
+        self.double_operation(FloatOp::Sub, dst, lhs, rhs);
     }
 
     fn mul_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
-        self.double_operation(Assembler::mulsd, true, dst, lhs, rhs);
+        self.double_operation(FloatOp::Mul, dst, lhs, rhs);
     }
 
     fn div_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
-        self.double_operation(Assembler::divsd, false, dst, lhs, rhs);
+        self.double_operation(FloatOp::Div, dst, lhs, rhs);
     }
 
     fn min_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
@@ -1412,28 +1424,21 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn neg_double(&mut self, dst: Fpr, src: Fpr) {
-        let label = self.constant(1 << 63);
-        self.assembler.movsd_r_label(FP_SCRATCH, label);
-        self.move_double(dst, src);
-        self.assembler.xorpd(dst, FP_SCRATCH);
+        let sign = self.constant128(1 << 63);
+        self.assembler.vbitwise_r_label(BitwiseOp::Xor, dst, src, sign);
     }
 
     fn abs_double(&mut self, dst: Fpr, src: Fpr) {
-        let label = self.constant(!(1 << 63));
-        self.assembler.movsd_r_label(FP_SCRATCH, label);
-        self.move_double(dst, src);
-        self.assembler.andpd(dst, FP_SCRATCH);
+        let magnitude = self.constant128((1 << 63) - 1);
+        self.assembler.vbitwise_r_label(BitwiseOp::And, dst, src, magnitude);
     }
 
     fn convert_int32_to_double(&mut self, dst: Fpr, src: Gpr) {
-        // Break the dependency on the old value of dst.
-        self.assembler.xorpd(dst, dst);
-        self.assembler.cvtsi2sd(W32, dst, src);
+        self.convert_integer_to_double(W32, dst, src);
     }
 
     fn convert_int64_to_double(&mut self, dst: Fpr, src: Gpr) {
-        self.assembler.xorpd(dst, dst);
-        self.assembler.cvtsi2sd(W64, dst, src);
+        self.convert_integer_to_double(W64, dst, src);
     }
 
     fn branch_convert_double_to_int32_or_nan(&mut self, dst: Gpr, src: Fpr, fail: Label, nan: Label) {

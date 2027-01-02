@@ -9,6 +9,7 @@ use core::cell::Cell;
 use ak::Utf16String;
 use ak::unicode_utils::encode_utf16_surrogate_pair;
 use libgc_api::Trace;
+use libsnapshot_rust::{Loader, Refusal, Snapshot};
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
@@ -17,31 +18,37 @@ use crate::layout::cell::Gc;
 use crate::layout::member::Member;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::iterator::BuiltinIteratorNext;
-use crate::runtime::object::{
-    MayInterfereWithIndexedPropertyAccess, NewElements, ORDINARY_OBJECT_METHODS, define_object_class,
-};
+use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, NewElements};
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::realm::Realm;
 use crate::runtime::string_prototype::primitive_string_code_point_at;
+use crate::snapshot::expect;
 use crate::utf16::Utf16View;
 
 /// The iterator String.prototype[@@iterator] returns, which steps through the code points of `string`. `position` is
 /// the code unit offset of the next code point.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "StringIterator", after = StringIterator::check_loaded)]
 pub struct StringIterator {
     base: Object,
+    #[snapshot("string")]
     pub(crate) string: Member<PrimitiveString>,
+    #[snapshot("position")]
     pub(crate) position: Cell<u32>,
 }
 
-define_object_class!(StringIterator, extends: [Object], methods: {
-    as_builtin_iterator_if_next_is_not_redefined: StringIterator::as_builtin_iterator_if_next_is_not_redefined,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_cell!(StringIterator, Object, extends: [Object]);
 
 impl StringIterator {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        let length = self.string.get().length_in_utf16_code_units();
+        expect(
+            self.position.get() as usize <= length,
+            "a string iterator is behind the end of its string",
+        )
+    }
+
     pub fn create(vm: &Vm, realm: Gc<Realm>, string: Gc<PrimitiveString>) -> Gc<StringIterator> {
         realm.create_object(vm, |_| StringIterator {
             base: Object::new_with_prototype(
@@ -54,22 +61,6 @@ impl StringIterator {
             string: Member::new(string),
             position: Cell::new(0),
         })
-    }
-
-    fn as_builtin_iterator_if_next_is_not_redefined(_: &Object, next_method: Value) -> Option<BuiltinIteratorNext> {
-        if next_method.is_function()
-            && let Some(native_function) = next_method.as_function().as_native_function()
-            && native_function.is_string_prototype_next_builtin()
-        {
-            return Some(|object, vm| {
-                let iterator = object
-                    .as_gc()
-                    .downcast::<StringIterator>()
-                    .expect("the builtin step of a string iterator is taken on a string iterator");
-                Ok(iterator.step(vm).into())
-            });
-        }
-        None
     }
 
     /// The remaining code units and the number of array elements they will produce.

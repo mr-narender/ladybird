@@ -310,14 +310,33 @@ pub struct Exception {
 /// (TRACE_*).
 pub fn allocate_exception(heap: &Heap, tag: TagAddress, payload: &[u64], traces: &[u8]) -> u64 {
     let cell = heap.allocate_cell(CellType::Exception);
-    let kinds: Vec<u8> = traces.to_vec();
+    // SAFETY: The cell was just allocated.
+    unsafe { fill_exception(cell, tag, payload, traces) };
+    cell as u64
+}
+
+/// Make a cell for an exception that comes later (see fill_exception()).
+pub(super) fn allocate_unfilled_exception(heap: &Heap) -> u64 {
+    heap.allocate_cell(CellType::Exception) as u64
+}
+
+/// # Safety
+///
+/// `exception` must be a live exception reference.
+pub(super) unsafe fn is_filled_exception(exception: u64) -> bool {
+    unsafe { read::<u64>(exception as *const c_void, EXCEPTION_TAG_OFFSET) != 0 }
+}
+
+/// # Safety
+///
+/// `cell` must be the cell of an exception that has neither a tag nor a payload yet.
+pub(super) unsafe fn fill_exception(cell: *mut u8, tag: TagAddress, payload: &[u64], traces: &[u8]) {
     unsafe {
         write(cell, EXCEPTION_TAG_OFFSET, tag.as_ptr() as u64);
         write(cell, EXCEPTION_PAYLOAD_OFFSET, leak(payload.to_vec()) as u64);
         write(cell, EXCEPTION_LENGTH_OFFSET, payload.len() as u64);
-        write(cell, EXCEPTION_KINDS_OFFSET, leak(kinds) as u64);
+        write(cell, EXCEPTION_KINDS_OFFSET, leak(traces.to_vec()) as u64);
     }
-    cell as u64
 }
 
 /// The exception an exception reference refers to.
@@ -338,9 +357,99 @@ pub fn exception(reference: u64) -> Exception {
     }
 }
 
+/// The elements of an array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrayElements<'a> {
+    /// Numbers and vectors, as they are in memory: one after the other, in little-endian byte order.
+    Numbers(&'a [u8]),
+    References(&'a [u64]),
+}
+
 impl Store {
     pub fn rtt(&self, identity: u32) -> &Rtt {
         unsafe { &*self.roots.rtt_pointers[identity as usize] }
+    }
+
+    /// The identity of the type of a struct or an array.
+    pub fn type_of_object(&self, object: u64) -> u32 {
+        // SAFETY: The reference is that of a live object. The display of its type ends with the type itself.
+        unsafe {
+            let rtt = &*read::<*const Rtt>(object as *const c_void, 0);
+            *rtt.display.add(rtt.depth as usize)
+        }
+    }
+
+    /// The type of a struct or an array.
+    pub fn composite_type_of_object(&self, object: u64) -> &CompositeType {
+        &self.types[self.type_of_object(object) as usize].composite
+    }
+
+    /// The fields of a struct with their types. Packed ones are zero-extended.
+    pub fn fields_of_struct(&self, object: u64) -> impl ExactSizeIterator<Item = (Value, ValType)> {
+        let CompositeType::Struct(fields) = self.composite_type_of_object(object) else {
+            panic!("the object is a struct");
+        };
+        let rtt = self.rtt(self.type_of_object(object));
+        fields.iter().enumerate().map(move |(index, field)| {
+            let ty = field.storage.unpacked();
+            // SAFETY: The struct is live, and has the fields of its type.
+            let value = unsafe {
+                let data: *const u8 = read(object as *const c_void, OBJECT_DATA_OFFSET);
+                load_field(
+                    data.add(*rtt.field_offsets.add(index) as usize),
+                    *rtt.field_kinds.add(index),
+                    ty,
+                )
+            };
+            (value, ty)
+        })
+    }
+
+    pub fn length_of_array(&self, array: u64) -> u32 {
+        let rtt = self.rtt(self.type_of_object(array));
+        assert_eq!(rtt.kind, RTT_KIND_ARRAY, "the object is an array");
+        // SAFETY: The array is live.
+        unsafe { array_length(array) }
+    }
+
+    pub fn elements_of_array(&self, array: u64) -> ArrayElements<'_> {
+        let rtt = self.rtt(self.type_of_object(array));
+        let length = self.length_of_array(array) as usize;
+        // SAFETY: The array is live, and has as many elements of the kind of its type as its length says.
+        unsafe {
+            let data: *const u8 = read(array as *const c_void, OBJECT_DATA_OFFSET);
+            match *rtt.field_kinds {
+                STORAGE_REFERENCE | STORAGE_FUNCTION_REFERENCE => {
+                    ArrayElements::References(ak::slice_from_raw_parts(data.cast(), length))
+                }
+                _ => ArrayElements::Numbers(ak::slice_from_raw_parts(data, length * rtt.size as usize)),
+            }
+        }
+    }
+
+    /// Sets all elements of an array. Returns false if the array has another number of elements, or elements of another
+    /// kind.
+    #[must_use]
+    pub(super) fn set_elements_of_array(&mut self, array: u64, elements: ArrayElements<'_>) -> bool {
+        let fits = match (self.elements_of_array(array), elements) {
+            (ArrayElements::Numbers(old), ArrayElements::Numbers(new)) => old.len() == new.len(),
+            (ArrayElements::References(old), ArrayElements::References(new)) => old.len() == new.len(),
+            _ => false,
+        };
+        if !fits {
+            return false;
+        }
+        // SAFETY: The array is live, and has room for exactly these elements.
+        unsafe {
+            let data: *mut u8 = read(array as *const c_void, OBJECT_DATA_OFFSET);
+            match elements {
+                ArrayElements::Numbers(bytes) => data.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()),
+                ArrayElements::References(references) => data
+                    .cast::<u64>()
+                    .copy_from_nonoverlapping(references.as_ptr(), references.len()),
+            }
+        }
+        true
     }
 
     /// Allocate a zeroed object of `data_size` bytes whose type is `rtt`, or return zero if it is too large.
@@ -361,14 +470,7 @@ impl Store {
         if object == 0 {
             return 0;
         }
-        let data = unsafe { read::<*mut u8>(object as *const c_void, OBJECT_DATA_OFFSET) };
-        for (index, value) in fields.iter().enumerate() {
-            unsafe {
-                let offset = *(*rtt).field_offsets.add(index);
-                let kind = *(*rtt).field_kinds.add(index);
-                store_field(data.add(offset as usize), kind, *value);
-            }
-        }
+        unsafe { set_fields(object, &*rtt, fields) };
         object
     }
 
@@ -405,12 +507,7 @@ impl Store {
 
     /// Make an exception with `tag` and the values of `payload` (in operand stack order), and return its reference.
     pub fn allocate_exception(&mut self, tag: TagAddress, payload: &[u64]) -> u64 {
-        let mut traces = Vec::with_capacity(payload.len());
-        // The slots are in operand stack order, the last parameter first.
-        for &param in self.tag(tag).ty.params.iter().rev() {
-            traces.push(trace_of(param, &self.types));
-            traces.extend(std::iter::repeat_n(TRACE_NONE, param.slot_count() as usize - 1));
-        }
+        let traces = self.traces_of_payload(tag);
         // NB: The collector follows the payload and frees it as long as the tag's parameters say it is.
         assert_eq!(
             payload.len(),
@@ -420,10 +517,49 @@ impl Store {
         self.libgc_on_thread_stack(|| allocate_exception(&self.heap, tag, payload, &traces))
     }
 
+    /// How the collector follows each slot of the payload of an exception with `tag` (TRACE_*).
+    pub(super) fn traces_of_payload(&self, tag: TagAddress) -> Vec<u8> {
+        let params = &self.tag(tag).ty.params;
+        let mut traces = Vec::with_capacity(params.len());
+        // The slots are in operand stack order, the last parameter first.
+        for &param in params.iter().rev() {
+            traces.push(trace_of(param, &self.types));
+            traces.extend(std::iter::repeat_n(TRACE_NONE, param.slot_count() as usize - 1));
+        }
+        traces
+    }
+
     /// The exception an exception reference refers to.
     pub fn exception(&self, reference: u64) -> Exception {
         exception(reference)
     }
+}
+
+/// Sets the first fields of a struct whose type is `rtt`.
+///
+/// # Safety
+///
+/// `object` must be a live struct reference of the type, which has a field for each of the values.
+pub(super) unsafe fn set_fields(object: u64, rtt: &Rtt, values: &[Value]) {
+    unsafe {
+        let data: *mut u8 = read(object as *const c_void, OBJECT_DATA_OFFSET);
+        for (index, &value) in values.iter().enumerate() {
+            let offset = *rtt.field_offsets.add(index);
+            store_field(data.add(offset as usize), *rtt.field_kinds.add(index), value);
+        }
+    }
+}
+
+/// The value of a field at `address` of storage `kind`, whose type is `ty` once it is read.
+unsafe fn load_field(address: *const u8, kind: u8, ty: ValType) -> Value {
+    let slots = unsafe {
+        if kind == STORAGE_V128 {
+            address.cast::<[u64; 2]>().read()
+        } else {
+            [read_number(address, kind), 0]
+        }
+    };
+    Value::from_slots(ty, &slots)
 }
 
 unsafe fn store_field(address: *mut u8, kind: u8, value: Value) {

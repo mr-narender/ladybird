@@ -13,11 +13,11 @@ use core::marker::PhantomData;
 use core::ops::Deref;
 use core::ptr::NonNull;
 
-use ak::Utf16String;
+use ak::{Utf16FlyString, Utf16String};
 use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{
-    ErrorKind, ErrorType, Gc, JS_HOST_OBJECT_WRAPPABLE_OFFSET, NodeClassIds, Object, Realm, Throw, ThrowCompletionOr,
-    Trace, Value, Visitor, Vm, wrappable_of,
+    ErrorKind, ErrorType, Gc, JS_HOST_OBJECT_WRAPPABLE_OFFSET, NodeClassIds, Object, Realm, Root, Throw,
+    ThrowCompletionOr, Trace, Value, Visitor, Vm, wrappable_of,
 };
 use libweb_rust::dom::bindings::{
     self as dom_bindings, CollectionFilter, HookException, KeptObject, NodeOrString, NodeOrStringKind,
@@ -32,16 +32,11 @@ use crate::bindings::conversions::{CppInterface, ToJs};
 use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::global_object::realm_window_associated_document;
 use crate::bindings::interface::{
-    ConstructedCppObject, Interface, InterfaceCell, Ref, SecurityCheckType, cell_from_abi, cell_into_abi,
-    perform_a_security_check,
+    ConstructedCppObject, Interface, Ref, SecurityCheckType, cell_from_abi, cell_into_abi, perform_a_security_check,
 };
-use crate::bindings::pending_exception::take_pending_exception;
-use crate::bindings::services::web_bindings_take_hook_exception;
-use crate::bindings::world::{BrandedCallContext, with_call_context};
+use crate::bindings::world::{BrandedCallContext, StoredValue};
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use crate::bindings::{Exception, WebIdlResult};
-use crate::webidl::dom_exception::AnyDOMException;
-use crate::webidl::promise::{SimpleExceptionType, simple_exception_value};
 
 /// A node that a binding runs on, receives or returns, as the start of its cell.
 ///
@@ -328,12 +323,12 @@ pub(crate) unsafe fn wrap_wrappable(cx: &BrandedCallContext<'_>, wrappable: NonN
     unsafe { wrap_wrappable_in_realm(cx.vm(), cx.realm(), wrappable) }
 }
 
-/// The object that LibWeb returned, a Bindings::GCAllocatedWrappable whose cell starts at `wrappable`, as its wrapper in
+/// The object that LibWeb returned, a Bindings::Wrappable whose cell starts at `wrappable`, as its wrapper in
 /// the wrapper world of the realm of the call context, if it is not null.
 ///
 /// # Safety
 ///
-/// `wrappable` must be null or the start of the cell of a live Bindings::GCAllocatedWrappable that implements the
+/// `wrappable` must be null or the start of the cell of a live Bindings::Wrappable that implements the
 /// interface that the IDL names where the value is used.
 #[inline(always)]
 pub(crate) unsafe fn wrapped_cpp_object(cx: &BrandedCallContext<'_>, wrappable: *mut c_void) -> Option<CppInterface> {
@@ -350,29 +345,10 @@ pub(crate) fn current_global_object_associated_document(cx: &BrandedCallContext<
     realm_window_associated_document(cx.realm()).node()
 }
 
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub(crate) enum HTMLElementLocalName {
-    Audio = 0,
-    Body = 1,
-    Head = 2,
-    Html = 3,
-    Image = 4,
-    Option = 5,
-    Title = 6,
-}
-
-unsafe extern "C" {
-    /// Creates an element given the document, the local name of the element, and the HTML namespace.
-    fn web_dom_create_an_html_element(document: *mut c_void, element: HTMLElementLocalName) -> *mut c_void;
-}
-
+/// The result of creating an element given `document`, `local_name` and the HTML namespace.
 /// https://dom.spec.whatwg.org/#concept-create-element
-pub(crate) fn create_an_html_element(document: DomNode, local_name: HTMLElementLocalName) -> DomNode {
-    // SAFETY: The document is live.
-    let element = unsafe { web_dom_create_an_html_element(document.as_ptr(), local_name) };
-    // SAFETY: LibWeb returns a live element.
-    unsafe { DomNode::from_ptr(element) }.expect("LibWeb creates an element")
+pub(crate) fn create_an_html_element(document: DomNode, local_name: &Utf16FlyString) -> DomNode {
+    dom_bindings::create_element_in_html_namespace(document.on_main_thread(), document.cell(), local_name).into()
 }
 
 /// Sets an attribute value for the element using the local name and the value, as the attribute's local name, which
@@ -518,72 +494,28 @@ pub(crate) fn validate_and_extract_exception(error: u8) -> Exception {
     Exception::dom(name, message)
 }
 
-/// The exception that a step of a DOM algorithm that C++ runs threw, which `exception` holds, as the exception to
-/// throw in the current realm. The slot holds none afterwards.
-#[cold]
-#[inline(never)]
-pub(crate) fn hook_exception(vm: &Vm, exception: &mut HookException) -> Exception {
-    let realm = vm.current_realm().expect("a native function runs in a realm");
-    hook_exception_in_realm(realm, exception)
+/// A value that JavaScript code threw, as the DOM algorithms carry it up to the bindings. The heap does not trace the
+/// box that it is in, hence the root.
+type ThrownValue = Root<'static, StoredValue>;
+
+/// The exception of a DOM algorithm for a value that JavaScript code threw.
+pub(crate) fn hook_exception_of_thrown_value(value: Value) -> HookException {
+    HookException::Thrown(Box::new(ThrownValue::new(Vm::of_this_thread(), value.into())))
 }
 
-/// The exception that the slot holds, which LibWeb gives up, thrown in the realm, as the C++ bindings throw a
-/// WebIDL::Exception.
+/// The exception that a step of a DOM algorithm threw, as the exception to throw in the current realm.
 #[cold]
 #[inline(never)]
-pub(crate) fn hook_exception_in_realm(realm: Gc<Realm>, exception: &mut HookException) -> Exception {
-    Exception::Thrown(Throw::new(hook_exception_value(realm, exception)))
-}
-
-/// Drops the exception that the slot holds, for steps whose caller only needs to know that they threw.
-pub(crate) fn discard_hook_exception(exception: &mut HookException) {
-    let (mut simple_exception_type, mut message, mut dom_exception) = (0, 0, core::ptr::null_mut());
-    // SAFETY: The slot holds an exception, which LibWeb takes.
-    let kind = unsafe {
-        web_bindings_take_hook_exception(
-            core::ptr::from_mut(exception),
-            &mut simple_exception_type,
-            &mut message,
-            &mut dom_exception,
-        )
-    };
-    match kind {
-        // SAFETY: LibWeb hands over the message.
-        0 => drop(unsafe { Utf16String::from_raw_owned(message) }),
-        1 => {}
-        _ => drop(take_pending_exception()),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn hook_exception_value(realm: Gc<Realm>, exception: &mut HookException) -> Value {
-    debug_assert!(exception.holds_exception());
-    let (mut simple_exception_type, mut message, mut dom_exception) = (0, 0, core::ptr::null_mut());
-    // SAFETY: The slot holds an exception, which LibWeb takes.
-    let kind = unsafe {
-        web_bindings_take_hook_exception(
-            core::ptr::from_mut(exception),
-            &mut simple_exception_type,
-            &mut message,
-            &mut dom_exception,
-        )
-    };
-    let vm = Vm::of_this_thread();
-    match kind {
-        // NB: The C++ bindings created the error of a simple exception in the current realm.
-        // SAFETY: LibWeb hands over the message.
-        0 => simple_exception_value(
-            vm,
-            vm.current_realm().expect("a native function runs in a realm"),
-            SimpleExceptionType::from_raw(simple_exception_type),
-            unsafe { Utf16String::from_raw_owned(message) },
-        ),
-        1 => {
-            // SAFETY: LibWeb writes a live DOMException.
-            let dom_exception = AnyDOMException::of_cell(unsafe { InterfaceCell::from_raw(dom_exception) });
-            Value::from_object(with_call_context(vm, realm, |cx| dom_exception.wrap(cx)))
+pub(crate) fn hook_exception(exception: HookException) -> Exception {
+    match exception {
+        HookException::None => unreachable!("a step threw"),
+        HookException::NotSupportedError(message) => Exception::dom("NotSupportedError", message),
+        HookException::TypeError(message) => Exception::TypeError(message),
+        HookException::Thrown(value) => {
+            let value = value
+                .downcast::<ThrownValue>()
+                .expect("hook_exception_of_thrown_value() boxed it");
+            Exception::Thrown(Throw::new(value.get().raw()))
         }
-        _ => take_pending_exception(),
     }
 }

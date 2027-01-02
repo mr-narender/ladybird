@@ -9,8 +9,6 @@
 
 use crate::dom::document::{UpdateLayoutReason, update_layout, update_layout_if_needed_for_node};
 use crate::dom::element_visibility::is_in_content_visibility_hidden_skipped_contents;
-use crate::dom::entry_node::EntryNode;
-use crate::dom::entry_node::EntryRange;
 use std::collections::HashSet;
 use std::ptr::NonNull;
 
@@ -22,11 +20,13 @@ use crate::css::property_metadata::{property_id, property_name};
 use crate::css::serialize::serialize_style_value_to_utf16;
 use crate::dom::adopt::adopt;
 use crate::dom::attributes::remove_an_attribute_by_name;
+use crate::dom::bindings::{OnMainThread, may_run_script_and_node};
 use crate::dom::editability::editing_host;
 use crate::dom::element_core::Attribute;
 use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
 use crate::dom::flat_tree::{BoundaryPlace, Document, FlatRange, FlatTree};
 use crate::dom::html_serialization::html_fragment_serialization;
+use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_objects::{create_document_fragment, create_text};
 use crate::dom::node_ref::NodeRef;
@@ -69,6 +69,7 @@ use crate::render_state::DocumentHost;
 use crate::selection::caret_navigation::read_layout_for_editing;
 use crate::selection::core::{get_selection, selection_range_of};
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use ak::character_types::is_ascii_space;
 
 const SPACE: u16 = b' ' as u16;
@@ -82,7 +83,7 @@ fn length_of(main_thread: &MainThread<'_>, node: NodeRef) -> usize {
 
 /// The serialization of the resolved value `value` of a property, as CSS::StyleValue::to_string() makes it in the
 /// normal serialization mode.
-fn serialized_resolved_value(main_thread: &mut MainThread<'_>, node: NodeRef, property: u16) -> Option<Vec<u16>> {
+fn serialized_resolved_value(main_thread: &mut MayRunScript<'_>, node: NodeRef, property: u16) -> Option<Vec<u16>> {
     resolved_value(main_thread, node, property).map(|value| serialize_style_value_to_utf16(value.data()))
 }
 
@@ -627,7 +628,7 @@ fn serialize_as_plain_text(
 }
 
 /// The text that copying what is selected from `start` to `end` puts on the clipboard, reading the layout as it is.
-fn serialize_as_plain_text_for_clipboard(
+pub(crate) fn serialize_as_plain_text_for_clipboard(
     main_thread: &mut MainThread<'_>,
     start: BoundaryPoint,
     end: BoundaryPoint,
@@ -689,7 +690,7 @@ fn is_empty_or_clipped_paragraph(main_thread: &MainThread<'_>, node: NodeRef) ->
 }
 
 fn insert_interchange_newline(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     parent: NodeRef,
     child: Option<NodeRef>,
@@ -704,13 +705,13 @@ fn insert_interchange_newline(
     history::insert_staging_node_before(main_thread, line_break, parent, child);
 }
 
-fn replace_with_interchange_newline(main_thread: &mut MainThread<'_>, document: NodeRef, node: NodeRef) {
+fn replace_with_interchange_newline(main_thread: &mut MayRunScript<'_>, document: NodeRef, node: NodeRef) {
     let parent = node.parent().expect("the node has a parent");
     insert_interchange_newline(main_thread, document, parent, Some(node));
     history::remove_staging_node(main_thread, node);
 }
 
-fn append_staging_child(main_thread: &mut MainThread<'_>, parent: NodeRef, child: NodeRef) {
+fn append_staging_child(main_thread: &mut MayRunScript<'_>, parent: NodeRef, child: NodeRef) {
     history::insert_staging_node_before(main_thread, child, parent, None);
 }
 
@@ -751,7 +752,7 @@ impl SerializationRange {
 }
 
 fn normalize_content_after_interchange_newline(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     range: SerializationRange,
     fragment: NodeRef,
 ) {
@@ -845,7 +846,7 @@ struct StyledMarkupSelection {
     serialization_range: SerializationRange,
 }
 
-fn needs_interchange_newline_after(main_thread: &mut MainThread<'_>, position: &VisiblePosition) -> bool {
+fn needs_interchange_newline_after(main_thread: &mut MayRunScript<'_>, position: &VisiblePosition) -> bool {
     let Some(next) = position.next(main_thread) else {
         return false;
     };
@@ -859,7 +860,7 @@ fn needs_interchange_newline_after(main_thread: &mut MainThread<'_>, position: &
 }
 
 impl StyledMarkupSelection {
-    fn new(main_thread: &mut MainThread<'_>, start: BoundaryPoint, end: BoundaryPoint) -> Self {
+    fn new(main_thread: &mut MayRunScript<'_>, start: BoundaryPoint, end: BoundaryPoint) -> Self {
         let visible_start = VisiblePosition::create(main_thread, start);
         let visible_end = VisiblePosition::create(main_thread, end);
         let previous_visible_end = visible_end.previous(main_thread);
@@ -886,7 +887,7 @@ impl StyledMarkupSelection {
         }
     }
 
-    fn contains_only_interchange_newline(&self, main_thread: &mut MainThread<'_>) -> bool {
+    fn contains_only_interchange_newline(&self, main_thread: &mut MayRunScript<'_>) -> bool {
         if !needs_interchange_newline_after(main_thread, &self.visible_start) {
             return false;
         }
@@ -896,11 +897,11 @@ impl StyledMarkupSelection {
         self.visible_start.deep_equivalent() == previous_visible_end.deep_equivalent()
     }
 
-    fn has_leading_interchange_newline(&self, main_thread: &mut MainThread<'_>) -> bool {
+    fn has_leading_interchange_newline(&self, main_thread: &mut MayRunScript<'_>) -> bool {
         needs_interchange_newline_after(main_thread, &self.visible_start)
     }
 
-    fn has_trailing_interchange_newline(&self, main_thread: &mut MainThread<'_>) -> bool {
+    fn has_trailing_interchange_newline(&self, main_thread: &mut MayRunScript<'_>) -> bool {
         self.previous_visible_end
             .is_some_and(|previous_visible_end| needs_interchange_newline_after(main_thread, &previous_visible_end))
     }
@@ -943,7 +944,7 @@ fn should_serialize_node(main_thread: &MainThread<'_>, node: NodeRef) -> bool {
 }
 
 impl StyledMarkupAccumulator<'_, '_> {
-    fn build(&mut self, main_thread: &mut MainThread<'_>) {
+    fn build(&mut self, main_thread: &mut MayRunScript<'_>) {
         let common_ancestor = self.range.common_ancestor();
         if is_character_data(common_ancestor) {
             self.append_selected_node(main_thread, common_ancestor, self.fragment, false);
@@ -960,7 +961,7 @@ impl StyledMarkupAccumulator<'_, '_> {
 
     fn append_selected_node(
         &mut self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         source: NodeRef,
         destination_parent: NodeRef,
         fully_selected: bool,
@@ -1053,7 +1054,7 @@ impl StyledMarkupAccumulator<'_, '_> {
     /// full where `fully_selected` says so, and answers whether that emitted content.
     fn append_selected_children(
         &mut self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         source: NodeRef,
         destination_parent: NodeRef,
         fully_selected: bool,
@@ -1069,7 +1070,7 @@ impl StyledMarkupAccumulator<'_, '_> {
         emitted_content
     }
 
-    fn remove_partial_block_transport_wrapper(&self, main_thread: &mut MainThread<'_>) {
+    fn remove_partial_block_transport_wrapper(&self, main_thread: &mut MayRunScript<'_>) {
         let fragment = self.fragment;
         let mut block = fragment.first_child();
         if block.is_some_and(is_interchange_newline) {
@@ -1174,7 +1175,7 @@ fn skip_whitespace_text(main_thread: &MainThread<'_>, node: Option<NodeRef>) -> 
 }
 
 fn annotate_interchange_newlines(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     selection: &StyledMarkupSelection,
     fragment: NodeRef,
     skipped_unrendered_text: SkippedUnrenderedText,
@@ -1277,7 +1278,7 @@ fn annotate_interchange_newlines(
     }
 }
 
-fn restore_leading_interchange_newline_ancestry(main_thread: &mut MainThread<'_>, fragment: NodeRef) {
+fn restore_leading_interchange_newline_ancestry(main_thread: &mut MayRunScript<'_>, fragment: NodeRef) {
     let Some(marker) = core::iter::successors(fragment.first_child(), |node| node.first_child())
         .find(|&node| is_br(node))
         .filter(|&node| has_class(node, "Apple-interchange-newline"))
@@ -1298,7 +1299,7 @@ fn restore_leading_interchange_newline_ancestry(main_thread: &mut MainThread<'_>
     }
 }
 
-fn wrap_cloned_list_items(main_thread: &mut MainThread<'_>, common_ancestor: NodeRef, fragment: NodeRef) {
+fn wrap_cloned_list_items(main_thread: &mut MayRunScript<'_>, common_ancestor: NodeRef, fragment: NodeRef) {
     if fragment.first_child().is_none() || !fragment.children().all(is_li) {
         return;
     }
@@ -1316,7 +1317,7 @@ fn wrap_cloned_list_items(main_thread: &mut MainThread<'_>, common_ancestor: Nod
     append_staging_child(main_thread, fragment, list_wrapper);
 }
 
-fn encode_empty_list_item_boundaries(main_thread: &mut MainThread<'_>, document: NodeRef, fragment: NodeRef) {
+fn encode_empty_list_item_boundaries(main_thread: &mut MayRunScript<'_>, document: NodeRef, fragment: NodeRef) {
     with_rooted_nodes(main_thread, |main_thread, lists| {
         for list in fragment.children().filter(|&child| is_list(child)) {
             lists.push(list);
@@ -1355,7 +1356,7 @@ fn encode_empty_list_item_boundaries(main_thread: &mut MainThread<'_>, document:
 /// Sorts the copies of the serialized text into those whose source preserves line breaks, and those whose source has no
 /// rendered line.
 fn classify_cloned_text_for_interchange(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     serialized_text: &RootedNodes<'_>,
     text_with_preserved_breaks: &mut RootedNodes<'_>,
     unrendered_text: &mut RootedNodes<'_>,
@@ -1383,7 +1384,7 @@ fn classify_cloned_text_for_interchange(
 }
 
 fn protect_collapsible_whitespace_for_interchange(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     fragment: NodeRef,
     text_with_preserved_breaks: &RootedNodes<'_>,
 ) {
@@ -1429,7 +1430,7 @@ fn protect_collapsible_whitespace_for_interchange(
 
 /// The fragment serializing algorithm steps for `node`, given false for require well-formed.
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#fragment-serializing-algorithm-steps
-fn serialize_fragment(main_thread: &mut MainThread<'_>, node: NodeRef) -> Vec<u16> {
+fn serialize_fragment(main_thread: &mut MayRunScript<'_>, node: NodeRef) -> Vec<u16> {
     // 1. Let context document be the value of node's node document.
     let context_document = node.document();
 
@@ -1446,7 +1447,7 @@ fn serialize_fragment(main_thread: &mut MainThread<'_>, node: NodeRef) -> Vec<u1
 /// The styled markup the rendered selection `range`, which is not collapsed, serializes to for rich clipboard
 /// interchange, with the layout up to date for its common ancestor. Unlike DOM fragment serialization, this preserves
 /// visual paragraph boundaries, collapsible whitespace, list structure, and formatting inherited from outside a range.
-fn serialize_styled_markup_for_clipboard(main_thread: &mut MainThread<'_>, range: &RangeCell) -> Vec<u16> {
+fn serialize_styled_markup_for_clipboard(main_thread: &mut MayRunScript<'_>, range: &RangeCell) -> Vec<u16> {
     let ((start_node, start_offset), (end_node, end_offset)) = range_boundary_points(main_thread, range);
     let start = (NodeRef::from(start_node), start_offset);
     let end = (NodeRef::from(end_node), end_offset);
@@ -1485,7 +1486,7 @@ fn serialize_styled_markup_for_clipboard(main_thread: &mut MainThread<'_>, range
 }
 
 fn serialize_accumulated_fragment(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     selection: &StyledMarkupSelection,
     accumulator: &mut StyledMarkupAccumulator<'_, '_>,
     (start, end, common_ancestor): (BoundaryPoint, BoundaryPoint, NodeRef),
@@ -1594,19 +1595,8 @@ fn serialize_accumulated_fragment(
     serialize_fragment(main_thread, fragment)
 }
 
-/// The text/plain representation of `range` for the clipboard, as the raw word of a string the caller takes. The layout
-/// must be up to date.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_editing_serialize_range_as_plain_text_for_clipboard(range: EntryRange<'_>) -> usize {
-    let (mut main_thread, range) = range.enter();
-    let ((start_node, start_offset), (end_node, end_offset)) = range_boundary_points(&main_thread, range);
-    let start = (NodeRef::from(start_node), start_offset);
-    let end = (NodeRef::from(end_node), end_offset);
-    Utf16String::from_utf16(&serialize_as_plain_text_for_clipboard(&mut main_thread, start, end)).into_raw()
-}
-
 /// The text that is selected in `document`, as it is copied. Updates the layout.
-pub(crate) fn selected_text(main_thread: &mut MainThread<'_>, document: NodeRef) -> Utf16String {
+pub(crate) fn selected_text(main_thread: &mut MayRunScript<'_>, document: NodeRef) -> Utf16String {
     update_layout(main_thread, document, UpdateLayoutReason::NavigableSelectedText);
 
     if active_text_control(document).is_some_and(|control| {
@@ -1628,7 +1618,7 @@ pub(crate) fn selected_text(main_thread: &mut MainThread<'_>, document: NodeRef)
 
 /// The markup of what is selected in `document`, as it is copied, which is empty for a selection in a text control.
 /// Updates the layout.
-pub(crate) fn selected_html(main_thread: &mut MainThread<'_>, document: NodeRef) -> Utf16String {
+pub(crate) fn selected_html(main_thread: &mut MayRunScript<'_>, document: NodeRef) -> Utf16String {
     if selected_text_of_active_text_control(main_thread, document).is_some() {
         return Utf16String::default();
     }
@@ -1653,11 +1643,10 @@ pub(crate) fn selected_html(main_thread: &mut MainThread<'_>, document: NodeRef)
     Utf16String::from_utf16(&serialize_styled_markup_for_clipboard(main_thread, range))
 }
 
-/// The text that is selected in `document`, as it is copied, as the raw word of a string the caller takes, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_editing_selected_text(document: EntryNode<'_>) -> usize {
-    let (mut main_thread, document) = document.enter();
-    selected_text(&mut main_thread, document).into_raw()
+/// The text that is selected in `document`, as it is copied. Updates the layout.
+pub fn selected_text_of_document(cx: impl OnMainThread, document: &NodeCell) -> Utf16String {
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
+    selected_text(&mut main_thread, document)
 }
 
 /// The sanitizer configuration for clipboard markup. It leaves out the elements that would load, run or apply something.
@@ -1711,7 +1700,7 @@ fn is_unsafe_attribute(element: NodeRef, attribute: &Attribute) -> bool {
 /// The fragment that `html`, which the user pastes, parses to in the context of `range`, without the elements and
 /// attributes that would run script or load content.
 pub(crate) fn sanitize_clipboard_html(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     range: NonNull<RangeCell>,
     html: &Utf16String,
 ) -> NodeRef {

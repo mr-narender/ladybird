@@ -85,6 +85,8 @@ set(SOURCES
     NowPlayingInfo.cpp
     PageBackingStores.cpp
     PageHost.cpp
+    PageKeeper.cpp
+    PageSnapshotList.cpp
     PageTranslation.cpp
     PartitionedRequestServerClient.cpp
     PictureInPictureManager.cpp
@@ -149,6 +151,7 @@ set(SOURCES
     WebDriverBiDiNetwork.cpp
     WebDriverBiDiNetworkEvents.cpp
     WebDriverBrowserConnection.cpp
+    WebLockRegistry.cpp
     WebUI.cpp
     WebUI/AboutUI.cpp
     WebUI/ApplicationWebUI.cpp

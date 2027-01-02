@@ -20,6 +20,7 @@ use std::rc::Rc;
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 use libfetch_rust::infrastructure::http::response::RedirectTaint;
 use libhttp_rust::cache::parse_http_date;
+use libhttp_rust::cookie::parse_cookie;
 use libhttp_rust::header_list::HeaderListView;
 use libjs_rust::api::{
     EmbedderCell, EmbedderValue, Gc, GcWeak, MarkedVec, Trace, Value, Vm, date_from_time, hour_from_time, local_time,
@@ -52,6 +53,7 @@ use libweb_rust::html::navigable_container::about_blank;
 use libweb_rust::selection::core::selection_of_document;
 use libweb_rust::web_animations::TimelineRecordRef;
 use libwebcommon_rust::high_resolution_time::clocks::{coarsen_time, unsafe_shared_current_time};
+use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
 use super::collection::new_collection;
@@ -110,6 +112,7 @@ use crate::html::navigable::{
     CppBrowsingContext, CppNavigable, SameDocumentNavigationKind, marked_navigables,
     perform_url_and_history_update_steps,
 };
+use crate::html::navigation::navigation_of_node;
 use crate::html::navigation_params::CppNavigationParams;
 use crate::html::navigator::maximum_touch_points;
 use crate::html::policy_container::CppPolicyContainer;
@@ -153,13 +156,11 @@ unsafe extern "C" {
         original_host: *const FfiUrlHost,
     ) -> bool;
     fn web_bindings_document_page(document: *mut c_void) -> *mut c_void;
-    fn web_bindings_document_set_print_when_loaded(document: *mut c_void);
     fn web_html_document_allow_focus(document: *mut c_void) -> bool;
     fn web_bindings_document_is_allowed_to_use_feature(document: *mut c_void, feature: u8) -> bool;
     fn web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention(
         document: *mut c_void,
     ) -> bool;
-    fn web_bindings_document_has_been_destroyed(document: *mut c_void) -> bool;
     fn web_bindings_document_policy_container(document: *mut c_void) -> *mut c_void;
     /// A new Document whose relevant global object is `window`.
     fn web_dom_document_create_in_window(window: *mut c_void, is_html_document: bool) -> *mut c_void;
@@ -368,8 +369,13 @@ impl CppDocument {
 
     /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
     pub(crate) fn has_been_destroyed(&self) -> bool {
-        // SAFETY: The Document is live.
-        unsafe { web_bindings_document_has_been_destroyed(self.0.as_ptr()) }
+        // SAFETY: A Document is only used on the main thread.
+        dom_bindings::document_has_been_destroyed(unsafe { OnMainThreadByContract::new() }, self.cell())
+    }
+
+    pub(crate) fn cross_process_id(&self) -> CrossProcessId {
+        // SAFETY: A Document is only used on the main thread.
+        dom_bindings::document_cross_process_id(unsafe { OnMainThreadByContract::new() }, self.cell())
     }
 
     pub(crate) fn page(&self) -> CppPage {
@@ -464,6 +470,15 @@ impl CppDocument {
         }
     }
 
+    pub(crate) fn history_if_any(&self) -> Option<Ref<History>> {
+        // SAFETY: A Document is only used on the main thread, and it keeps a live History as this object.
+        unsafe {
+            let main_thread = OnMainThreadByContract::new();
+            let history = dom_bindings::kept_object_if_any(main_thread, self.cell(), KeptObject::History)?;
+            Some(Gc::from_non_null(history.cast()))
+        }
+    }
+
     /// https://html.spec.whatwg.org/multipage/webstorage.html#local-storage-holder
     /// https://html.spec.whatwg.org/multipage/webstorage.html#session-storage-holder
     pub(crate) fn storage_holder(&self, storage_type: StorageType) -> Option<Ref<Storage>> {
@@ -495,8 +510,12 @@ impl CppDocument {
 
     /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#print-when-loaded
     pub(crate) fn set_print_when_loaded(&self) {
-        // SAFETY: The Document is live.
-        unsafe { web_bindings_document_set_print_when_loaded(self.0.as_ptr()) };
+        dom_bindings::document_set_loading_flag(
+            on_main_thread(Vm::of_this_thread()),
+            self.cell(),
+            DocumentLoadingFlag::PrintWhenLoaded,
+            true,
+        );
     }
 
     /// https://html.spec.whatwg.org/multipage/interaction.html#allow-focus-steps
@@ -1113,14 +1132,9 @@ pub(crate) fn create_attribute_ns(
 
 unsafe extern "C" {
     fn web_dom_document_cookie_string(document: *mut c_void) -> usize;
-    fn web_dom_document_receive_set_cookie_string(document: *mut c_void, set_cookie_string: usize);
+    fn web_dom_document_reset_cookie_version(document: *mut c_void);
     fn web_dom_document_font_computer(document: *mut c_void) -> *mut c_void;
-    fn web_dom_document_default_view(document: *mut c_void) -> *mut c_void;
     fn web_dom_document_entry_document() -> *mut c_void;
-    fn web_dom_document_erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated(
-        document: *mut c_void,
-    );
-    fn web_dom_document_set_was_initial_about_blank_opened(document: *mut c_void);
     fn web_dom_document_set_navigation_id_for_webdriver_bidi_for_open(document: *mut c_void);
 }
 
@@ -1436,19 +1450,23 @@ pub(crate) fn set_cookie(this: &DomNode, cx: &BrandedCallContext<'_>, value: Usv
 
     // Otherwise, if the Document's origin is an opaque origin, the user agent must throw a "SecurityError" DOMException.
     // SAFETY: The node is a live document.
-    if unsafe { CppDocument::from_raw(document_ptr(this)) }
-        .origin()
-        .is_opaque()
-    {
+    let document = unsafe { CppDocument::from_raw(document_ptr(this)) };
+    if document.origin().is_opaque() {
         return Err(Exception::dom("SecurityError", "Document origin is opaque"));
     }
 
     // Otherwise, the user agent must act as it would when receiving a set-cookie-string for the document's URL via a
     // "non-HTTP" API, consisting of the new value encoded as UTF-8.
-    // SAFETY: The node is a live document, and the string is lent for the call.
-    unsafe {
-        web_dom_document_receive_set_cookie_string(document_ptr(this), value.as_utf16_string().raw_identity());
-    };
+    let url = document.shared_url();
+    if let Some(cookie) = parse_cookie(url.serialize_path(), &value.to_utf8()) {
+        let environment = document.relevant_settings_object();
+        document
+            .page()
+            .client()
+            .set_cookie_from_script(&environment, &url, cookie);
+        // SAFETY: The node is a live document.
+        unsafe { web_dom_document_reset_cookie_version(document_ptr(this)) };
+    }
     Ok(())
 }
 
@@ -1459,6 +1477,8 @@ pub(crate) fn ready_state(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdl
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-defaultview
 pub(crate) fn default_view(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
+    // If this's browsing context is null, then return null.
+    // 2. Return this's browsing context's WindowProxy object.
     // NB: The conversion to a JS value finds the object that scripts of the realm of the call see for the WindowProxy.
     let window_proxy = window_proxy_of_document(this);
     // SAFETY: LibWeb returns null or a live WindowProxy.
@@ -1467,8 +1487,10 @@ pub(crate) fn default_view(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdl
 
 /// The WindowProxy of the browsing context of `document`, or null where it has none.
 pub(crate) fn window_proxy_of_document(document: &DomNode) -> *mut c_void {
-    // SAFETY: The node is a live document.
-    unsafe { web_dom_document_default_view(document_ptr(document)) }
+    // SAFETY: A node is only used on the main thread.
+    dom_bindings::document_browsing_context(unsafe { OnMainThreadByContract::new() }, document.cell())
+        .and_then(BrowsingContextRef::window_proxy)
+        .map_or(core::ptr::null_mut(), NonNull::as_ptr)
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#designMode
@@ -1520,7 +1542,7 @@ pub(crate) fn root_element(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
 /// https://drafts.csswg.org/css-font-loading/#dom-documentorshadowroot-fonts
 pub(crate) fn fonts(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<FontFaceSet>> {
     // SAFETY: The node is a live document.
-    Ok(unsafe { font_computer(document_ptr(this)) }.fonts())
+    Ok(unsafe { font_computer(document_ptr(this)) }.fonts_for_script())
 }
 
 /// # Safety
@@ -1616,9 +1638,8 @@ pub(crate) fn import_node(
         BooleanOrImportNodeOptions::ImportNodeOptions(options) => (options.self_only, options.custom_element_registry),
     };
     let registry = registry.map(handle_of_registry);
-    let mut exception = HookException::new();
-    // SAFETY: The slot holds no exception, and the node is wrapped before anything calls
-    //         into C++.
+    let mut exception = HookException::None;
+    // SAFETY: The node is wrapped before anything calls into C++.
     match unsafe { dom_bindings::import_node(cx, this.cell(), node.cell(), registry, self_only, &mut exception) } {
         Ok(copy) => Ok(node_of(copy)),
         Err(ImportNodeError::IsADocumentOrShadowRoot) => Err(Exception::dom(
@@ -1630,7 +1651,7 @@ pub(crate) fn import_node(
             "'customElementRegistry' in ImportNodeOptions must either be scoped or the document's custom element registry.",
         )),
         Err(ImportNodeError::Append(validity)) => Err(validity_exception(validity)),
-        Err(ImportNodeError::Threw) => Err(hook_exception(cx.vm(), &mut exception)),
+        Err(ImportNodeError::Threw) => Err(hook_exception(exception)),
     }
 }
 
@@ -1818,21 +1839,14 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
 
     // 9. For each shadow-including inclusive descendant node of document, erase all event listeners and handlers
     //    given node.
-    dom_bindings::erase_all_event_listeners_and_handlers_of_shadow_including_inclusive_descendants(cx, document.cell());
-
     // 10. If document is the associated Document of document's relevant global object, then erase all event
     //     listeners and handlers given document's relevant global object.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    unsafe {
-        web_dom_document_erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated(
-            document_pointer,
-        );
-    }
+    dom_bindings::erase_all_event_listeners_and_handlers_for_document_open(cx, document.cell());
 
     // 11. If document has an active parser, then abort that parser.
     // SAFETY: The stack keeps the parser.
     if let Some(active_parser) = unsafe { dom_bindings::document_active_parser(cx, document.cell()) } {
-        active_parser.abort();
+        active_parser.abort(cx);
     } else {
         // AD-HOC: The parser of a document that a navigation loads is created once there's input for it, rather than
         //         along with the document, so it may not exist yet. Abort it before it exists: Drop its pending start,
@@ -1873,8 +1887,7 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
     // AD-HOC: Record that this document was an initial about:blank before document.open() cleared the flag, so the
     //         Navigation API can keep entries and events disabled.
     if dom_bindings::document_is_initial_about_blank(cx, document.cell()) {
-        // SAFETY: The node is a live document, and the bindings run on the main thread.
-        unsafe { web_dom_document_set_was_initial_about_blank_opened(document_pointer) };
+        navigation_of_node(cx.vm(), document.cell()).set_was_initial_about_blank_opened();
     }
 
     // 14. Set document's is initial about:blank to false.
@@ -2002,7 +2015,7 @@ pub(crate) fn close(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult
 
     // 6. Run the tokenizer, processing resulting tokens as they are emitted, and stopping when the tokenizer reaches
     //    the explicit "EOF" character or spins the event loop.
-    parser.run(false);
+    parser.run(cx, false);
 
     // INTEROP: Running the tokenizer can invoke author code which calls document.open(), replacing the parser.
     //          Blink, WebKit, and Gecko detach or terminate the old parser in this case, so do not attach its
@@ -2019,7 +2032,7 @@ pub(crate) fn close(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult
         return Ok(());
     }
 
-    parser.run_the_end();
+    parser.run_the_end(cx);
     Ok(())
 }
 
@@ -2139,7 +2152,7 @@ fn run_the_document_write_steps_from_step_9(
     //     the insertion point or when the processing of the tokenizer is aborted by the tree construction stage (this
     //     can happen if a script end tag token is emitted by the tokenizer).
     if !dom_bindings::document_has_pending_parsing_blocking_script(cx, document.cell()) {
-        parser.run(true);
+        parser.run(cx, true);
     }
     Ok(())
 }

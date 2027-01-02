@@ -29,7 +29,7 @@ use crate::animations::timing::{
     TimeValue, TimelineSample,
 };
 use crate::css::css_string::CssString;
-use crate::css::style_value::{RetainedStyleValueData, StyleValueData, retain_style_value};
+use crate::css::style_value::RetainedStyleValueData;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -118,9 +118,9 @@ fn would_change_nothing(
         ]
         .into_iter()
         .all(|(value, applied_value)| {
+            let value = value.cast::<crate::css::style_value::StyleValueData>();
             // SAFETY: Each is null or a value the plan holds live.
-            let value = unsafe { value.cast::<crate::css::style_value::StyleValueData>().as_ref() };
-            crate::css::style_value::optional_style_values_equal(value, applied_value.optional_data())
+            value == applied_value.pointer() || unsafe { value.as_ref() } == applied_value.optional_data()
         })
 }
 
@@ -145,13 +145,8 @@ impl AppliedAnimationDefinition {
     /// The values `definition` names must be null or live style values, and its keyframe set null or one the plan
     /// holds a reference to.
     pub(crate) unsafe fn retained(definition: &crate::css::style_compute::FfiComputedAnimation) -> Self {
-        let hold = |value: *const std::ffi::c_void| {
-            if value.is_null() {
-                return RetainedStyleValueData::none();
-            }
-            // SAFETY: Guaranteed by the caller; the handle takes the reference this retains.
-            unsafe { RetainedStyleValueData::from_retained_pointer(retain_style_value(value.cast::<StyleValueData>())) }
-        };
+        // SAFETY: Guaranteed by the caller.
+        let hold = |value: *const std::ffi::c_void| unsafe { RetainedStyleValueData::retaining(value.cast()) };
         let keyframe_set = definition.keyframe_set.cast::<KeyframeSet>();
         Self {
             values: AppliedAnimationValues::of(definition),
@@ -174,15 +169,9 @@ impl AppliedAnimationDefinition {
     #[must_use]
     pub(crate) fn applies_the_same_properties(&self, other: &Self) -> bool {
         self.values == other.values
-            && [
-                (&self.timing_function, &other.timing_function),
-                (&self.range_start_calculated, &other.range_start_calculated),
-                (&self.range_end_calculated, &other.range_end_calculated),
-            ]
-            .into_iter()
-            .all(|(value, other_value)| {
-                crate::css::style_value::optional_style_values_equal(value.optional_data(), other_value.optional_data())
-            })
+            && self.timing_function == other.timing_function
+            && self.range_start_calculated == other.range_start_calculated
+            && self.range_end_calculated == other.range_end_calculated
     }
 }
 

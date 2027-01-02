@@ -12,6 +12,7 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libweb_rust::dom::bindings::ScriptHook;
 
 use ak::Utf16String;
 use libgfx_rust::image_frame::ImageFrameHandle;
@@ -25,7 +26,6 @@ use super::message_port::MessagePort;
 use super::navigable;
 use super::navigable_scrolling;
 use super::rendering_update;
-use super::storage::Storage;
 use super::storage_event::{StorageEvent, StorageEventInit};
 use super::window::{PostedMessage, queue_posted_message};
 use crate::bindings::conversions::UsvString;
@@ -35,7 +35,6 @@ use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::Ref;
 use crate::bindings::interface::{InterfaceCell, cell_into_abi, wrap};
-use crate::bindings::pending_exception::completed_normally;
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
 use crate::bindings::world::with_call_context;
 use crate::bindings::wrapper;
@@ -60,7 +59,9 @@ use crate::page;
 use crate::page::pointers;
 use crate::storage_api::storage_key::StorageKey;
 use crate::svg::resource_document;
-use crate::trusted_types::trusted_type_policy::trusted_type_compliant_script_text;
+use crate::trusted_types::trusted_type_policy::{
+    trusted_type_compliant_script_text, trusted_types_compliant_attribute_value,
+};
 use crate::webidl;
 
 /// `frame` is a Gfx::DecodedImageFrame that the caller lends for the call, which the ImageBitmap keeps a copy of as its
@@ -146,27 +147,25 @@ pub extern "C" fn web_rust_message_port_pending_outgoing_message_count(port: &In
 
 /// The transfer steps of the MessagePort of a new channel to a worker, which C++ runs outside
 /// StructuredSerializeWithTransfer, into a data holder that holds no type, whose carrier it hands over. The data holder
-/// goes through the browser process, and the token in `out_parked_end_token` is for settling what became of it.
+/// goes through the browser process, and the token in `out_parked_end_token` is for settling what became of it. The
+/// port must not be detached.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_message_port_transfer_steps(
     settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     port: &InterfaceCell,
     may_leave_process: bool,
-    out_data_holder: &mut *mut c_void,
     out_parked_end_token: &mut u64,
-) -> bool {
+) -> *mut c_void {
     let vm = settings.vm();
     let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let port = port.object::<MessagePort>();
     with_call_context(vm, realm, |cx| {
         let data_holder = TransferDataHolder::new();
         let result = MessagePort::transfer_steps(&port, cx, &mut TransferDataWriter::new(&data_holder, realm, None));
-        if result.is_ok() {
-            let mut payload = data_holder.finish();
-            *out_parked_end_token = payload.park_channel_end(may_leave_process);
-            *out_data_holder = payload.into_cpp();
-        }
-        completed_normally(cx, result)
+        assert!(result.is_ok(), "the port of a new channel can be transferred");
+        let mut payload = data_holder.finish();
+        *out_parked_end_token = payload.park_channel_end(may_leave_process);
+        payload.into_cpp()
     })
 }
 
@@ -219,6 +218,7 @@ pub extern "C" fn web_rust_create_agent_vm() {
         animations: crate::animations::animation::HOOKS,
         clipboard: clipboard_actions::HOOKS,
         close_watchers: close_watcher::HOOKS,
+        create_range: crate::dom::range::create_range,
         custom_elements: custom_element_registry::HOOKS,
         discard_speculative_preloads: preload_entry::discard_speculative_preloads,
         document_lifecycle: document_lifecycle::HOOKS,
@@ -240,7 +240,7 @@ pub extern "C" fn web_rust_create_agent_vm() {
         page: page::HOOKS,
         pointers: pointers::key_input::HOOKS,
         promises: webidl::promise::HOOKS,
-        run_linked_resource_steps: html_link_element::run_linked_resource_steps,
+        run_linked_resource_steps: ScriptHook::new(html_link_element::run_linked_resource_steps),
         rendering_update: rendering_update::HOOKS,
         resource_documents: resource_document::HOOKS,
         scripts: html_script_element::HOOKS,
@@ -249,6 +249,7 @@ pub extern "C" fn web_rust_create_agent_vm() {
         security: SecurityHooks {
             inline_behavior_is_blocked,
             trusted_type_compliant_script_text,
+            trusted_types_compliant_attribute_value: ScriptHook::new(trusted_types_compliant_attribute_value),
         },
         windows: window::HOOKS,
     });
@@ -294,6 +295,7 @@ pub extern "C" fn web_rust_shut_down_agent() {
     crate::html::broadcast_channel::forget_broadcast_channels_of_agent();
     crate::html::event_source::forget_event_sources_of_agent();
     crate::html::window::forget_windows_of_agent();
+    crate::canvas_2d::context_loss::forget_contexts_of_agent();
     crate::web_gl::context_loss::forget_contexts_of_agent();
     crate::web_sockets::web_socket::forget_web_sockets_of_agent();
     crate::service_worker::shut_down_service_workers_of_agent();
@@ -338,27 +340,6 @@ pub unsafe extern "C" fn web_rust_broadcast_channel_deliver_message_locally(
         },
     });
     BroadcastChannel::deliver_message_locally(vm, message, None);
-}
-
-/// Calls `on_item` with each key of the map of the Storage object and its value, raw AK::Utf16Strings that Rust lends
-/// for the call.
-///
-/// # Safety
-///
-/// `storage` must be the live cell of a Storage object.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_html_storage_for_each_item(
-    storage: &InterfaceCell,
-    ctx: *mut c_void,
-    on_item: unsafe extern "C" fn(*mut c_void, usize, usize),
-) {
-    let map = storage.implementation::<Storage>().map();
-    for key in map.keys() {
-        if let Some(value) = map.get(&key) {
-            // SAFETY: The strings outlive the call.
-            unsafe { on_item(ctx, key.raw_identity(), value.raw_identity()) };
-        }
-    }
 }
 
 pub(crate) fn create_storage_event_for_create_event(vm: &Vm) -> Ref<StorageEvent> {

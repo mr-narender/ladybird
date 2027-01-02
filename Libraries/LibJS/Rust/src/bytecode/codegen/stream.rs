@@ -16,6 +16,10 @@
 //! on the stack right before it happens. A copy made in one arm of a branch would not happen in the other arm, so
 //! before a branch inside an expression the locals on the stack that both arms need get copied.
 
+pub(crate) mod lazy_environment;
+
+use lazy_environment::LazyEnvironment;
+
 use crate::ast::BinaryOp;
 use crate::ast::DeclarationKind;
 use crate::ast::LogicalOp;
@@ -65,6 +69,7 @@ use super::members::*;
 use super::names::NameClass;
 use super::nodes::Property;
 use super::operators::emit_binary_op;
+use super::scope::CodeScope;
 use super::scope::Identifier;
 
 const UNBOUND: u32 = u32::MAX;
@@ -73,6 +78,7 @@ const UNBOUND: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug)]
 pub enum ValKind {
     Value(Operand),
+    NegatedTest(Operand),
     Callee {
         callee: Operand,
         this_value: Operand,
@@ -93,6 +99,8 @@ pub enum ValKind {
     /// `this`, on its way to being what a property of `super` gets looked up for.
     SuperThis,
     BuiltinCallee(BuiltinOperation),
+    /// The iterator of a builtin's `for (const value of IterateDirect(iterator))`.
+    DirectIterator(Operand),
     /// `arguments`, about to be the base of `arguments.length` or `arguments[key]`.
     FrameArguments(ArgumentsKind),
 }
@@ -139,6 +147,7 @@ pub enum NameTargetKind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResultUse {
     Value,
+    Return,
     Discard,
     Test,
 }
@@ -181,10 +190,15 @@ impl Val {
     fn operand(&self) -> Operand {
         match self.kind {
             ValKind::Value(operand)
+            | ValKind::DirectIterator(operand)
             | ValKind::Callee { callee: operand, .. }
             | ValKind::ObjectLiteral { object: operand, .. }
             | ValKind::ArrayList { array: operand, .. } => operand,
-            ValKind::Target(_) | ValKind::SuperThis | ValKind::BuiltinCallee(_) | ValKind::FrameArguments(_) => {
+            ValKind::NegatedTest(_)
+            | ValKind::Target(_)
+            | ValKind::SuperThis
+            | ValKind::BuiltinCallee(_)
+            | ValKind::FrameArguments(_) => {
                 unreachable!("this is no value")
             }
         }
@@ -195,6 +209,8 @@ impl Val {
     fn for_each_read_operand(&mut self, mut visit: impl FnMut(&mut Operand)) {
         match &mut self.kind {
             ValKind::Value(operand)
+            | ValKind::NegatedTest(operand)
+            | ValKind::DirectIterator(operand)
             | ValKind::ObjectLiteral { object: operand, .. }
             | ValKind::ArrayList { array: operand, .. } => visit(operand),
             ValKind::Callee { callee, this_value } => {
@@ -277,7 +293,12 @@ impl Stream {
     /// Rewrites a function with more frame slots than operands can name: what reads or writes one of the others
     /// goes through a low temporary and a `MovWide`, and instructions are in their final form afterwards.
     /// The temporaries come right after the reserved registers, and everything else moves up to make room.
-    fn spill_wide_slots(&mut self, frame: FrameLayout, new_constant_indices: &[u32]) -> FrameLayout {
+    fn spill_wide_slots(
+        &mut self,
+        frame: FrameLayout,
+        new_constant_indices: &[u32],
+        lazy_environment: Option<&mut LazyEnvironment>,
+    ) -> FrameLayout {
         let code = &mut self.current;
         let mut bytes = core::mem::take(&mut code.bytes);
         let mut noted = core::mem::take(&mut code.operand_positions);
@@ -291,6 +312,7 @@ impl Stream {
         loop {
             let needed = instructions
                 .iter()
+                .filter(|instruction| !instruction.is_move(&bytes))
                 .map(|instruction| {
                     let wide = fields_of(instruction)
                         .iter()
@@ -308,46 +330,52 @@ impl Stream {
         let mut result = Vec::with_capacity(bytes.len() + bytes.len() / 4);
         let mut edits: Vec<SpillEdit> = Vec::new();
         let mut writes_after = Vec::new();
-        let mut delta = 0;
         for instruction in &instructions {
             let (at, length, fields) = (instruction.at, instruction.length, fields_of(instruction));
-            let mut next_temporary = Register::RESERVED_COUNT;
-            for field in fields {
-                let slot = field.slot_with_temporaries(temporaries);
-                if slot < FIRST_WIDE_SLOT {
-                    write_slot(&mut bytes, field.at, slot);
-                    continue;
+            let before = u32_from_usize(result.len()) - at;
+            let copy;
+            let slot_of = |field: &SpilledField| field.slot_with_temporaries(temporaries);
+            // NB: MovWide can name both slots directly, without a temporary on either side of the move.
+            if instruction.is_move(&bytes) && fields.iter().any(|field| slot_of(field) >= FIRST_WIDE_SLOT) {
+                copy = before;
+                put_wide_move(&mut result, slot_of(&fields[0]), slot_of(&fields[1]));
+            } else {
+                let mut next_temporary = Register::RESERVED_COUNT;
+                for field in fields {
+                    let slot = slot_of(field);
+                    if slot < FIRST_WIDE_SLOT {
+                        write_slot(&mut bytes, field.at, slot);
+                        continue;
+                    }
+                    let temporary = next_temporary;
+                    next_temporary += 1;
+                    if field.reads {
+                        put_wide_move(&mut result, temporary, slot);
+                    }
+                    if field.writes {
+                        writes_after.push((slot, temporary));
+                    }
+                    write_slot(&mut bytes, field.at, temporary);
                 }
-                let temporary = next_temporary;
-                next_temporary += 1;
-                if field.reads {
-                    put_wide_move(&mut result, temporary, slot);
+                copy = u32_from_usize(result.len()) - at;
+                result.extend_from_slice(&bytes[at as usize..(at + length) as usize]);
+                for (slot, temporary) in writes_after.drain(..) {
+                    put_wide_move(&mut result, slot, temporary);
                 }
-                if field.writes {
-                    writes_after.push((slot, temporary));
-                }
-                write_slot(&mut bytes, field.at, temporary);
             }
-            let copy = u32_from_usize(result.len());
-            result.extend_from_slice(&bytes[at as usize..(at + length) as usize]);
-            let spilled = next_temporary != Register::RESERVED_COUNT;
-            for (slot, temporary) in writes_after.drain(..) {
-                put_wide_move(&mut result, slot, temporary);
-            }
-            if spilled {
-                let after = u32_from_usize(result.len()) - (at + length);
+            let after = u32_from_usize(result.len()) - (at + length);
+            if after != before {
                 edits.push(SpillEdit {
                     at,
                     length,
-                    before: delta,
-                    copy: copy - at,
+                    before,
+                    copy,
                     after,
                 });
-                delta = after;
             }
         }
 
-        // NB: Only instructions that got moves around them are in `edits`: the others moved with the one before them.
+        // NB: Only instructions that grew are in `edits`: the others moved with the one before them.
         let edit_of = |offset: u32| edits[..edits.partition_point(|edit| edit.at <= offset)].last();
         let start_of = |offset: u32| match edit_of(offset) {
             Some(edit) if edit.at == offset => offset + edit.before,
@@ -386,6 +414,9 @@ impl Stream {
             range.start_offset = start_of(range.start_offset);
             range.end_offset = start_of(range.end_offset);
         }
+        if let Some(lazy_environment) = lazy_environment {
+            lazy_environment.relocate(temporaries, start_of);
+        }
         code.bytes = result;
         FrameLayout {
             register_count: frame.register_count + temporaries,
@@ -412,7 +443,7 @@ impl SpilledField {
     }
 }
 
-/// An instruction that got moves around it, and how far the code moved.
+/// An instruction that grew, and how far the code moved.
 struct SpillEdit {
     at: u32,
     length: u32,
@@ -429,6 +460,12 @@ struct SpilledInstruction {
     at: u32,
     length: u32,
     fields: core::ops::Range<usize>,
+}
+
+impl SpilledInstruction {
+    fn is_move(&self, bytes: &[u8]) -> bool {
+        bytes[self.at as usize] == OpCode::Mov as u8
+    }
 }
 
 /// The instructions of `bytes`, and the operands of all of them.
@@ -698,6 +735,7 @@ pub(super) struct Disposal {
 #[derive(Clone, Copy)]
 enum BranchResult {
     Value(Operand),
+    Return,
     Discard,
     Test,
 }
@@ -712,9 +750,18 @@ pub(super) struct BranchExpression {
     shared: Option<LogicalOp>,
 }
 
+fn negated_logical_operator(operator: LogicalOp) -> LogicalOp {
+    match operator {
+        LogicalOp::And => LogicalOp::Or,
+        LogicalOp::Or => LogicalOp::And,
+        LogicalOp::NullishCoalescing => unreachable!("a nullish test does not decide truthiness"),
+    }
+}
+
 /// The test of a loop, with the branches of a logical expression that it took over.
 pub(super) struct Test {
     value: Operand,
+    negated: bool,
     shared: Option<(LogicalOp, Label)>,
 }
 
@@ -1174,7 +1221,7 @@ impl Generator<'_> {
         let (completion_type, completion_value, body) =
             (finally.completion_type, finally.completion_value, finally.body);
         if exit == Exit::Return {
-            self.emit_mov(completion_value, value);
+            self.move_value_to(completion_value, value);
         }
         let kind = self.context.constants.add_i32(finally_exit_kind(position));
         self.emit_mov(completion_type, kind);
@@ -1365,7 +1412,7 @@ impl Generator<'_> {
     /// Calls `callee` with `arguments` and puts the result in `dst`.
     pub(super) fn put_call(&mut self, dst: Operand, callee: Operand, this_value: Operand, arguments: &[Operand]) {
         let call_feedback = self.next_call_feedback();
-        self.put(op::Call {
+        self.put_with_destination(op::Call {
             call_feedback,
             dst,
             callee,
@@ -1498,12 +1545,12 @@ impl Generator<'_> {
     #[inline(always)]
     fn before_write_to_local(&mut self, local: Operand) {
         if !self.context.stream.values.is_empty() {
-            self.copy_from_stack(0, |operand| operand == local);
+            self.copy_from_stack(0, |_, operand| operand == local);
         }
     }
 
     /// Copies each operand that `needs_copy` below the top `exempt_count` values on the stack.
-    fn copy_from_stack(&mut self, exempt_count: usize, needs_copy: impl Fn(Operand) -> bool) {
+    fn copy_from_stack(&mut self, exempt_count: usize, needs_copy: impl Fn(&CodeScope, Operand) -> bool) {
         let mut copies = core::mem::take(&mut self.context.stream.spare_local_copies);
         copies.clear();
         let value_count = self.context.stream.values.len();
@@ -1511,7 +1558,7 @@ impl Generator<'_> {
             let mut value = self.context.stream.values[index];
             if index + exempt_count < value_count {
                 value.for_each_read_operand(|operand| {
-                    if needs_copy(*operand) {
+                    if needs_copy(&self.context.scope, *operand) {
                         *operand = self.copy_once(*operand, &mut copies);
                     }
                 });
@@ -1540,7 +1587,7 @@ impl Generator<'_> {
     }
 
     fn copy_locals_below(&mut self, exempt_count: usize) {
-        self.copy_from_stack(exempt_count, |operand| operand.is_local() || operand.is_argument());
+        self.copy_from_stack(exempt_count, CodeScope::may_be_overwritten);
     }
 
     /// Makes `dst` hold `value`, which is either in a temporary that the last instruction wrote or takes a move.
@@ -1824,6 +1871,7 @@ impl Generator<'_> {
         match ident {
             Identifier::Local { slot, initialized, .. } => {
                 self.check_local_is_initialized(slot, initialized);
+                self.context.scope.note_local_read(slot);
                 self.push_value(slot, first_temporary);
             }
             Identifier::Global(name) => {
@@ -1863,6 +1911,7 @@ impl Generator<'_> {
         match ident {
             Identifier::Local { slot, initialized, .. } => {
                 self.check_local_is_initialized(slot, initialized);
+                self.context.scope.note_local_read(slot);
                 self.push_result_of(first_temporary, |dst| op::Typeof { dst, src: slot });
             }
             Identifier::Global(name) => {
@@ -2174,6 +2223,10 @@ impl Generator<'_> {
         if let ValKind::BuiltinCallee(operation) = callee.kind {
             self.with_operands(argument_count, |generator, arguments| {
                 generator.pop_value();
+                if let (BuiltinOperation::IterateDirect, [iterator]) = (operation, arguments) {
+                    generator.push(ValKind::DirectIterator(*iterator), callee.first_temporary);
+                    return;
+                }
                 generator.push_result(callee.first_temporary, |generator, dst| {
                     generator.emit_builtin_operation(operation, arguments, dst);
                 });
@@ -2182,13 +2235,8 @@ impl Generator<'_> {
         }
         self.with_operands(argument_count, |generator, arguments| {
             let (callee, this_value, first_temporary) = generator.pop_callee();
-            let call_feedback = generator.next_call_feedback();
-            generator.push_result_of(first_temporary, |dst| op::Call {
-                call_feedback,
-                dst,
-                callee,
-                this_value,
-                arguments,
+            generator.push_result(first_temporary, |generator, dst| {
+                generator.put_call(dst, callee, this_value, arguments);
             });
         });
     }
@@ -2248,22 +2296,24 @@ impl Generator<'_> {
         });
     }
 
-    /// A call of what is on top of the stack with what the rest parameter `rest`, the argument `rest_index`, iterates
-    /// over: `f(...rest)`.
-    pub(super) fn call_with_rest_arguments(&mut self, rest: Operand, rest_index: u32) {
-        let (callee, this_value, first_temporary) = self.pop_callee();
-        let call_feedback = self.next_call_feedback();
-        // NB: Only a call that is emitted counts, as only its operands count as uses of the rest parameter.
-        if !self.is_stream_dead() {
-            self.context.stream.calls_with_rest_arguments += 1;
-        }
-        self.push_result_of(first_temporary, |dst| op::CallWithRestArguments {
-            call_feedback,
-            dst,
-            callee,
-            this_value,
-            rest,
-            rest_index,
+    /// A call that spreads the rest parameter after `count` explicit arguments.
+    pub(super) fn call_with_rest_arguments(&mut self, rest: Operand, rest_index: u32, count: usize) {
+        self.with_operands(count, |generator, arguments| {
+            let (callee, this_value, first_temporary) = generator.pop_callee();
+            let call_feedback = generator.next_call_feedback();
+            // NB: Only a call that is emitted counts, as only its operands count as uses of the rest parameter.
+            if !generator.is_stream_dead() {
+                generator.context.stream.calls_with_rest_arguments += 1;
+            }
+            generator.push_result_of(first_temporary, |dst| op::CallWithRestArguments {
+                call_feedback,
+                dst,
+                callee,
+                this_value,
+                rest,
+                rest_index,
+                arguments,
+            });
         });
     }
 
@@ -2625,10 +2675,30 @@ impl Generator<'_> {
         }
     }
 
+    fn pop_test_operand(&mut self) -> (Operand, u32, bool) {
+        if let ValKind::NegatedTest(operand) = self.top_value_kind() {
+            return (operand, self.pop_value().first_temporary, true);
+        }
+        let (operand, first_temporary) = self.pop_operand();
+        (operand, first_temporary, false)
+    }
+
+    pub(super) fn negate_test(&mut self) {
+        let value = self.context.stream.values.last_mut().expect("a test was evaluated");
+        value.kind = match value.kind {
+            ValKind::NegatedTest(operand) => ValKind::Value(operand),
+            _ => ValKind::NegatedTest(value.operand()),
+        };
+        // In !(a || b) the pending jump on a now leads to the false arm, and vice versa for &&.
+        if let Some(operator) = self.shared_branches() {
+            self.share_branches(negated_logical_operator(operator));
+        }
+    }
+
     /// When a test ends in `&&` or `||`, its left operand already branched. Send that
     /// branch directly to its arm and test only the right operand here.
     fn branch_on_test(&mut self, expression: bool) -> (Label, u32) {
-        let (test, first_temporary) = self.pop_operand();
+        let (test, first_temporary, negated) = self.pop_test_operand();
         let (else_label, then_label, first_temporary) = if let Some(operator) = self.shared_branches() {
             // logical_after_left already copied the locals on the stack.
             let BranchExpression {
@@ -2647,7 +2717,7 @@ impl Generator<'_> {
             }
             (self.new_label(), None, first_temporary)
         };
-        self.jump_unless(test, else_label);
+        self.branch(test, negated, else_label);
         if let Some(then_label) = then_label {
             self.bind_branch_label(then_label);
         }
@@ -2655,23 +2725,23 @@ impl Generator<'_> {
     }
 
     pub(super) fn pop_test(&mut self) -> Test {
-        let (value, _) = self.pop_operand();
+        let (value, _, negated) = self.pop_test_operand();
         let shared = self
             .shared_branches()
             .map(|operator| (operator, self.pop_branch_expression().pending));
-        Test { value, shared }
+        Test { value, negated, shared }
     }
 
     pub(super) fn jump_if_test(&mut self, test: Test, target: Label) {
         match test.shared {
-            None => self.jump_if(test.value, target),
+            None => self.branch(test.value, !test.negated, target),
             Some((LogicalOp::And, pending)) => {
-                self.jump_if(test.value, target);
+                self.branch(test.value, !test.negated, target);
                 self.bind_branch_label(pending);
             }
             Some((LogicalOp::Or, pending)) => {
                 let next = self.new_label();
-                self.jump_unless(test.value, next);
+                self.branch(test.value, test.negated, next);
                 self.bind_branch_label(pending);
                 self.jump(target);
                 self.bind_label(next);
@@ -2694,23 +2764,25 @@ impl Generator<'_> {
     }
 
     pub(super) fn conditional_after_consequent(&mut self) {
-        let end_label = self.new_label();
-        let expression = self.pop_branch_expression();
+        let mut expression = self.pop_branch_expression();
+        let else_label = expression.pending;
         match expression.result {
+            BranchResult::Return => self.return_statement(true),
             BranchResult::Value(dst) => self.finish_branch_value(dst),
             BranchResult::Discard | BranchResult::Test => self.discard_value(),
         }
-        self.jump(end_label);
-        self.bind_branch_label(expression.pending);
-        self.push_branch_expression(BranchExpression {
-            pending: end_label,
-            ..expression
-        });
+        if !matches!(expression.result, BranchResult::Return) {
+            expression.pending = self.new_label();
+            self.jump(expression.pending);
+        }
+        self.bind_branch_label(else_label);
+        self.push_branch_expression(expression);
     }
 
     /// The value on top of the stack is the left side of `&&`, `||` or `??`.
     pub(super) fn logical_after_left(&mut self, operator: LogicalOp, result_use: ResultUse) {
-        let (left, first_temporary) = self.pop_operand();
+        debug_assert!(result_use != ResultUse::Return);
+        let (left, first_temporary, negated) = self.pop_test_operand();
         let expression = if self.shared_branches().is_some() {
             BranchExpression {
                 shared: None,
@@ -2726,19 +2798,20 @@ impl Generator<'_> {
                 shared: None,
             }
         };
-        match expression.result {
-            BranchResult::Value(dst) => {
-                self.move_value_to(dst, left);
-                self.release_temporaries_from(dst.index() + 1);
-                // NB: The value of a comparison is what the expression gives if it short-circuits.
-                self.context.stream.current.last_comparison = None;
-                self.jump_if_short_circuited(operator, dst, expression.pending);
-            }
-            BranchResult::Discard | BranchResult::Test => {
-                self.jump_if_short_circuited(operator, left, expression.pending);
-                self.release_temporaries_from(expression.first_temporary);
-            }
-        }
+        let condition = if let BranchResult::Value(dst) = expression.result {
+            self.move_value_to(dst, left);
+            // NB: The value of a comparison is what the expression gives if it short-circuits.
+            self.context.stream.current.last_comparison = None;
+            dst
+        } else {
+            left
+        };
+        let operator = if negated {
+            negated_logical_operator(operator)
+        } else {
+            operator
+        };
+        self.jump_if_short_circuited(operator, condition, expression.pending);
         self.push_branch_expression(expression);
     }
 
@@ -2785,12 +2858,15 @@ impl Generator<'_> {
     fn branch_result(&mut self, result_use: ResultUse) -> BranchResult {
         match result_use {
             ResultUse::Value => BranchResult::Value(self.temporary()),
+            ResultUse::Return => BranchResult::Return,
             ResultUse::Discard => BranchResult::Discard,
             ResultUse::Test => BranchResult::Test,
         }
     }
 
     fn push_branch_expression(&mut self, expression: BranchExpression) {
+        // The arm we're about to evaluate can use the result register until it supplies the result itself.
+        self.release_temporaries_from(expression.first_temporary);
         self.context.stream.controls.push(Control::BranchExpression(expression));
     }
 
@@ -2804,11 +2880,14 @@ impl Generator<'_> {
     fn finish_branch_value(&mut self, dst: Operand) {
         let (value, _) = self.pop_operand();
         self.move_value_to(dst, value);
-        self.release_temporaries_from(dst.index() + 1);
     }
 
     pub(super) fn end_branch_expression(&mut self) {
         let expression = self.pop_branch_expression();
+        // NB: The consequent already returned. The enclosing return consumes the alternate directly.
+        if matches!(expression.result, BranchResult::Return) {
+            return;
+        }
         let BranchResult::Value(dst) = expression.result else {
             // NB: Nothing looks at this value.
             let value = self.pop_value();
@@ -2817,6 +2896,7 @@ impl Generator<'_> {
             return;
         };
         self.finish_branch_value(dst);
+        self.release_temporaries_from(dst.index() + 1);
         self.bind_branch_label(expression.pending);
         self.push_value(dst, expression.first_temporary);
     }
@@ -2954,6 +3034,10 @@ impl Generator<'_> {
             self.put(op::ThrowConstAssignment {});
             return;
         }
+        // NB: After a branch or a change of exception handler, this store might never run.
+        if !self.context.stream.has_left_entry && !self.is_stream_dead() {
+            self.context.scope.note_unconditional_store(local);
+        }
         self.before_write_to_local(local);
         self.move_value_to(local, value);
     }
@@ -3024,6 +3108,7 @@ impl Generator<'_> {
         let value_first_temporary = self.next_temporary();
         let value = if let Target::Local { local, .. } = target {
             // NB: Whatever the right side does to the local, the old value is what counts.
+            self.context.scope.note_local_read(local);
             local
         } else {
             let dst = self.temporary();
@@ -3264,7 +3349,7 @@ impl Generator<'_> {
         } else {
             (u32::MAX, ValKind::Value(dst))
         };
-        self.put(op::NewObject { dst, cache });
+        self.put_with_destination(op::NewObject { dst, cache });
         self.push(kind, first_temporary);
     }
 
@@ -3434,6 +3519,14 @@ impl Generator<'_> {
             result_use::STATEMENT if !self.tracks_completion() => ResultUse::Discard,
             result_use::TEST => ResultUse::Test,
             result_use::IF_TEST if !self.tracks_completion() => ResultUse::Test,
+            // Keep a single return when leaving the scope needs cleanup or an implicit await.
+            result_use::RETURN
+                if self.handler().is_none()
+                    && !self.context.scope.has_scope_environment()
+                    && !self.is_in_async_generator_function() =>
+            {
+                ResultUse::Return
+            }
             _ => ResultUse::Value,
         }
     }
@@ -3806,7 +3899,11 @@ impl Generator<'_> {
             if frame.start_of(OperandType::Constant) < FIRST_WIDE_SLOT {
                 self.order_constants_by_use(&constant_uses, &mut new_constant_indices);
             }
-            frame = self.context.stream.spill_wide_slots(frame, &new_constant_indices);
+            let context = &mut *self.context;
+            let lazy_environment = context.scope.lazy_environment.as_mut();
+            frame = context
+                .stream
+                .spill_wide_slots(frame, &new_constant_indices, lazy_environment);
         }
         let stream = &mut self.context.stream;
         let segment = &stream.current;

@@ -26,7 +26,6 @@ use libgc_api::Trace;
 use hashbrown::HashSet;
 
 use super::attributes;
-use super::hooks;
 use super::hooks::HookException;
 use super::node::NodeCell;
 use super::node_core::ElementMember;
@@ -41,7 +40,9 @@ use super::strings::FlyStringField;
 use super::strings::StringField;
 use super::strings::units_contain_ascii_uppercase;
 use super::strings::units_start_with_ascii;
+use crate::bindings_hooks::security_hooks;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -202,7 +203,7 @@ pub(super) fn for_each_attribute_node(element: NodeRef, mut callback: impl FnMut
 
 /// "Append an attribute", for the Attr node `attr`, which has no element, and `element`, which has a NamedNodeMap.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-append
-fn append_attribute_node(main_thread: &mut MainThread<'_>, element: NodeRef, attr: NodeRef) {
+fn append_attribute_node(main_thread: &mut MayRunScript<'_>, element: NodeRef, attr: NodeRef) {
     let core = attr.attr_core().expect("an Attr node has an Attr core");
     let name = attributes::hold_qualified_name(core.qualified_name.parts());
     let value = core.value.to_utf16_string();
@@ -237,7 +238,7 @@ fn append_attribute_node(main_thread: &mut MainThread<'_>, element: NodeRef, att
 /// `new_attr`, which has no element.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-replace
 fn replace_attribute_node(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     old_attr: NodeRef,
     new_attr: NodeRef,
@@ -350,26 +351,36 @@ fn trusted_type_data_can_exist(name: &QualifiedNameImpl) -> bool {
 ///
 /// `name` is a name the caller holds a reference to. Can run script.
 fn get_trusted_types_compliant_attribute_value(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     exception: &mut HookException,
     element: NodeRef,
     name: NonNull<QualifiedNameImpl>,
     value: ak::Utf16String,
 ) -> Option<ak::Utf16String> {
     // OPTIMIZATION: Each step returns the value unless getting the Trusted Type data for the attribute finds data,
-    //               which it can not for most names, which C++ need not be asked about.
+    //               which it can not for most names, which the bindings need not be asked about.
     // SAFETY: The caller holds a reference to the name.
-    if !trusted_type_data_can_exist(unsafe { name.as_ref() }) {
+    let name = unsafe { name.as_ref() };
+    if !trusted_type_data_can_exist(name) {
         return Some(value);
     }
-    hooks::trusted_types_compliant_attribute_value(main_thread, exception, element, name, &value)
+    let compliant_value = security_hooks(main_thread)
+        .trusted_types_compliant_attribute_value
+        .get(main_thread);
+    match compliant_value(element.cell(), name, value) {
+        Ok(value) => Some(value),
+        Err(thrown) => {
+            *exception = thrown;
+            None
+        }
+    }
 }
 
 /// https://dom.spec.whatwg.org/#concept-element-attributes-change
 ///
 /// Changes the attribute of `element` that the Attr node `attribute` is, to `value`.
 fn change_attribute_node(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     attribute: NodeRef,
     value: ak::Utf16String,
@@ -394,7 +405,7 @@ fn change_attribute_node(
 ///
 /// Answers false where it threw, whose exception `exception` then holds. Can run script.
 pub(super) fn set_an_existing_attribute_value(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     exception: &mut HookException,
     attribute: NodeRef,
     value: ak::Utf16String,
@@ -446,7 +457,7 @@ pub enum SetAnAttributeResult {
 ///
 /// `name` is the name of `attr`, which the caller holds a reference to. Can run script.
 fn set_an_attribute(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     exception: &mut HookException,
     attr: NodeRef,
     element: NodeRef,
@@ -502,7 +513,7 @@ fn set_an_attribute(
 /// Sets the attribute `attr`, an Attr node, given `element`, which has a NamedNodeMap. Can run script.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-set
 pub(super) fn set_an_attribute_node(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     exception: &mut HookException,
     attr: NodeRef,
     element: NodeRef,
@@ -548,7 +559,7 @@ pub(super) enum GetOrRemove {
 /// https://dom.spec.whatwg.org/#concept-element-attributes-remove-by-name
 /// https://dom.spec.whatwg.org/#concept-element-attributes-remove-by-namespace
 pub(super) fn get_or_remove_attribute_node(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     index: Option<usize>,
     get_or_remove: GetOrRemove,

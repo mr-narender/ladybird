@@ -84,6 +84,11 @@ impl GraphBuilder<'_, '_> {
         }
         debug_assert!(offset < cached.property_count);
         let value = self.read(src)?;
+        self.initialize_named(object, offset, value);
+        Ok(true)
+    }
+
+    pub(super) fn initialize_named(&mut self, object: NodeId, offset: u32, value: NodeId) {
         let initialize = Op::InitializeNamed { offset };
         // NB: The allocation stores constants itself, so nothing would use the address.
         if self.graph.constant_value(value).is_some() {
@@ -92,7 +97,6 @@ impl GraphBuilder<'_, '_> {
             let address = self.cell_address(object);
             self.emit(initialize, &[object, value, address], None);
         }
-        Ok(true)
     }
 }
 
@@ -235,15 +239,6 @@ impl GraphBuilder<'_, '_> {
         if self.function.is_virtual() {
             return Ok(false);
         }
-        let Some(template) = self.snapshot[self.function.executable.lexical_environment_templates]
-            .get(layout as usize)
-            .and_then(Option::as_ref)
-        else {
-            return Ok(false);
-        };
-        if let Some(shape) = template.shape {
-            self.embed(shape);
-        }
         let (parent, install) = match parent {
             Some(parent) => (self.read(parent)?, Op::SetLexicalEnvironment),
             None => {
@@ -252,7 +247,45 @@ impl GraphBuilder<'_, '_> {
                 (parent, Op::SetLexicalAndVariableEnvironment)
             }
         };
-        let environment = self.emit(Op::AllocateEnvironment { layout }, &[parent], Some(Repr::Tagged));
+        self.try_build_create_environment_in(dst, parent, None, layout, install)
+    }
+
+    /// Allocates an environment inside `parent`, which `install` makes the running one. It is the function environment
+    /// of the frame if there is a `this_value`.
+    pub(super) fn try_build_create_environment_in(
+        &mut self,
+        dst: Operand,
+        parent: NodeId,
+        this_value: Option<Operand>,
+        layout: u32,
+        install: Op<'static>,
+    ) -> Result<bool, CompileFailure> {
+        if self.function.is_virtual() {
+            return Ok(false);
+        }
+        let Some(template) = self.snapshot[self.function.executable.lexical_environment_templates]
+            .get(layout as usize)
+            .and_then(Option::as_ref)
+        else {
+            return Ok(false);
+        };
+        if template.function_fields.is_some() != this_value.is_some() {
+            return Ok(false);
+        }
+        if let Some(shape) = template.shape {
+            self.embed(shape);
+        }
+        let environment = match this_value {
+            Some(this_value) => {
+                let this_value = self.read(this_value)?;
+                self.emit(
+                    Op::AllocateFunctionEnvironment { layout },
+                    &[parent, this_value],
+                    Some(Repr::Tagged),
+                )
+            }
+            None => self.emit(Op::AllocateEnvironment { layout }, &[parent], Some(Repr::Tagged)),
+        };
         let address = self.emit(install, &[environment], Some(Repr::Pointer));
         self.frame.set_field(FrameField::LexicalEnvironment, address);
         self.write(dst, environment)?;
@@ -414,6 +447,7 @@ mod tests {
             binding_values_offset: 48,
             outer_offset: 16,
             shape: Some(SHAPE),
+            function_fields: None,
         };
         // NB: Layout 1 has no template.
         snapshot.executables[0].lexical_environment_templates = snapshot.add(&[Some(template), None]);

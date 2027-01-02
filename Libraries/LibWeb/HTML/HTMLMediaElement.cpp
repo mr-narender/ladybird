@@ -15,7 +15,6 @@
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/MediaClient/RemotePlaybackManager.h>
 #include <LibWeb/MediaSourceExtensions/MediaSource.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/StorageAPI/StorageKey.h>
@@ -35,11 +34,6 @@ static bool has_media_flag(HTMLMediaElement const& element, u32 flag)
 }
 
 static void upon_has_ended_playback_possibly_changed(HTMLMediaElement&);
-
-bool is_media_fetching(HTMLMediaElement const& element)
-{
-    return DOM::RustFFI::rust_html_media_is_fetching(&element);
-}
 
 Utf16String const& media_current_src(HTMLMediaElement const& element)
 {
@@ -92,11 +86,6 @@ void run_media_step(DOM::Node* node, DOM::RustFFI::MediaStep step, double argume
             return task.source() == media_element_event_task_source(self);
         });
         return;
-    case Step::CreatePlaybackManager: {
-        auto mode = argument != 0 ? MediaClient::PlaybackMode::Live : MediaClient::PlaybackMode::Default;
-        DOM::RustFFI::rust_html_media_adopt_playback_manager(&media_core(self), self.document().page().client().create_media_playback_manager(mode).leak());
-        return;
-    }
     case Step::PictureInPicturePlayerControlsVisibilityChanged:
         self.document().page().client().page_did_change_picture_in_picture_player_controls_visibility(argument != 0);
         return;
@@ -165,13 +154,9 @@ Compositor::CompositorConnection const* web_dom_node_compositor_connection(Node*
     return node->document().page().compositor_host().compositor_connection();
 }
 
-void web_html_media_element_adopting_steps(Node* element, Node* old_document)
+u64 web_html_audio_playback_group_of_page(Node* document)
 {
-    // The element's sound plays for the page of the document it is in, without restarting its playback.
-    auto& page = element->document().page();
-    auto* playback_manager = rust_html_media_core(element)->playback_manager.playback_manager();
-    if (playback_manager && &as<Document>(*old_document).page() != &page)
-        page.client().rebind_media_playback_manager(MediaClient::RemotePlaybackManager { *playback_manager });
+    return as<Document>(*document).page().client().audio_playback_group().value();
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
@@ -225,13 +210,6 @@ bool web_html_media_element_obtain_media_provider_object(Node* element, void con
     if (auto blob_entry = FileAPI::local_blob_url_entry(url_record); blob_entry.has_value())
         *media_source = blob_entry->object.get<GC::Ref<MediaSourceExtensions::MediaSource>>().ptr();
     return true;
-}
-
-void web_html_media_element_copy_statistics(Node* element, ReadonlyBytes text)
-{
-    Vector<Clipboard::SystemClipboardRepresentation> representations;
-    representations.empend("text/plain"_string, ByteString { text });
-    element->document().page().client().page_did_insert_clipboard_item({ move(representations) }, "unspecified"sv, {});
 }
 
 }

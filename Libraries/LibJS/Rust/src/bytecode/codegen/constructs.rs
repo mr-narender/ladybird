@@ -49,6 +49,7 @@ use super::stream::LoopKind;
 use super::stream::OpenIterator;
 use super::stream::ScopeEnvironment;
 use super::stream::TargetBinding;
+use super::stream::ValKind;
 use super::sweep::declaration_kind_of_mark;
 use super::sweep::is_anonymous_function_definition;
 use super::sweep::next_tag;
@@ -294,7 +295,7 @@ impl Generator<'_> {
             self.end_class_scope(environment);
         }
         let element_keys_are_in_array = self.fit_operand_list(&mut element_keys);
-        self.put(op::NewClass {
+        self.put_with_destination(op::NewClass {
             dst,
             super_class,
             proto_parent,
@@ -934,7 +935,7 @@ impl Generator<'_> {
         let held = self.hold_registers();
         let value = self.held_register();
         let value_feedback = self.next_value_feedback();
-        self.put(op::Catch {
+        self.put_with_destination(op::Catch {
             value_feedback,
             dst: value,
         });
@@ -945,13 +946,18 @@ impl Generator<'_> {
         self.push_control(Control::Block { environment });
         let mut row = first_row;
         if let Some(parameter) = parameter {
-            let position = self.current_source_offset;
-            self.declare_target_names(parameter, DeclarationKind::Let);
-            self.current_source_offset = position;
-            if matches!(tree.node_tag(parameter), tag::IDENT) {
-                self.note_catch_parameter(Name(tree.node_a(parameter)));
+            if tree.node_tag(parameter) == tag::IDENT {
+                // NB: Only a pattern can read a catch binding before it is initialized.
+                let name = Name(tree.node_a(parameter));
+                let ident = self.declare_binding(name, DeclarationKind::Let);
+                self.note_catch_parameter(name);
+                self.store_declared(ident, value, DeclarationKind::Let);
+            } else {
+                let position = self.current_source_offset;
+                self.declare_target_names(parameter, DeclarationKind::Let);
+                self.current_source_offset = position;
+                self.bind_target(parameter, first_row, value, PatternMode::Declares(DeclarationKind::Let))?;
             }
-            self.bind_target(parameter, first_row, value, PatternMode::Declares(DeclarationKind::Let))?;
             row = parameter.index() + 1;
         }
         // NB: Nothing reads the caught value once it is bound. The environment of the parameter comes after it in the
@@ -974,12 +980,12 @@ impl Generator<'_> {
         self.sweep_rows(row, body.index())?;
         self.end_disposal();
         self.pop_control();
-        self.context
-            .scope
-            .note_block_range(tree.node_pos(body), tree.end_of_block(body.0));
+        let end = tree.end_of_block(body.0);
+        self.context.scope.note_block_range(tree.node_pos(body), end);
         self.end_scope(body_environment);
 
         self.pop_control();
+        self.context.scope.note_block_range(position, end);
         self.end_scope(environment);
         if let Some(held) = held {
             self.release_held_registers(held);
@@ -1075,7 +1081,7 @@ impl Generator<'_> {
         target: LoopTarget,
         position: u32,
         source: Operand,
-    ) -> Result<Option<ScopeBindings>, OutOfStack> {
+    ) -> Result<(Option<ScopeBindings>, GetIteratorMode), OutOfStack> {
         let tree = self.tree;
         let right = NodeId(tree.extra_at(tree.node_b(statement)));
         let bindings = self.begin_scope_bindings(position);
@@ -1099,7 +1105,13 @@ impl Generator<'_> {
         if let LoopTarget::Declared { target, kind, .. } = target {
             self.declare_target_names(target, kind);
         }
-        let value = self.sweep_value(tree.node_a(statement) as usize + 1, right)?;
+        self.sweep_rows(tree.node_a(statement) as usize + 1, right.index() + 1)?;
+        let mode = if matches!(self.top_value_kind(), ValKind::DirectIterator(_)) {
+            GetIteratorMode::Direct
+        } else {
+            GetIteratorMode::SyncAllowFastArray
+        };
+        let value = self.pop_operand().0;
         self.current_source_offset = SourceOffset(tree.node_pos(statement));
         self.move_value_to(source, value);
         self.pop_control();
@@ -1107,7 +1119,7 @@ impl Generator<'_> {
             self.leave_scope_environment(environment);
         }
         self.end_of_statement();
-        Ok(bindings)
+        Ok((bindings, mode))
     }
 
     /// The code that runs for each value of a loop.
@@ -1153,7 +1165,7 @@ impl Generator<'_> {
         let target = self.loop_target(statement, first_row)?;
         let held = self.hold_registers();
         let source = self.held_register();
-        let bindings = self.sweep_loop_head(statement, target, position, source)?;
+        let (bindings, _) = self.sweep_loop_head(statement, target, position, source)?;
         self.reset_completion();
 
         // NB: Nothing reads the source once the iterator has it.
@@ -1221,7 +1233,7 @@ impl Generator<'_> {
         let target = self.loop_target(statement, first_row)?;
         let held = self.hold_registers();
         let source = self.held_register();
-        let bindings = self.sweep_loop_head(statement, target, position, source)?;
+        let (bindings, mode) = self.sweep_loop_head(statement, target, position, source)?;
         self.reset_completion();
 
         // NB: Nothing reads the source once the iterator has it.
@@ -1239,11 +1251,7 @@ impl Generator<'_> {
             dst_iterator_next: next,
             dst_iterator_done: iterator_done,
             iterable: source,
-            mode: if is_await {
-                GetIteratorMode::Async
-            } else {
-                GetIteratorMode::SyncAllowFastArray
-            } as u8,
+            mode: if is_await { GetIteratorMode::Async } else { mode } as u8,
             cache,
             keyed_feedback,
         });
@@ -1691,7 +1699,7 @@ impl Generator<'_> {
         let held = self.hold_registers();
         self.put(op::ThrowIfNullish { src: value });
         // NB: Every property comes from the value that the pattern started with, whatever gets written along the way.
-        let object = if value.is_local() || value.is_argument() {
+        let object = if self.context.scope.may_be_overwritten(value) {
             let copy = self.held_register();
             self.emit_mov(copy, value);
             copy
@@ -1710,7 +1718,7 @@ impl Generator<'_> {
                 self.prepare_pattern_target(target, row, mode)?;
                 let excluded_names_are_in_array = self.fit_operand_list(&mut excluded_names);
                 let copy = self.temporary();
-                self.put(op::CopyObjectExcludingProperties {
+                self.put_with_destination(op::CopyObjectExcludingProperties {
                     dst: copy,
                     from_object: object,
                     excluded_names_are_in_array,
@@ -1872,7 +1880,7 @@ impl Generator<'_> {
             let element_value = self.temporary();
             if is_rest {
                 self.set_handler(outer_handler);
-                self.put(op::IteratorToArray {
+                self.put_with_destination(op::IteratorToArray {
                     dst: element_value,
                     iterator_object: object,
                     iterator_next_method: next,

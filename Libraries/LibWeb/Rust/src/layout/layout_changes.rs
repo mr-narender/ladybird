@@ -43,8 +43,10 @@ pub(crate) enum LayoutChange {
     RelayoutUsersOfFontLists {
         font_lists: Box<[u64]>,
     },
-    /// See [`LayoutNodeArena::mark_boxes_with_position_options_for_layout`].
-    RelayoutBoxesWithPositionOptions,
+    /// See [`LayoutNodeArena::mark_boxes_laid_out_by_scrolled_anchors_for_layout`].
+    RelayoutBoxesLaidOutByScrolledAnchors,
+    /// Whether the default anchor box of each positioned box is clipped by intervening boxes.
+    SetDefaultAnchorsClipped(Box<[(NodeSlotId, bool)]>),
     /// The box takes `marks`.
     MarkBox {
         target: super::tree_update_marks::MarkedBox,
@@ -60,6 +62,19 @@ pub(crate) enum LayoutChange {
     /// https://drafts.csswg.org/css-anchor-position-1/#record-the-last-successful-position-option
     RecordLastSuccessfulPositionOptions,
     /// https://drafts.csswg.org/css-sizing-4/#last-remembered
+    /// The element of `node`, whose unique ID is `element`, leaves the document. See
+    /// [`LayoutNodeArena::keep_last_remembered_size_of_departing_element`].
+    KeepLastRememberedSizeOfDepartingElement {
+        node: StyleNodeID,
+        element: i64,
+    },
+    /// The element with the unique ID `element` arrives in the document as `node`.
+    TakeBackLastRememberedSize {
+        node: StyleNodeID,
+        element: i64,
+    },
+    /// The element with the unique ID `element`, which left the document, moved to another document.
+    ForgetLastRememberedSizeOfDepartedElement(i64),
     RecordLastRememberedSizes {
         skips_rows_enrolled_since_last_time: bool,
     },
@@ -75,6 +90,10 @@ pub(crate) enum LayoutChange {
         scope_host: Option<StyleNodeID>,
         anchor_name: usize,
         elements: Box<[StyleNodeID]>,
+    },
+    SetAnchorTreeScopes {
+        element: StyleNodeID,
+        scopes: super::AnchorTreeScopes,
     },
     SetImplicitAnchorElement {
         element: StyleNodeID,
@@ -205,6 +224,9 @@ impl LayoutChange {
             Self::InvalidateSearchableText
             | Self::RecordLastSuccessfulPositionOptions
             | Self::RecordLastRememberedSizes { .. }
+            | Self::KeepLastRememberedSizeOfDepartingElement { .. }
+            | Self::TakeBackLastRememberedSize { .. }
+            | Self::ForgetLastRememberedSizeOfDepartedElement(_)
             | Self::ForgetRowsEnrolledToRememberTheirSize
             | Self::ForceParallelLayout
             | Self::VerifyReusedLayouts => RowWrite::None,
@@ -215,11 +237,13 @@ impl LayoutChange {
             | Self::RelayoutElementAfterStyleChange { .. }
             | Self::SetNeedsFullLayoutTreeUpdate
             | Self::RelayoutUsersOfFontLists { .. }
-            | Self::RelayoutBoxesWithPositionOptions
+            | Self::RelayoutBoxesLaidOutByScrolledAnchors
+            | Self::SetDefaultAnchorsClipped(_)
             | Self::MarkBox { .. }
             | Self::ApplyLayoutTreeUpdateMark { .. }
             | Self::RecordPartialRelayoutEscape
             | Self::SetAnchorNameElements { .. }
+            | Self::SetAnchorTreeScopes { .. }
             | Self::SetImplicitAnchorElement { .. }
             | Self::SetElementsRelevantToTheUser(_)
             | Self::LayOutSkippedContentsAround { .. }
@@ -257,6 +281,9 @@ impl LayoutChange {
             | Self::InvalidateSearchableText
             | Self::RecordLastSuccessfulPositionOptions
             | Self::RecordLastRememberedSizes { .. }
+            | Self::KeepLastRememberedSizeOfDepartingElement { .. }
+            | Self::TakeBackLastRememberedSize { .. }
+            | Self::ForgetLastRememberedSizeOfDepartedElement(_)
             | Self::ForgetRowsEnrolledToRememberTheirSize
             | Self::SetNodeKeepsStyle { .. }
             | Self::BeginLayoutTrace { .. }
@@ -292,11 +319,23 @@ impl LayoutChange {
             Self::ForceParallelLayout => arena.force_parallel_layout(),
             Self::VerifyReusedLayouts => arena.verify_reused_layouts(),
             Self::RelayoutUsersOfFontLists { font_lists } => arena.relayout_users_of_font_lists(&font_lists),
-            Self::RelayoutBoxesWithPositionOptions => arena.mark_boxes_with_position_options_for_layout(),
+            Self::RelayoutBoxesLaidOutByScrolledAnchors => arena.mark_boxes_laid_out_by_scrolled_anchors_for_layout(),
+            Self::SetDefaultAnchorsClipped(boxes) => {
+                for (positioned, is_clipped) in boxes {
+                    arena.set_default_anchor_is_clipped(positioned, is_clipped);
+                }
+            }
             Self::MarkBox { target, marks } => marks.apply(arena, target),
             Self::ApplyLayoutTreeUpdateMark { node, mark } => arena.apply_layout_tree_update_mark(node, mark),
             Self::RecordPartialRelayoutEscape => arena.record_partial_relayout_escape(),
             Self::RecordLastSuccessfulPositionOptions => arena.record_last_successful_position_options(),
+            Self::KeepLastRememberedSizeOfDepartingElement { node, element } => {
+                arena.keep_last_remembered_size_of_departing_element(node, element);
+            }
+            Self::TakeBackLastRememberedSize { node, element } => arena.take_back_last_remembered_size(node, element),
+            Self::ForgetLastRememberedSizeOfDepartedElement(element) => {
+                arena.forget_last_remembered_size_of_departed_element(element);
+            }
             Self::RecordLastRememberedSizes {
                 skips_rows_enrolled_since_last_time,
             } => arena.record_last_remembered_sizes(skips_rows_enrolled_since_last_time),
@@ -311,6 +350,7 @@ impl LayoutChange {
                 anchor_name,
                 elements,
             } => arena.set_anchor_name_elements(scope_host, anchor_name, elements.iter().copied()),
+            Self::SetAnchorTreeScopes { element, scopes } => arena.set_anchor_tree_scopes(element, scopes),
             Self::SetImplicitAnchorElement { element, anchor } => arena.set_implicit_anchor_element(element, anchor),
             Self::LayOutSkippedContentsAround { node } => {
                 if arena.slot_is_live(node) {
@@ -574,18 +614,18 @@ pub(crate) fn render_state_record_partial_relayout_escape(host: &DocumentHost) {
     queue(host, LayoutChange::RecordPartialRelayoutEscape);
 }
 
-/// Marks the boxes laid out with position options for relayout where the host scrolled a box since the last layout
-/// update. A scroll leaves layout up to date until then, or until a geometry read, as hit testing and painting clamp
-/// scroll offsets after the layout they read.
-pub(crate) fn relayout_position_options_after_scroll(host: &DocumentHost) {
+/// Marks the boxes laid out by where their anchors are scrolled to for relayout where the host scrolled a box since the
+/// last layout update. A scroll leaves layout up to date until then, or until a geometry read, as hit testing and
+/// painting clamp scroll offsets after the layout they read.
+pub(crate) fn relayout_anchored_boxes_after_scroll(host: &DocumentHost) {
     if !host.take_scrolled_since_layout_update()
         || host
             .known_arena_facts()
-            .is_some_and(|facts| !facts.may_have_position_options)
+            .is_some_and(|facts| !facts.may_lay_out_boxes_by_scrolled_anchors)
     {
         return;
     }
-    queue(host, LayoutChange::RelayoutBoxesWithPositionOptions);
+    queue(host, LayoutChange::RelayoutBoxesLaidOutByScrolledAnchors);
 }
 
 #[unsafe(no_mangle)]
@@ -611,6 +651,12 @@ pub extern "C" fn render_state_record_last_remembered_sizes(
     host: &DocumentHost,
     skips_rows_enrolled_since_last_time: bool,
 ) {
+    if host
+        .known_engine_facts()
+        .is_none_or(|facts| facts.may_have_elements_remembering_size)
+    {
+        host.note_may_have_last_remembered_sizes();
+    }
     // NB: The arena's known facts can predate the build of this rendering update, which may have enrolled the first
     //     element with auto in contain-intrinsic-size, so the arena tells whether there is anything to record.
     queue(
@@ -651,6 +697,10 @@ pub(crate) fn discard_layout_of_skipped_contents(host: &DocumentHost) {
     }
 }
 
+pub(crate) fn set_default_anchors_clipped(host: &DocumentHost, boxes: Vec<(NodeSlotId, bool)>) {
+    queue(host, LayoutChange::SetDefaultAnchorsClipped(boxes.into_boxed_slice()));
+}
+
 pub(crate) fn set_elements_relevant_to_the_user(host: &DocumentHost, elements: Vec<(StyleNodeID, bool)>) {
     if !elements.is_empty() {
         queue(
@@ -658,6 +708,10 @@ pub(crate) fn set_elements_relevant_to_the_user(host: &DocumentHost, elements: V
             LayoutChange::SetElementsRelevantToTheUser(elements.into_boxed_slice()),
         );
     }
+}
+
+pub(crate) fn set_anchor_tree_scopes(host: &DocumentHost, element: StyleNodeID, scopes: super::AnchorTreeScopes) {
+    queue(host, LayoutChange::SetAnchorTreeScopes { element, scopes });
 }
 
 pub(crate) fn set_implicit_anchor_element(host: &DocumentHost, element: StyleNodeID, anchor: Option<StyleNodeID>) {

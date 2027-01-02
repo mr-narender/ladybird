@@ -176,6 +176,7 @@ class WEBVIEW_API ViewImplementation
     friend class WebContentClient;
     friend class WebContentPage;
     friend class CanonicalTraversable;
+    friend class PageKeeper;
     friend class PageTranslation;
 
 public:
@@ -183,6 +184,10 @@ public:
     void network_prediction_changed();
 
     virtual ~ViewImplementation();
+
+    // Destroys the view of a tab that the user closed once its documents are unloaded, or after a while if they aren't.
+    // The browser stops counting it among its views at once.
+    static void destroy_after_unload(NonnullOwnPtr<ViewImplementation>);
 
     static void for_each_view(Function<IterationDecision(ViewImplementation&)>);
     static void for_each_session_storage(BrowsingSession const&, Function<void(StorageJar&)> const&);
@@ -252,8 +257,6 @@ public:
 
     CanonicalTraversable& traversable() const;
     bool has_traversable() const { return m_top_level_traversable != nullptr; }
-    // Sends what every page holding part of the tab needs, even one that only represents the tab in its process.
-    void initialize_page(WebContentPage&);
     // A page that comes to host any navigable of the tab gets the tab's settings: the spoofed User-Agent and
     // navigator compatibility mode, the preferred languages and color scheme, the window geometry, and the rest of
     // what the UI decides for the tab. A page that displays the tab gets its viewport and focus on top of that.
@@ -326,8 +329,11 @@ public:
     void request_discard(DiscardReason);
     void discard_for_extension(Function<void()> on_complete);
     bool has_discarded_document() const { return m_document_discarded; }
+    // Whether the tab has neither a document nor an open page to load one in, as when it's discarded.
+    bool has_lost_stand_in_page() const;
     bool is_discarded() const { return m_deferred_first_load.has_value() || has_discarded_document(); }
-    [[nodiscard]] bool ensure_page_for_discarded_tab();
+    [[nodiscard]] bool ensure_page_to_load_in();
+    [[nodiscard]] bool prepare_for_navigation_by_another_page(Web::HTML::PreparedNavigationDescriptor const&, WebContentPage::NavigationInitiator const&);
     // The UI may keep a tab that the Hub asked it to discard, such as one with an unfinished edit of its address.
     void did_decline_discard(u64 generation);
 
@@ -367,6 +373,9 @@ public:
     void defer_first_load(URL::URL const&, String const& title);
     Optional<URL::URL> const& deferred_first_load() const { return m_deferred_first_load; }
     void load_if_deferred();
+    void unload_page_to_disk();
+    void add_page_to_snapshot_list(Function<void(bool was_added)> on_done);
+    void load_page_snapshot(String const& name);
 
     void load_from_browser_ui(URL::URL const&, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
     void load_for_extension(URL::URL const&, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
@@ -403,6 +412,7 @@ public:
     void stop_loading();
     bool is_loading() const { return m_is_loading; }
 
+    bool loads_page_after_crash() const;
     bool crash_overlay_active() const { return m_crash_state.has_value(); }
     String crash_overlay_failed_url() const;
     bool crash_overlay_is_for_memory_limit() const { return m_crash_state.has_value() && m_crash_state->exceeded_memory_limit; }
@@ -514,23 +524,20 @@ public:
 
     String current_host_for_settings() const;
 
-    bool force_dark_enabled() const;
-    bool can_set_force_dark() const;
-    void set_force_dark_enabled(bool);
-
     void preferred_color_scheme_changed();
     bool websites_prefer_dark();
     // Sends the interface theme to the pages showing the browser's own pages, which follow it.
     void update_interface_color_scheme();
     void preferred_contrast_changed();
     void preferred_motion_changed();
-    // A page created to host documents of the tab in another process takes the preferences the view's page has.
-    void send_preferences_to_page(WebContentPage&);
+    // Sends what every page holding part of the tab needs, even one that only represents the tab in its process.
+    void send_tab_state(WebContentPage&);
     void send_system_theme_to_page(WebContentPage&);
     // Sends the theme to every page hosting documents of the tab, including the pages of out-of-process iframes.
     void update_system_theme(Core::AnonymousBuffer const&);
 
-    void notify_cookies_changed(HashTable<String> const& changed_domains, ReadonlySpan<HTTP::Cookie::Cookie> page_cookies, ReadonlySpan<HTTP::Cookie::Cookie> host_cookies);
+    void invalidate_document_cookie_versions(HashTable<String> const& changed_domains);
+    void notify_cookies_changed(ReadonlySpan<HTTP::Cookie::Cookie> page_cookies, ReadonlySpan<HTTP::Cookie::Cookie> host_cookies);
     void listen_for_host_cookie_changes(DevTools::DevToolsDelegate::OnHostCookieChange);
     void stop_listening_for_host_cookie_changes();
     void notify_indexed_database_changed(JsonObject);
@@ -957,6 +964,7 @@ public:
         ProcessCrash,
         RejectedIPC,
         ExceededMemoryLimit,
+        CouldNotLoadSavedPage,
     };
     Function<void(WebContentCrashReason)> on_web_content_crashed;
     Function<void(bool)> on_crash_overlay_state_change;
@@ -1011,6 +1019,7 @@ public:
     void set_context_menu_media_playback_rate(double);
 
     PageTranslation& page_translation() { return *m_page_translation; }
+    PageKeeper& page_keeper() { return *m_page_keeper; }
 
     WebContentPage& page() const;
 
@@ -1068,6 +1077,7 @@ protected:
     bool shows_background_activity() const;
     void save_history_for_discard();
     void did_save_history_for_discard();
+    void run_after_queued_history_steps(Function<void()>);
     void run_after_queued_history_steps_of_discard(Function<void()>);
     void finish_discard_request();
     void end_discard_request();
@@ -1101,11 +1111,7 @@ protected:
     void did_not_activate_history_traversal_load();
     void notify_load_finish();
     void notify_session_history_changed();
-    enum class SessionHistoryDumpMode {
-        IfDebuggingEnabled,
-        Always,
-    };
-    void dump_session_history(StringView reason, SessionHistoryDumpMode = SessionHistoryDumpMode::IfDebuggingEnabled) const;
+    void dump_session_history(StringView reason) const;
     void recover_current_session_history_entry_with_history_operation();
     void reconstruct_current_session_history_entry_with_history_operation(StringView reason);
     NonnullRefPtr<Core::Promise<Empty>> reset_state_for_testing();
@@ -1121,6 +1127,7 @@ protected:
     void handle_resize();
     void send_viewport_to_page(WebContentPage&);
     void cancel_page_requests();
+    void end_requests_after_window_close();
     void set_debugger_paused(bool);
     bool handle_picture_in_picture_controls_mouse_event(Web::MouseEvent const&);
     void set_picture_in_picture_controls_shown(bool);
@@ -1162,10 +1169,13 @@ protected:
     struct CrashState;
     void discard_input_for_web_content_process_crash();
     CrashState crash_state_for_web_content_process_crash() const;
+    void did_lose_web_content_process(WebContentCrashReason, CrashState);
+    void handle_lost_web_content_process();
     void handle_web_content_process_crash(WebContentCrashReason, CrashState);
     void did_save_crash_report(ByteString report_name);
     [[nodiscard]] bool respawn_web_content_process_after_crash();
     [[nodiscard]] bool create_page_for_lost_document();
+    [[nodiscard]] bool ensure_open_page();
     [[nodiscard]] bool prepare_for_navigation();
     void prepare_for_navigation_after_crash(Web::HTML::PreparedNavigationDescriptor const&, WebContentPage::NavigationInitiator const&, ShowPendingURL);
     void set_crash_state(Optional<CrashState>);
@@ -1188,6 +1198,7 @@ protected:
     void request_context_menu_dictionary_lookup(Function<void(Optional<DictionaryLookup> const&)> on_complete);
     NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>> request_dictionary_lookup(Optional<Web::DevicePixelPoint>);
     void finish_closing_browsing_context();
+    void leave_browser();
     void unregister_view();
 
     String m_window_handle;
@@ -1237,6 +1248,12 @@ protected:
     };
     Optional<CrashState> m_crash_state;
 
+    struct LostWebContentProcess {
+        WebContentCrashReason reason;
+        CrashState crash_state;
+    };
+    Optional<LostWebContentProcess> m_lost_web_content_process;
+
     double m_zoom_level { 1.0 };
     // An extension can keep the document's zoom independent of other tabs on its host.
     bool m_zoom_is_per_tab { false };
@@ -1272,6 +1289,7 @@ protected:
     bool m_can_navigate_forward { false };
 
     OwnPtr<PageTranslation> m_page_translation;
+    OwnPtr<PageKeeper> m_page_keeper;
 
     void prepare_inspect_element(Gfx::IntPoint content_position);
     bool m_inspect_element_hit_test_pending { false };
@@ -1421,6 +1439,7 @@ protected:
     // Tells the processes that host pages of the tab.
     void did_change_activity();
     bool m_was_asked_to_close { false };
+    RefPtr<Core::Timer> m_unload_timer;
 
     bool m_is_loading { false };
     // WebDriver's observation of the top-level navigation completion state. The navigation itself is the
@@ -1462,7 +1481,6 @@ protected:
     Optional<Web::HTML::CrossProcessId> m_page_source_document_state;
 
     size_t m_crash_count = 0;
-    RefPtr<Core::Timer> m_repeated_crash_timer;
 
     RefPtr<Core::Promise<LexicalPath>> m_pending_screenshot;
     Optional<Compositing::ScreenshotRequestId> m_pending_screenshot_request_id;

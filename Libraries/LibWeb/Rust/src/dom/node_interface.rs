@@ -15,7 +15,6 @@ use super::attr::set_an_existing_attribute_value;
 use super::bindings::html_uppercased_qualified_name;
 use super::character_data::replace_data;
 use super::hooks::HookException;
-use super::node::NodeCell;
 use super::node::heap_region_base_copy;
 use super::node_core::NodeType;
 use super::node_objects::create_text;
@@ -29,6 +28,7 @@ use super::strings::BorrowedString;
 use super::tree_version::bump_dom_tree_version;
 use crate::editing::algorithms::is_character_data;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// The names nodeName answers for the nodes of the types that have one name each, which the getter hands out as C++
 /// handed out its interned strings, rather than making a string for each call. Made on first use.
@@ -120,24 +120,6 @@ pub extern "C" fn rust_dom_node_name(node: EntryNode<'_>) -> usize {
     node_name(&main_thread, node).into_raw()
 }
 
-/// The raw word of a reference to the public ID of the doctype `node`, which passes to the caller.
-/// https://dom.spec.whatwg.org/#concept-doctype-publicid
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_document_type_public_id(node: EntryNode<'_>) -> usize {
-    let (_, node) = node.enter();
-    let core = node.document_type_core().expect("the node is a doctype");
-    core.public_id().to_utf16_string().into_raw()
-}
-
-/// The raw word of a reference to the system ID of the doctype `node`, which passes to the caller.
-/// https://dom.spec.whatwg.org/#concept-doctype-systemid
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_document_type_system_id(node: EntryNode<'_>) -> usize {
-    let (_, node) = node.enter();
-    let core = node.document_type_core().expect("the node is a doctype");
-    core.system_id().to_utf16_string().into_raw()
-}
-
 /// The data of the CharacterData node `node`, as a reference of its own to it.
 #[inline(always)]
 fn data(main_thread: &MainThread<'_>, node: NodeRef) -> ak::Utf16String {
@@ -146,7 +128,7 @@ fn data(main_thread: &MainThread<'_>, node: NodeRef) -> ak::Utf16String {
 
 /// "Replace data" with node `node`, a CharacterData node, offset 0, count its length, and data `string`.
 /// https://dom.spec.whatwg.org/#concept-cd-replace
-pub(crate) fn replace_all_data(main_thread: &mut MainThread<'_>, node: NodeRef, string: BorrowedString) {
+pub(crate) fn replace_all_data(main_thread: &mut MayRunScript<'_>, node: NodeRef, string: BorrowedString) {
     let length = node.read(main_thread).length();
     let replaced = replace_data(main_thread, node, 0, length, string.units(), Some(string));
     debug_assert!(replaced, "replacing all of the data throws nothing");
@@ -156,7 +138,7 @@ pub(crate) fn replace_all_data(main_thread: &mut MainThread<'_>, node: NodeRef, 
 ///
 /// `list` holds the lists of replacing all, above the nodes it holds as the call starts.
 pub(crate) fn string_replace_all(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     parent: NodeRef,
     string: BorrowedString,
     list: &mut RootedNodes<'_>,
@@ -207,7 +189,7 @@ pub(crate) fn text_content(main_thread: &mut MainThread<'_>, node: NodeRef) -> O
 ///
 /// Answers false where setting the value of an Attr node threw, whose exception `exception` then holds. Can run script.
 pub(super) fn set_text_content(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     exception: &mut HookException,
     node: NodeRef,
     value: BorrowedString,
@@ -286,38 +268,24 @@ pub extern "C" fn rust_dom_heap_region_base_copy() -> *mut usize {
     heap_region_base_copy()
 }
 
-/// The textContent setter on the node, with the string whose raw word is `value`, or null where it is 0, which answers
-/// false where it threw, whose exception `exception` then holds.
+/// The textContent setter on the node, which is not an Attr node, with the string whose raw word is `value`, or null
+/// where it is 0.
 /// https://dom.spec.whatwg.org/#dom-node-textcontent
 ///
 /// # Safety
 ///
 /// The node must be live, `value` 0 or the raw word of a live string, `list` the core of an empty DOM::RootedNodeList
-/// that lives for the call, `exception` a slot that holds no exception and lives for the call, and the call must be
-/// made on the main thread.
+/// that lives for the call, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_set_text_content(
-    node: EntryNode<'_>,
-    value: usize,
-    list: &RootedNodeListCore,
-    exception: &mut HookException,
-) -> bool {
-    let (mut main_thread, node) = node.enter();
+pub unsafe extern "C" fn rust_dom_set_text_content(node: EntryNode<'_>, value: usize, list: &RootedNodeListCore) {
+    let (mut main_thread, node) = node.enter_to_run_script();
     let empty = ak::Utf16String::default();
     // SAFETY: The string is live for the call.
     let value = unsafe { string_or_empty(value, &empty) };
     // SAFETY: The list lives for the call, and only this code uses it.
     let mut list = unsafe { RootedNodes::from_core(list) };
-    set_text_content(&mut main_thread, exception, node, value, &mut list)
-}
-
-/// The raw word of a reference to the result of the nodeValue getter on the node, which passes to the caller, or 0 for
-/// null.
-/// https://dom.spec.whatwg.org/#dom-node-nodevalue
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_node_value(node: EntryNode<'_>) -> usize {
-    let (mut main_thread, node) = node.enter();
-    node_value(&mut main_thread, node).map_or(0, ak::Utf16String::into_raw)
+    // NB: Only setting the value of an Attr node can throw.
+    set_text_content(&mut main_thread, &mut HookException::None, node, value, &mut list);
 }
 
 /// The nodeValue setter on the node, with the given value, which answers false where it threw, whose exception
@@ -325,7 +293,7 @@ pub extern "C" fn rust_dom_node_value(node: EntryNode<'_>) -> usize {
 /// https://dom.spec.whatwg.org/#dom-node-nodevalue
 #[inline]
 pub(super) fn set_node_value(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     exception: &mut HookException,
     node: NodeRef,
     value: BorrowedString,
@@ -357,21 +325,4 @@ pub(super) fn set_node_value(
 pub extern "C" fn rust_dom_node_length(node: EntryNode<'_>) -> usize {
     let (main_thread, node) = node.enter();
     node.read(&main_thread).length()
-}
-
-/// The result of the ownerDocument getter on the node.
-/// https://dom.spec.whatwg.org/#dom-node-ownerdocument
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_owner_document(node: EntryNode<'_>) -> Option<&NodeCell> {
-    let (_, node) = node.enter();
-    // The ownerDocument getter steps are to return null, if this is a document; otherwise this’s node document.
-    if node.node_type() == NodeType::DOCUMENT_NODE {
-        return None;
-    }
-    // SAFETY: The node document is live as long as the node is.
-    Some(unsafe { &*core::ptr::from_ref(node.document().cell()) })
 }

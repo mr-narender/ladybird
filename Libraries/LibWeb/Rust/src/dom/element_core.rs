@@ -16,6 +16,9 @@ use super::direct_getters::Field;
 use super::node_core::ElementMember;
 use super::node_core::NodePointer;
 use super::node_core::ShadowRootMember;
+use super::page_snapshot::saved_node::{
+    ElementExtraFlags, ElementFlags, ElementStateFlags, HtmlElementStateFlags, SavedElement,
+};
 use super::prefix::CUSTOM_ELEMENT_STATE_UNDEFINED;
 use super::prefix::HTML_ELEMENT_STATE_OF_NEW_ELEMENT;
 use ak::SmallGeneration;
@@ -24,6 +27,7 @@ use core::cell::Cell;
 use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::ptr::NonNull;
+use libsnapshot_rust::SnapshotInParts;
 use std::sync::Arc;
 
 use hashbrown::HashTable;
@@ -46,6 +50,7 @@ use super::trace::InterfaceObjectMember;
 use crate::css::declaration_block::DeclarationBlock;
 use crate::css::style::pipeline::Record;
 use crate::stage::MainThread;
+use crate::stage::TreeChange;
 
 super::trace::fields_without_cells!(ClassNamesField, InstalledStyleField);
 
@@ -456,7 +461,7 @@ const _: () = assert!(size_of::<ClassNamesField>() == 8 && align_of::<ClassNames
 /// destroys, in the list that holds it.
 /// https://dom.spec.whatwg.org/#concept-attribute
 ///
-/// NB: This mirrors the C++ layout, which ElementData.cpp asserts.
+/// NB: This mirrors the C++ layout, which ElementData.h asserts.
 #[repr(C)]
 pub struct Attribute {
     name: QualifiedNameField,
@@ -487,7 +492,7 @@ const _: () = assert!(offset_of!(Attribute, value) == 8);
 ///               attribute. An element that never had an attribute has none of them, and so has no field for them,
 ///               and elements with the same attributes can share all of it, see SharedElementData.
 ///
-/// NB: ElementData.cpp asserts the same layout.
+/// NB: ElementData.h asserts the same layout.
 #[repr(C)]
 struct ElementDataHeader {
     size: UnsafeCell<u32>,
@@ -861,11 +866,8 @@ impl ElementDataField {
         }
     }
 
-    /// The size of the memory outside the heap that the list holds, as DOM::Element::external_memory_size() measures
-    /// it: the list's allocation, and the storage of each attribute's value.
-    ///
-    /// NB: C++ measures the declarations of a style attribute, on the main thread, see
-    ///     ElementPrefix::has_cxx_external_memory(), so this never measures a list that has them.
+    /// The size of the memory outside the heap that the list holds: the list's allocation, the declarations of the
+    /// style attribute, which only the main thread may read, and the storage of each attribute's value.
     pub(super) fn external_memory_size(&self) -> usize {
         if self.header().is_null() {
             return 0;
@@ -873,6 +875,11 @@ impl ElementDataField {
         let allocation_size = if self.has_prefix() { ELEMENT_DATA_PREFIX_SIZE } else { 0 }
             + size_of::<ElementDataHeader>()
             + self.capacity() * size_of::<Attribute>();
+        // SAFETY: The list owns the declarations, which nothing changes while the collector traces.
+        let declarations_size = self.inline_declarations().map_or(0, |declarations| {
+            unsafe { declarations.as_ref() }.external_memory_size()
+        });
+        let allocation_size = allocation_size.saturating_add(declarations_size);
         let size = self.as_slice().iter().fold(allocation_size, |size, attribute| {
             size.saturating_add(attribute.value.external_memory_size())
         });
@@ -1269,21 +1276,6 @@ impl SharedElementData {
     }
 }
 
-/// Drops the attributes of an element's attribute list and frees it, for DOM::ElementData as the element is
-/// destroyed.
-///
-/// # Safety
-///
-/// `list` must be the attribute list of an element that is being destroyed, and the call must be made on the main
-/// thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_data_destroy(list: &ElementDataField) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Nothing borrows the attributes of an element that is being destroyed.
-    unsafe { list.destroy(&mut main_thread) }
-}
-
 const _: () = assert!(size_of::<ElementDataField>() == 8 && align_of::<ElementDataField>() == 8);
 
 // The flags of an element's core, a bit each in its flags byte, which C++ sets where the state they stand for changes.
@@ -1434,60 +1426,79 @@ pub const SELECTEDCONTENT_DISABLED: u8 = 1 << 0;
 
 /// The state that names an element, which C++ embeds in DOM::Element as its only storage of it.
 /// https://dom.spec.whatwg.org/#concept-element
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 #[repr(C)]
 pub struct ElementCore {
     // NB: C++ sets the name as it constructs the element, and only changes its prefix after that.
+    #[snapshot(made_again = "as the element is made from its head")]
     qualified_name: QualifiedNameField,
     /// The element's attributes, with the element's ID and classes, which the list keeps with them.
     /// https://dom.spec.whatwg.org/#concept-element-attribute
+    #[snapshot(in_part = SavedElement::attributes)]
     data: ElementDataField,
     /// A filter over the local names of the attributes and the classes of this element and its descendants: a name
     /// whose bit is clear is on none of them. It only ever gains bits.
+    #[snapshot(made_again = "a cache")]
     subtree_name_filter: Cell<u64>,
     /// The ELEMENT_STATE_* flags.
+    #[snapshot(flags = ElementStateFlags)]
     state_flags: Cell<u8>,
     /// The ELEMENT_* flags.
+    #[snapshot(flags = ElementFlags)]
     flags: Cell<u8>,
     /// The ELEMENT_EXTRA_* flags: whether the element has the objects that reflect its attributes, and where it is
     /// with respect to the top layer.
+    #[snapshot(flags = ElementExtraFlags)]
     extra_flags: Cell<u8>,
     /// A state of the element that its class keeps here: the type attribute state of an input element or a button
     /// element, see INPUT_TYPE_STATE_* and BUTTON_TYPE_STATE_*, which C++ writes for an input element and Rust for a
     /// button element as the state changes, or the flags of a label element, an option element, see OPTION_*, a datalist
     /// element, a selectedcontent element, a dialog element, see DIALOG_IS_MODAL, or an SVG element, see
     /// svg::style_references, which Rust keeps.
+    #[snapshot(refused = "the state of a form control, a dialog or an SVG element")]
     class_state: Cell<u8>,
     /// https://dom.spec.whatwg.org/#concept-element-shadow-root
+    #[snapshot(refused = "a shadow root")]
     shadow_root: ShadowRootMember,
     /// The generation of the parent's child list that `child_index` and `child_index_of_type` were counted in.
     /// See child_index.rs.
     #[gc(untraced)]
+    #[snapshot(made_again = "a cache")]
     parent_child_index_generation: Cell<SmallGeneration>,
     /// The element's 1-based index among its element siblings, or 0 where it is not counted yet.
+    #[snapshot(made_again = "a cache")]
     child_index: Cell<u32>,
     /// The element's 1-based index among its element siblings with its local name and namespace, or 0 where it is not
     /// counted yet.
+    #[snapshot(made_again = "a cache")]
     child_index_of_type: Cell<u32>,
     /// https://dom.spec.whatwg.org/#slotable-assigned-slot
+    #[snapshot(refused = "an element in a shadow host")]
     assigned_slot: ElementMember,
     /// The ELEMENT_STYLE_* flags.
+    #[snapshot(made_again = "as style runs again")]
     style_flags: Cell<u16>,
     /// A CustomElementState, see element.rs.
     /// https://dom.spec.whatwg.org/#concept-element-custom-element-state
+    #[snapshot(made_again = "as the element is made, as any custom element refuses the page")]
     custom_element_state: Cell<u8>,
     /// The state of an HTML element that fits in bits, see the HTML_ELEMENT_STATE_* masks. Only an HTML element reads
     /// or writes it.
+    #[snapshot(flags = HtmlElementStateFlags)]
     html_element_state: Cell<u8>,
     /// The CSSOM object of the declarations of the element's style attribute, from the first time it is asked for.
     /// https://drafts.csswg.org/cssom/#dom-elementcssinlinestyle-style
+    #[snapshot(made_again = "by its attribute, see objects_of_attributes()")]
     inline_style: InterfaceCellMember,
     /// The cached language of the element, see language.rs.
+    #[snapshot(made_again = "a cache")]
     lang_value: OptionalStringField,
     /// The style installed for the element last.
+    #[snapshot(made_again = "style and layout run again")]
     installed_style: InstalledStyleField,
     /// The generation of the last move of a style in the element's shadow-including subtree, see
     /// note_subtree_style_moved().
+    #[snapshot(made_again = "style and layout run again")]
     animation_subtree_style_generation: Cell<u64>,
 }
 
@@ -1555,22 +1566,22 @@ impl InstalledStyleField {
     }
 }
 
-/// Where Element::RareData keeps its ElementRareCore, in bytes from its start, right after Node::RareData, which
-/// Element.cpp asserts.
-pub const RARE_DATA_ELEMENT_CORE_OFFSET: usize = 40;
-
-/// The state that few elements have, which C++ embeds in Element::RareData and visits.
-#[repr(C)]
-pub struct ElementRareCore {
+/// The state that few elements have, which their rare data holds.
+#[derive(Default, Trace, SnapshotInParts)]
+pub(super) struct ElementRareCore {
     /// https://dom.spec.whatwg.org/#dom-element-classlist
+    #[snapshot(made_again = "by its attribute, see objects_of_attributes()")]
     pub(super) class_list: InterfaceCellMember,
     /// https://drafts.css-houdini.org/css-typed-om-1/#dom-elementcssinlinestyle-attributestylemap
+    #[snapshot(refused = "the attributeStyleMap of an element")]
     pub(super) attribute_style_map: InterfaceCellMember,
     /// The cell of the intersection observers that observe the element, which the bindings make, or null.
     /// https://www.w3.org/TR/intersection-observer/#dom-element-registeredintersectionobservers-slot
+    #[snapshot(refused = "an IntersectionObserver")]
     pub(super) registered_intersection_observers: ForeignCellMember,
     /// The cell of the resize observers that observe the element, which the bindings make, or null.
     /// https://drafts.csswg.org/resize-observer-1/#lifetime
+    #[snapshot(refused = "a ResizeObserver")]
     pub(super) registered_resize_observers: ForeignCellMember,
 }
 
@@ -1623,14 +1634,11 @@ impl ElementCore {
     }
 
     /// Releases what the core of an element that is being destroyed holds: its name, its ID, its classes, the
-    /// declarations of its style attribute, its attributes, its cached language and its installed style. It leaves each
-    /// field as its C++ destructor takes an empty one to be, so that the destructor of DOM::Element can still run over
-    /// the core.
+    /// declarations of its style attribute, its attributes, its cached language and its installed style.
     ///
     /// # Safety
     ///
-    /// The element must be being destroyed, and nothing but the destructor of DOM::Element may read the core after
-    /// this.
+    /// The element must be being destroyed, and nothing may read the core after this.
     #[inline(always)]
     pub(super) unsafe fn release(&self, main_thread: &mut MainThread<'_>) {
         // SAFETY: Guaranteed by the caller.
@@ -1815,8 +1823,15 @@ impl ElementCore {
 
     /// Sets the shadow root, see shadow_root.rs.
     #[inline(always)]
-    pub(super) fn set_shadow_root(&self, shadow_root: Option<NodePointer>) {
+    pub(super) fn set_shadow_root(&self, _: &TreeChange<'_, '_>, shadow_root: Option<NodePointer>) {
         self.shadow_root.set(shadow_root);
+    }
+
+    /// Sets the shadow root of an element that is being created. No tree holds the element, and it has no shadow root yet,
+    /// so this changes no tree that anything walks.
+    pub(super) fn set_shadow_root_of_new_element(&self, shadow_root: NodePointer) {
+        assert!(self.shadow_root.get().is_none(), "a new element has no shadow root");
+        self.shadow_root.set(Some(shadow_root));
     }
 
     /// https://dom.spec.whatwg.org/#slotable-assigned-slot

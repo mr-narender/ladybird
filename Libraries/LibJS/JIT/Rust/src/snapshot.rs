@@ -130,6 +130,9 @@ pub struct ExecutableSnapshot {
     /// in all frames of the executable. None of them is in
     /// `captured_bindings`.
     pub final_bindings: List<FinalBindingSnapshot>,
+    /// The parts of the code, in order, that may run with an environment that the code of the function created inside
+    /// the one of its function object, which the coordinates in `captured_bindings` and `final_bindings` start from.
+    pub own_environment_ranges: List<(u32, u32)>,
     /// What the imports that the `GetImport` instructions read give, as far as it is known.
     pub imports: List<ImportSnapshot>,
     /// What the exports give that `GetById` instructions read from imported module namespace objects.
@@ -146,6 +149,8 @@ pub struct ExecutableSnapshot {
     pub supports_legacy_arguments: bool,
     /// The shape of an empty object with a null prototype in this realm.
     pub null_prototype_shape: Option<CellId>,
+    /// The shape of { value, done } objects made by builtin iterators of this realm.
+    pub iterator_result_shape: Option<CellId>,
     /// The shape `NewObject` gives an object without a cached shape: an
     /// empty shape with `%Object.prototype%` of the executable's realm.
     pub new_object_shape: Option<ShapeSnapshot>,
@@ -684,6 +689,8 @@ pub enum Forwarding {
     Call,
     /// A bound function.
     Bound,
+    /// A proxy. The entry describes the handler's lookup of `apply`.
+    Proxy(OptionalRow<PropertyCacheEntrySnapshot>),
     /// A builtin written in JavaScript, which calls its first argument back.
     /// The site's `inline_executable` is the builtin, the forwarded call's
     /// that of the callback.
@@ -756,7 +763,8 @@ pub struct DirectCallTarget {
     pub closures: bool,
 }
 
-/// A `DeclarativeEnvironment` for `CreateLexicalEnvironment` or `CreateVariableEnvironment`.
+/// A `DeclarativeEnvironment` for `CreateLexicalEnvironment`, `CreateVariableEnvironment` or
+/// `CreateFunctionEnvironment`. The last one makes a `FunctionEnvironment` if it binds a this value.
 /// The words include the initial values.
 /// The parent and pointer into the cell are supplied at allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -770,6 +778,15 @@ pub struct LexicalEnvironmentTemplateSnapshot {
     pub binding_values_offset: u32,
     pub outer_offset: u32,
     pub shape: Option<CellId>,
+    /// For a `FunctionEnvironment`, whose function and `this` value are supplied at allocation too.
+    pub function_fields: Option<FunctionEnvironmentFields>,
+}
+
+/// Where a `FunctionEnvironment` has the fields that differ between calls. Its template has no new target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FunctionEnvironmentFields {
+    pub this_value_offset: u32,
+    pub function_object_offset: u32,
 }
 
 /// A `FunctionEnvironment` or `DeclarativeEnvironment` like the ones calls of a function get (see
@@ -890,23 +907,24 @@ pub struct PropertyCacheSnapshot {
     pub proxy_get: OptionalRow<ProxyGetSnapshot>,
 }
 
-/// A property that a `GetById` got from proxies whose handlers have or inherit a `get` trap that JIT code may call.
+/// A `GetById` that saw only proxies can call a `get` trap or read directly from the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxyGetSnapshot {
-    /// The shape proxies have.
     pub shape: CellId,
-    /// The shape of the handler of the first proxy, and its dictionary generation if it is a dictionary.
-    pub handler_shape: CellId,
-    pub handler_dictionary_generation: Option<u32>,
-    /// The prototype that handlers of the shape inherit the trap from, with the validity cell of their prototype
-    /// chain, or `None` if they have it as an own property.
-    pub trap_holder: Option<(CellId, CellId)>,
-    /// Where its holder has the trap.
-    pub trap_offset: u32,
-    pub trap: DirectCallTarget,
-    /// The property's key, a string value, and its cell.
-    pub key: u64,
-    pub key_cell: CellId,
+    /// The handler's lookup of `get`.
+    pub handler: PropertyCacheEntrySnapshot,
+    pub kind: ProxyGetKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyGetKind {
+    Forward(PropertyCacheEntrySnapshot),
+    Trap {
+        trap: DirectCallTarget,
+        /// The property's key, a string value, and its cell.
+        key: u64,
+        key_cell: CellId,
+    },
 }
 
 /// The primitives for which compiled code can know the result of a named property lookup.
@@ -1790,15 +1808,6 @@ intrinsics! {
     DataViewPrototypeSetBigInt64: like(DataViewPrototypeSetFloat16);
     /// `DataView.prototype.setBigUint64`, like `DataViewPrototypeSetFloat16`.
     DataViewPrototypeSetBigUint64: like(DataViewPrototypeSetFloat16);
-    /// `%MapIteratorPrototype%.next`.
-    // NB: The helpers decline for receivers that are no iterator of
-    //     their kind. Map and Set iterators read the entries of
-    //     their collection.
-    MapIteratorPrototypeNext: helper(Value; [] => Value, reads(ITERATORS | COLLECTIONS), writes(ITERATORS));
-    /// `%SetIteratorPrototype%.next`.
-    SetIteratorPrototypeNext: like(MapIteratorPrototypeNext);
-    /// `%StringIteratorPrototype%.next`.
-    StringIteratorPrototypeNext: like(MapIteratorPrototypeNext);
     /// `%RegExpStringIteratorPrototype%.next`.
     // NB: The helper declines for receivers that are no RegExp String
     //     iterator, and where RegExpExec would run code (see
@@ -1807,11 +1816,15 @@ intrinsics! {
     RegExpStringIteratorPrototypeNext: helper(
         Value; [] => Value, reads(ITERATORS | NAMED), writes(ITERATORS | NAMED_SLOTS)
     );
-    /// The step of `IteratorStep` and `IteratorNextUnpack` of a Map iterator
-    /// (the `this` value) whose next method is the builtin one, which the
-    /// runtime takes without calling the method: the value of the step,
-    /// without an iterator result object. No call site names it, nor those
-    /// of Set and String iterators below.
+    /// The value of a simple Array iterator step. Decline if reading
+    /// the length or an element could run user code or throw.
+    ArrayIteratorStep: helper(
+        Value; [] => Value,
+        reads(ITERATORS | NAMED | ELEMENTS_AND_COUNTS | TYPED_ARRAY_STORAGE | BUFFER_BYTES),
+        writes(ITERATORS)
+    );
+    /// The value of a Map iterator step. Both iterator bytecodes and explicit
+    /// calls to next use it. Only explicit calls build an iterator result.
     // NB: The helpers decline for receivers that are no iterator of
     //     their kind, and at the end of the iteration, which the
     //     step makes done, for the slow path to finish it.
@@ -2087,8 +2100,10 @@ pub struct RuntimeInfo {
     /// environment) creates, for JIT code that cannot allocate it itself
     /// (see `LexicalEnvironmentTemplateSnapshot`), or 0.
     pub create_lexical_environment: u64,
-    /// `u64 asm_helper_to_boolean(u64 encoded_value)`, returning 0 or 1.
-    pub to_boolean: u64,
+    /// `Environment* libjs_jit_create_function_environment(VM*, Environment* parent, u64 this_value, u32 layout)`: what
+    /// `CreateFunctionEnvironment` with a `this` value creates for the running frame, for JIT code that cannot allocate
+    /// it itself.
+    pub create_function_environment: u64,
     /// `u64 asm_helper_strictly_equals(u64 encoded_lhs, u64 encoded_rhs)`, returning 0 or 1.
     pub strictly_equals: u64,
     /// `i32 libjs_jit_string_order(PrimitiveString*, PrimitiveString*)`, returning -1, 0 or 1.
@@ -2096,6 +2111,7 @@ pub struct RuntimeInfo {
     /// `u64 libjs_jit_primitive_to_string(VM*, u64 primitive)`:
     /// `String(primitive)`, or the empty value on overflow.
     pub primitive_to_string: u64,
+    pub try_await: u64,
     /// Build a string from a short ASCII storage word after a cache miss.
     pub short_string_cache_miss: u64,
     /// The runtime helpers of the intrinsics JIT code calls through them
@@ -2942,6 +2958,7 @@ rows! {
     keyed_feedback: KeyedFeedbackSnapshot,
     captured_bindings: (EnvironmentCoordinate, GlobalValueSnapshot),
     final_bindings: FinalBindingSnapshot,
+    own_environment_ranges: (u32, u32),
     imports: ImportSnapshot,
     namespace_exports: NamespaceExportSnapshot,
     object_shape_caches: Option<ShapeSnapshot>,
@@ -3275,6 +3292,8 @@ pub struct RuntimeLayout {
     pub array_buffer_shared_store_data_offset: u32,
     /// `TypedArrayBase::kind` (u8).
     pub typed_array_kind: u32,
+    /// The bits in `Object::class_bits` that distinguish a typed array.
+    pub typed_array_kind_tag: u8,
     /// `TypedArrayBase::Kind` values.
     pub typed_array_kind_uint8: u8,
     pub typed_array_kind_uint8_clamped: u8,
@@ -3291,6 +3310,8 @@ pub struct RuntimeLayout {
     /// primitive_storage_cage_offset_mask) + byte_index`, for 32-bit indices,
     /// which `GC::PrimitiveStorage::cage_guard_size` keeps within reach.
     pub primitive_storage_cage_offset_mask: u64,
+    /// `BigInt::is_zero` (bool).
+    pub big_int_is_zero: u32,
     /// `PrimitiveString::length_in_utf16_code_units` (u32).
     pub primitive_string_length: u32,
     /// `PrimitiveString::utf16_string`: the word of the string's storage,
@@ -3404,11 +3425,9 @@ pub struct RuntimeLayout {
     /// The class (pointer) of `ProxyObject`s, which has no subclasses.
     pub proxy_object_class: u64,
     /// `ProxyObject::target` and `ProxyObject::handler` (compressed cell
-    /// pointers), which never change.
+    /// pointers), both null once revoked.
     pub proxy_target: u32,
     pub proxy_handler: u32,
-    /// `ProxyObject::is_revoked` (bool).
-    pub proxy_is_revoked: u32,
     /// The class (pointer) of `Date`s, which has no subclasses.
     pub date_class: u64,
     /// `Date::date_value` (f64): `[[DateValue]]`.

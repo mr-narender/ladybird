@@ -282,6 +282,26 @@ impl Handler for Rc<Service> {
         Ok(())
     }
 
+    fn view_add_page_to_snapshot_list(
+        &mut self,
+        message: messages::ViewAddPageToSnapshotList,
+        reply: Reply<messages::ViewAddPageToSnapshotListResponse>,
+    ) -> Result<(), Misbehavior> {
+        if let Some(view) = self.browser.find(message.view_id) {
+            message.apply(view, reply);
+        }
+        Ok(())
+    }
+
+    fn list_page_snapshots(
+        &mut self,
+        message: messages::ListPageSnapshots,
+        reply: Reply<messages::ListPageSnapshotsResponse>,
+    ) -> Result<(), Misbehavior> {
+        message.apply(reply);
+        Ok(())
+    }
+
     fn view_request_close_preflight(
         &mut self,
         message: messages::ViewRequestClosePreflight,
@@ -551,7 +571,6 @@ impl Handler for Rc<Service> {
         set_shows_line_box_borders => SetShowsLineBoxBorders,
         set_shows_caret_hit_test_debug_overlay => SetShowsCaretHitTestDebugOverlay,
         set_shows_compositor_layers => SetShowsCompositorLayers,
-        dump_cookies => DumpCookies,
         crash_compositor_process => CrashCompositorProcess,
         launch_devtools_client => LaunchDevtoolsClient,
         reset_private_browsing_session => ResetPrivateBrowsingSession,
@@ -581,6 +600,7 @@ impl Handler for Rc<Service> {
         retry_download => RetryDownload,
         remove_inactive_download => RemoveInactiveDownload,
         prune_inactive_downloads => PruneInactiveDownloads,
+        remove_all_page_snapshots => RemoveAllPageSnapshots,
         pause_active_downloads => PauseActiveDownloads,
         cancel_unresumable_downloads => CancelUnresumableDownloads,
         window_did_report => WindowDidReport,
@@ -629,6 +649,7 @@ impl Handler for Rc<Service> {
         view_get_source => ViewGetSource,
         view_debug_request => ViewDebugRequest,
         view_dump_gc_graph => ViewDumpGcGraph,
+        view_unload_page_to_disk => ViewUnloadPageToDisk,
         view_deny_fullscreen_window => ViewDenyFullscreenWindow,
         view_exit_pointer_lock => ViewExitPointerLock,
         view_did_capture_pointer => ViewDidCapturePointer,
@@ -649,6 +670,8 @@ impl Handler for Rc<Service> {
         view_open_url_in_new_window => ViewOpenUrlInNewWindow,
         view_set_next_history_visit_transition => ViewSetNextHistoryVisitTransition,
         view_reload => ViewReload,
+        view_load_if_deferred => ViewLoadIfDeferred,
+        view_load_page_snapshot => ViewLoadPageSnapshot,
         view_run_command_for_document => ViewRunCommandForDocument,
         view_stop_loading => ViewStopLoading,
         view_zoom_in => ViewZoomIn,

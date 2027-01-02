@@ -13,6 +13,7 @@
 namespace IPC {
 
 class Attachment;
+class ConnectionBase;
 class Decoder;
 class Encoder;
 class Message;
@@ -28,6 +29,7 @@ class Stub;
 class SyncRequestCanceller;
 class ThreadSafeMessagePoster;
 class TransportHandle;
+struct FfiRawMessage;
 struct RawAttachment;
 
 #if defined(AK_OS_MACOS) || defined(AK_OS_IOS)

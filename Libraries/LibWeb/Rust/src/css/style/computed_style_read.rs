@@ -20,7 +20,6 @@ use super::style_computer::{compose_installed_engine_record, custom_property_reg
 use super::style_update::{container_query_style_awaits_layout, update_style_for_element};
 use crate::animations::timeline_source::row_of;
 use crate::css::computed_color;
-use crate::css::computed_value_types::ComputedStyleValueHandle;
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::{keyword, positioning};
 use crate::css::css_pixels::{MAX_INTEGER_VALUE, MIN_INTEGER_VALUE};
@@ -43,7 +42,6 @@ use crate::dom::cssom_view::{forced_read, host_of};
 use crate::dom::document::{UpdateLayoutReason, layout_is_up_to_date, update_layout_if_needed_for_node};
 use crate::dom::element::as_element;
 use crate::dom::element_style::set_synthetic_pseudo_element_style;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -53,11 +51,13 @@ use crate::fast_hash::FastSet;
 use crate::layout::node_data::NodeSlotId;
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
+use crate::stage::script_calls;
 use ak::{Utf16FlyString, Utf16String};
 use std::cell::RefCell;
 use std::sync::{Arc, LazyLock};
 
-unsafe extern "C" {
+script_calls! {
     fn web_css_prepare_to_take_frame_in(element: &NodeCell);
     fn web_css_prepare_to_disconnect(node: &NodeCell);
     fn web_css_update_view_transition_pseudo_element_styles(document: &NodeCell);
@@ -65,16 +65,16 @@ unsafe extern "C" {
 
 /// Lets the event loop take the layout in flight of the document of `node` in, where it has to before something else
 /// does.
-pub(crate) fn prepare_to_take_frame_in(node: NodeRef) {
+pub(crate) fn prepare_to_take_frame_in(main_thread: &mut MayRunScript<'_>, node: NodeRef) {
     // SAFETY: The node is live.
-    unsafe { web_css_prepare_to_take_frame_in(node.cell()) };
+    unsafe { web_css_prepare_to_take_frame_in(main_thread, node.cell()) };
 }
 
 /// Lets the event loop observe the intersections of the layout in flight of the document of `node` before `node` leaves the
 /// tree, or its children do.
-pub(crate) fn prepare_to_disconnect(node: NodeRef) {
+pub(crate) fn prepare_to_disconnect(main_thread: &mut MayRunScript<'_>, node: NodeRef) {
     // SAFETY: The node is live.
-    unsafe { web_css_prepare_to_disconnect(node.cell()) };
+    unsafe { web_css_prepare_to_disconnect(main_thread, node.cell()) };
 }
 
 /// The computed value of the longhand `property` in the style of `record`, a logical one as the physical one it maps to,
@@ -120,12 +120,10 @@ pub(crate) fn computed_style_value_without_animations(record: &Record, property:
     computed_style_value(base, property)
 }
 
-pub(crate) fn handle_value(handle: &ComputedStyleValueHandle) -> Option<StyleValueArc> {
-    // SAFETY: A handle that is not null points at the counted value its group keeps.
-    handle.data().map(|value| unsafe {
-        StyleValueArc::increment_strong_count(value);
-        StyleValueArc::from_raw(value)
-    })
+/// The value of `handle`, or none for an empty handle.
+pub(crate) fn handle_value(handle: &RetainedStyleValueData) -> Option<StyleValueArc> {
+    handle.optional_data()?;
+    Some(handle.clone().into_arc())
 }
 
 fn is_keyword(value: &StyleValueData, expected: u16) -> bool {
@@ -219,7 +217,7 @@ pub(crate) fn has_inclusive_ancestor_hidden_by_display_none(main_thread: &MainTh
 }
 
 /// Updates the style of `element`, and answers whether it has one, which it does not beneath a display: none element.
-pub(crate) fn update_style_stopping_at_display_none(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+pub(crate) fn update_style_stopping_at_display_none(main_thread: &mut MayRunScript<'_>, element: NodeRef) -> bool {
     update_style_for_element(
         main_thread,
         AbstractElement::of_element(element),
@@ -229,7 +227,7 @@ pub(crate) fn update_style_stopping_at_display_none(main_thread: &mut MainThread
 
 /// A pseudo-element the engine gives no answer for keeps the record it holds.
 fn install_engine_pseudo_element_style(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     host: &DocumentHost,
     read: &BegunRead,
     element: NodeRef,
@@ -308,11 +306,11 @@ impl AbstractElement {
             && has_inclusive_ancestor_hidden_by_display_none(main_thread, self.element)
     }
 
-    fn update_style(self, main_thread: &mut MainThread<'_>, mode: FfiStyleUpdateMode) {
+    fn update_style(self, main_thread: &mut MayRunScript<'_>, mode: FfiStyleUpdateMode) {
         update_style_for_element(main_thread, self, mode);
     }
 
-    fn update_style_for_read(self, main_thread: &mut MainThread<'_>, box_of_read: BoxOfRead) {
+    fn update_style_for_read(self, main_thread: &mut MayRunScript<'_>, box_of_read: BoxOfRead) {
         if self.needs_display_none_style_update(main_thread, box_of_read) {
             self.update_style(main_thread, FfiStyleUpdateMode::Normal);
             return;
@@ -332,7 +330,7 @@ impl AbstractElement {
         )
     }
 
-    fn ensure_pseudo_element_style_for_cssom(self, main_thread: &mut MainThread<'_>) {
+    fn ensure_pseudo_element_style_for_cssom(self, main_thread: &mut MayRunScript<'_>) {
         let Some(pseudo_element) = self.pseudo_element.filter(|_| self.is_synthetic_pseudo_element()) else {
             return;
         };
@@ -444,6 +442,12 @@ impl AbstractElement {
             return false;
         }
         let is_absolutely_positioned = matches!(style.position(), positioning::ABSOLUTE | positioning::FIXED);
+        // NB: Layout chooses which of its position options an absolutely positioned box uses.
+        let may_use_position_option = || {
+            is_absolutely_positioned
+                && !computed_style_value(record, property_id::POSITION_TRY_FALLBACKS)
+                    .is_some_and(|fallbacks| is_keyword(&fallbacks, keyword::NONE))
+        };
         let is_absolute_length = || {
             computed_style_value(record, property).is_some_and(|value| style_value_is_absolute_length_in_range(&value))
         };
@@ -464,13 +468,7 @@ impl AbstractElement {
                 if style.position() == positioning::STATIC {
                     return false;
                 }
-                if is_absolutely_positioned
-                    && !computed_style_value(record, property_id::POSITION_TRY_FALLBACKS)
-                        .is_some_and(|fallbacks| is_keyword(&fallbacks, keyword::NONE))
-                {
-                    return true;
-                }
-                !is_absolute_length()
+                may_use_position_option() || !is_absolute_length()
             }
 
             property_id::MARGIN_TOP
@@ -507,7 +505,7 @@ impl AbstractElement {
                 display.is_internal() || display.is_table_inside() || !is_absolute_length()
             }
 
-            property_id::TRANSFORM => !style.transform().transformations.pointer.is_null(),
+            property_id::TRANSFORM => style.transform().transformations.optional_data().is_some(),
 
             property_id::TRANSFORM_ORIGIN | property_id::PERSPECTIVE_ORIGIN => true,
 
@@ -520,8 +518,15 @@ impl AbstractElement {
             | property_id::MIN_BLOCK_SIZE
             | property_id::MIN_HEIGHT
             | property_id::MIN_INLINE_SIZE
-            | property_id::MIN_WIDTH => computed_style_value(record, property)
-                .is_some_and(|value| crate::css::calc::style_value_contains_anchor_function(&value)),
+            | property_id::MIN_WIDTH => {
+                may_use_position_option()
+                    || computed_style_value(record, property)
+                        .is_some_and(|value| crate::css::calc::style_value_contains_anchor_function(&value))
+            }
+
+            property_id::ALIGN_SELF | property_id::JUSTIFY_SELF | property_id::POSITION_ANCHOR => {
+                may_use_position_option()
+            }
 
             _ => false,
         }
@@ -536,7 +541,7 @@ impl AbstractElement {
     /// of the box to read used values from, if there is one. None if the element cannot expose computed style at all.
     fn prepare_computed_style_and_layout_for_property(
         self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         property: u16,
         holds_transient_style: impl Fn(&MainThread<'_>) -> bool,
     ) -> Option<Option<NodeSlotId>> {
@@ -545,7 +550,7 @@ impl AbstractElement {
         }
 
         // NB: Looking the row up takes a frame in flight in.
-        prepare_to_take_frame_in(self.element);
+        prepare_to_take_frame_in(main_thread, self.element);
         let mut row = self.row(main_thread);
 
         // Ensure styles are up to date first so we can decide whether this property's computed value actually depends on
@@ -705,7 +710,7 @@ impl ComputedStyleDeclarations {
 
     fn with_custom_property_names<R>(
         &self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         owner: AbstractElement,
         read: impl FnOnce(&[Utf16String]) -> R,
     ) -> R {
@@ -731,7 +736,7 @@ impl ComputedStyleDeclarations {
     // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-length
     pub fn length(&self, cx: impl OnMainThread, element: &NodeCell) -> usize {
         // The length attribute must return the number of CSS declarations in the declarations.
-        let (mut main_thread, element) = bindings::main_thread_and_node(cx, element);
+        let (mut main_thread, element) = bindings::may_run_script_and_node(cx, element);
         let owner = self.owner(element);
         if !owner.exposes_computed_style() {
             return 0;
@@ -743,7 +748,7 @@ impl ComputedStyleDeclarations {
     pub fn item(&self, cx: impl OnMainThread, element: &NodeCell, index: usize) -> Utf16String {
         // The item(index) method must return the property name of the CSS declaration at position index.
         // If there is no indexth object in the collection, then the method must return the empty string.
-        let (mut main_thread, element) = bindings::main_thread_and_node(cx, element);
+        let (mut main_thread, element) = bindings::may_run_script_and_node(cx, element);
         let owner = self.owner(element);
         if !owner.exposes_computed_style() {
             return Utf16String::default();
@@ -765,13 +770,13 @@ impl ComputedStyleDeclarations {
         property: u16,
         name: &Utf16String,
     ) -> Option<RetainedStyleValueData> {
-        let (mut main_thread, element) = bindings::main_thread_and_node(cx, element);
+        let (mut main_thread, element) = bindings::may_run_script_and_node(cx, element);
         self.resolved_value(&mut main_thread, self.owner(element), property, name)
     }
 
     fn resolved_value(
         &self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         owner: AbstractElement,
         property: u16,
         name: &Utf16String,
@@ -875,7 +880,7 @@ impl ComputedStyleDeclarations {
 
     fn direct_property(
         &self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         owner: AbstractElement,
         property: u16,
         name: &Utf16String,
@@ -967,7 +972,7 @@ fn style_change_generation(element: NodeRef) -> u64 {
 
 /// The resolved value of the longhand `property` of `element`.
 pub(crate) fn resolved_value(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     property: u16,
 ) -> Option<RetainedStyleValueData> {
@@ -987,7 +992,8 @@ pub fn computed_style_declarations(
     elt: &NodeCell,
     pseudo_elt: Option<&Utf16String>,
 ) -> Option<ComputedStyleDeclarations> {
-    let (_main_thread, elt) = bindings::main_thread_and_node(cx, elt);
+    let main_thread = &mut MayRunScript::of(cx);
+    let (_main_thread, elt) = bindings::may_run_script_and_node(cx, elt);
     // 1. Let doc be elt’s node document.
 
     // 2. Let obj be elt.
@@ -1027,7 +1033,7 @@ pub fn computed_style_declarations(
             && crate::dom::cssom_view::document_element(elt.document()) == Some(elt)
         {
             // SAFETY: The document is live.
-            unsafe { web_css_update_view_transition_pseudo_element_styles(elt.document().cell()) };
+            unsafe { web_css_update_view_transition_pseudo_element_styles(main_thread, elt.document().cell()) };
         }
     }
 
@@ -1061,8 +1067,8 @@ pub mod computed_style_map {
     fn element_with_computed_style(
         cx: impl OnMainThread,
         element: &NodeCell,
-    ) -> Option<(MainThread<'static>, AbstractElement)> {
-        let (mut main_thread, element) = bindings::main_thread_and_node(cx, element);
+    ) -> Option<(MayRunScript<'static>, AbstractElement)> {
+        let (mut main_thread, element) = bindings::may_run_script_and_node(cx, element);
         if !element.is_connected() {
             return None;
         }
@@ -1228,56 +1234,4 @@ mod ffi_test_stubs {
     extern "C" fn web_css_prepare_to_take_frame_in(_: &NodeCell) {}
     #[unsafe(no_mangle)]
     extern "C" fn web_css_update_view_transition_pseudo_element_styles(_: &NodeCell) {}
-}
-
-/// The font that text shows in, for the browser to draw the same text over the page.
-#[repr(C)]
-pub struct FfiShownFont {
-    /// The raw word of a string that the caller takes, or 0 where there is no font.
-    pub family: usize,
-    pub pixel_size: f32,
-    pub ascent: f32,
-    /// The value of the font's `opsz` axis, or NaN for a font that sets none.
-    pub optical_size: f32,
-    pub weight: u16,
-    pub slope: u8,
-}
-
-/// The first available font, as the document sees the cascade now, of the closest element with a style from `node` up.
-/// Loads no face.
-/// https://drafts.csswg.org/css-fonts/#first-available-font
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_node_shown_font(node: EntryNode<'_>) -> FfiShownFont {
-    let (main_thread, node) = node.enter();
-    let style = std::iter::successors(Some(node), |node| node.parent_or_shadow_host())
-        .filter(|node| node.is_element())
-        .find_map(|element| as_element(&main_thread, element).installed_style());
-    let Some(style) = style else {
-        return FfiShownFont {
-            family: 0,
-            pixel_size: 0.0,
-            ascent: 0.0,
-            optical_size: f32::NAN,
-            weight: 0,
-            slope: 0,
-        };
-    };
-    let values = style.computed_values();
-    let fonts = values.font().frozen_font_list.list();
-    let font = fonts
-        .expect("the style of a document has fonts")
-        .live_first_available_font();
-    let facts = font.facts();
-    let axes = facts.request.variations.as_slice();
-    FfiShownFont {
-        family: Utf16String::from(&font.typeface().facts().family).into_raw(),
-        pixel_size: facts.pixel_size,
-        ascent: facts.metrics.ascent,
-        optical_size: axes
-            .iter()
-            .find(|axis| axis.tag == *b"opsz")
-            .map_or(f32::NAN, |axis| axis.value),
-        weight: facts.style.weight,
-        slope: facts.style.slope,
-    }
 }

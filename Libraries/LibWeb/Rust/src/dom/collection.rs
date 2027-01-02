@@ -27,6 +27,7 @@
 use core::cell::Cell;
 use core::cell::RefCell;
 use core::cell::UnsafeCell;
+use core::ffi::c_void;
 use core::hash::Hash;
 use core::marker::PhantomData;
 use core::marker::PhantomPinned;
@@ -48,7 +49,6 @@ use libwebcommon_rust::infra::strings::split_on_ascii_whitespace;
 
 use super::child_index::element_children_stamp;
 use super::element::{Element, as_element};
-use super::hooks;
 use super::node::NodeCell;
 use super::node::heap_region_base;
 use super::node_class::NodeClassId;
@@ -93,10 +93,6 @@ crate::stage::main_thread_ffi_entries!(without_host);
 /// Where the cells of HTMLCollection, NodeList and the interfaces that inherit from them hold their Collection, in bytes
 /// from their start, which html_collection.rs and node_list.rs in the Rust bindings assert.
 pub const COLLECTION_OFFSET: usize = 24;
-
-/// Where Node::RareData caches the childNodes and children collections. Node.cpp verifies both offsets.
-pub const RARE_DATA_CHILD_NODES_OFFSET: usize = 32;
-pub const RARE_DATA_CHILDREN_OFFSET: usize = 36;
 
 /// The length of a collection that has not counted its nodes since they last changed.
 pub const COLLECTION_LENGTH_UNKNOWN: u32 = u32::MAX;
@@ -471,6 +467,11 @@ impl Collection {
     #[inline(always)]
     pub(crate) fn root(&self) -> NodeRef {
         self.core.root()
+    }
+
+    /// None for a static list, which is of no node.
+    pub fn root_unless_static(&self) -> Option<NodeRef> {
+        (!self.core.is_static()).then(|| self.root())
     }
 }
 
@@ -1413,6 +1414,12 @@ impl CachedCollections {
         unsafe { ak::slice_from_raw_parts(entries, count) }
     }
 
+    /// The cells of the collections.
+    pub(super) fn cells(&self) -> impl Iterator<Item = NonNull<c_void>> {
+        let members = self.entries().iter().map(|entry| &entry.collection);
+        members.filter_map(|member| super::trace::member_cell_address(member.0.get()))
+    }
+
     /// The collection with the filter `filter`, if the node keeps one.
     #[inline(always)]
     fn find(&self, filter: CollectionFilter) -> Option<NonNull<CollectionCell>> {
@@ -1561,7 +1568,7 @@ impl CollectionRecipe {
     }
 }
 
-/// The collections that Node::RareData keeps for the childNodes and children attributes.
+/// The collections that the rare data of a node keeps for the childNodes and children attributes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChildCollection {
     ChildNodes,
@@ -1574,13 +1581,12 @@ pub(crate) fn child_collection(
     node: NodeRef,
     which: ChildCollection,
 ) -> NonNull<CollectionCell> {
-    let (offset, flags) = match which {
-        ChildCollection::ChildNodes => (RARE_DATA_CHILD_NODES_OFFSET, COLLECTION_OF_NODES),
-        ChildCollection::Children => (RARE_DATA_CHILDREN_OFFSET, 0),
+    let rare_data = node.rare_data().ensure(main_thread);
+    let (member, flags) = match which {
+        ChildCollection::ChildNodes => (&rare_data.child_nodes, COLLECTION_OF_NODES),
+        ChildCollection::Children => (&rare_data.children, 0),
     };
-    if let Some(slot) = node.rare_data().collection_slot(offset)
-        && let Some(collection) = super::trace::member_cell_address(slot.get())
-    {
+    if let Some(collection) = member.get() {
         return collection.cast();
     }
     let recipe = CollectionRecipe {
@@ -1590,15 +1596,7 @@ pub(crate) fn child_collection(
         names: CollectionNames::default(),
     };
     let collection = create_collection(node, recipe);
-    if node.rare_data().is_null() {
-        hooks::ensure_rare_data(main_thread, node);
-    }
-    let slot = node
-        .rare_data()
-        .collection_slot(offset)
-        .expect("a node has rare data once it was ensured");
-    let compressed = libgc_api::member::compress(heap_region_base(), collection.as_ptr().addr());
-    store_member(slot, compressed);
+    member.set(collection.cast());
     collection
 }
 
@@ -1825,6 +1823,7 @@ mod tests {
     use super::super::qualified_name::QualifiedNameField;
     use super::super::test_tree;
     use super::*;
+    use crate::stage::MayRunScript;
 
     /// A collection of `filter` under `root`, which the test leaks.
     fn collection(
@@ -1883,7 +1882,7 @@ mod tests {
 
     #[test]
     fn a_collection_walks_to_the_nodes_it_represents() {
-        let mut main_thread = MainThread::for_test();
+        let mut main_thread = MayRunScript::for_test();
         let document = NodeRef::from(test_tree::node(&main_thread, NodeType::DOCUMENT_NODE));
         let root = element(&main_thread, "div", &[]);
         let [a, b, c] = [
@@ -1895,10 +1894,10 @@ mod tests {
         for node in [root, a, b, c, text] {
             test_tree::set_document(node.read(&main_thread), document.read(&main_thread));
         }
-        insert_child(&mut main_thread, root, a, None);
-        insert_child(&mut main_thread, a, b, None);
-        insert_child(&mut main_thread, root, text, None);
-        insert_child(&mut main_thread, root, c, None);
+        main_thread.change_tree(|tree| insert_child(tree, root, a, None));
+        main_thread.change_tree(|tree| insert_child(tree, a, b, None));
+        main_thread.change_tree(|tree| insert_child(tree, root, text, None));
+        main_thread.change_tree(|tree| insert_child(tree, root, c, None));
 
         let all = collection(root, CollectionScope::Descendants, CollectionFilter::All, 0, None, &[]);
         assert_eq!(length(&mut main_thread, all), 3);
@@ -1964,35 +1963,35 @@ mod tests {
 
     #[test]
     fn a_collection_finds_its_nodes_again_after_the_tree_changes() {
-        let mut main_thread = MainThread::for_test();
+        let mut main_thread = MayRunScript::for_test();
         let document = NodeRef::from(test_tree::node(&main_thread, NodeType::DOCUMENT_NODE));
         let root = element(&main_thread, "ul", &[]);
         let [a, b, c] = core::array::from_fn(|_| element(&main_thread, "li", &[]));
         for node in [root, a, b, c] {
             test_tree::set_document(node.read(&main_thread), document.read(&main_thread));
         }
-        insert_child(&mut main_thread, root, a, None);
-        insert_child(&mut main_thread, root, c, None);
+        main_thread.change_tree(|tree| insert_child(tree, root, a, None));
+        main_thread.change_tree(|tree| insert_child(tree, root, c, None));
 
         let children = collection(root, CollectionScope::Children, CollectionFilter::All, 0, None, &[]);
         assert_eq!(items(&mut main_thread, children, &[0, 1]), [Some(a), Some(c)]);
         assert_eq!(length(&mut main_thread, children), 2);
 
-        insert_child(&mut main_thread, root, b, Some(c));
+        main_thread.change_tree(|tree| insert_child(tree, root, b, Some(c)));
         assert_eq!(length(&mut main_thread, children), 3);
         assert_eq!(
             items(&mut main_thread, children, &[2, 1, 0]),
             [Some(c), Some(b), Some(a)]
         );
 
-        remove_child(&mut main_thread, root, a);
+        main_thread.change_tree(|tree| remove_child(tree, root, a));
         assert_eq!(items(&mut main_thread, children, &[0, 1, 2]), [Some(b), Some(c), None]);
         assert_eq!(length(&mut main_thread, children), 2);
     }
 
     #[test]
     fn a_collection_of_children_keeps_what_it_found_until_its_element_children_change() {
-        let mut main_thread = MainThread::for_test();
+        let mut main_thread = MayRunScript::for_test();
         let document = NodeRef::from(test_tree::node(&main_thread, NodeType::DOCUMENT_NODE));
         let root = element(&main_thread, "ul", &[]);
         let [a, b, c, nested] = core::array::from_fn(|_| element(&main_thread, "li", &[]));
@@ -2000,8 +1999,8 @@ mod tests {
         for node in [root, a, b, c, nested, text] {
             test_tree::set_document(node.read(&main_thread), document.read(&main_thread));
         }
-        insert_child(&mut main_thread, root, a, None);
-        insert_child(&mut main_thread, root, b, None);
+        main_thread.change_tree(|tree| insert_child(tree, root, a, None));
+        main_thread.change_tree(|tree| insert_child(tree, root, b, None));
 
         let children = collection_with_validity(
             root,
@@ -2016,11 +2015,11 @@ mod tests {
         let still_holds = |main_thread: &MainThread<'_>| children.core.validate(main_thread);
         assert_eq!(length(&mut main_thread, children), 2);
 
-        insert_child(&mut main_thread, a, nested, None);
-        insert_child(&mut main_thread, root, text, None);
+        main_thread.change_tree(|tree| insert_child(tree, a, nested, None));
+        main_thread.change_tree(|tree| insert_child(tree, root, text, None));
         assert!(still_holds(&main_thread));
 
-        insert_child(&mut main_thread, root, c, None);
+        main_thread.change_tree(|tree| insert_child(tree, root, c, None));
         assert!(!still_holds(&main_thread));
         assert_eq!(
             items(&mut main_thread, children, &[0, 1, 2]),
@@ -2028,13 +2027,13 @@ mod tests {
         );
         assert_eq!(length(&mut main_thread, children), 3);
 
-        remove_child(&mut main_thread, a, nested);
+        main_thread.change_tree(|tree| remove_child(tree, a, nested));
         assert!(still_holds(&main_thread));
         // NB: Removing and appending elements at the end ends up with the last element child the collection saw.
-        remove_child(&mut main_thread, root, c);
-        remove_child(&mut main_thread, root, b);
-        insert_child(&mut main_thread, root, nested, None);
-        insert_child(&mut main_thread, root, c, None);
+        main_thread.change_tree(|tree| remove_child(tree, root, c));
+        main_thread.change_tree(|tree| remove_child(tree, root, b));
+        main_thread.change_tree(|tree| insert_child(tree, root, nested, None));
+        main_thread.change_tree(|tree| insert_child(tree, root, c, None));
         assert!(!still_holds(&main_thread));
         assert_eq!(
             items(&mut main_thread, children, &[0, 1, 2]),
@@ -2044,15 +2043,15 @@ mod tests {
 
     #[test]
     fn a_collection_of_children_finds_its_nodes_again_after_the_generations_start_over() {
-        let mut main_thread = MainThread::for_test();
+        let mut main_thread = MayRunScript::for_test();
         let document = NodeRef::from(test_tree::node(&main_thread, NodeType::DOCUMENT_NODE));
         let root = element(&main_thread, "ul", &[]);
         let [a, b, c] = core::array::from_fn(|_| element(&main_thread, "li", &[]));
         for node in [root, a, b, c] {
             test_tree::set_document(node.read(&main_thread), document.read(&main_thread));
         }
-        insert_child(&mut main_thread, root, a, None);
-        insert_child(&mut main_thread, root, b, None);
+        main_thread.change_tree(|tree| insert_child(tree, root, a, None));
+        main_thread.change_tree(|tree| insert_child(tree, root, b, None));
 
         let children = collection_with_validity(
             root,
@@ -2068,7 +2067,7 @@ mod tests {
         // NB: The child list ends up in the generation that the collection saw, with the same last element child.
         let generation = root.core().child_index_generation().current();
         root.core().child_index_generation().skip_to_last_for_test();
-        insert_child(&mut main_thread, root, c, Some(b));
+        main_thread.change_tree(|tree| insert_child(tree, root, c, Some(b)));
         assert_eq!(root.core().child_index_generation().current(), generation);
         assert_eq!(length(&mut main_thread, children), 3);
         assert_eq!(
@@ -2079,7 +2078,7 @@ mod tests {
 
     #[test]
     fn child_collections_remember_repeated_walks_and_rebuild_after_mutation() {
-        let mut main_thread = MainThread::for_test();
+        let mut main_thread = MayRunScript::for_test();
         let document = NodeRef::from(test_tree::node(&main_thread, NodeType::DOCUMENT_NODE));
         let root = element(&main_thread, "div", &[]);
         let a = element(&main_thread, "a", &[]);
@@ -2088,7 +2087,7 @@ mod tests {
         test_tree::set_document(root.read(&main_thread), document.read(&main_thread));
         for node in [a, b, text] {
             test_tree::set_document(node.read(&main_thread), document.read(&main_thread));
-            insert_child(&mut main_thread, root, node, None);
+            main_thread.change_tree(|tree| insert_child(tree, root, node, None));
         }
 
         let children = collection(root, CollectionScope::Children, CollectionFilter::All, 0, None, &[]);
@@ -2113,7 +2112,7 @@ mod tests {
             assert!(collection.core.list().is_some());
         }
 
-        remove_child(&mut main_thread, root, a);
+        main_thread.change_tree(|tree| remove_child(tree, root, a));
         assert_eq!(length(&mut main_thread, children), 1);
         assert_eq!(items(&mut main_thread, children, &[0, 1]), [Some(b), None]);
         assert_eq!(items(&mut main_thread, nodes, &[0, 1, 2]), [Some(b), Some(text), None]);
@@ -2121,14 +2120,14 @@ mod tests {
 
     #[test]
     fn counting_and_reading_the_ends_of_children_do_not_allocate_a_list() {
-        let mut main_thread = MainThread::for_test();
+        let mut main_thread = MayRunScript::for_test();
         let document = NodeRef::from(test_tree::node(&main_thread, NodeType::DOCUMENT_NODE));
         let root = element(&main_thread, "ul", &[]);
         let [a, b, c, d] = core::array::from_fn(|_| element(&main_thread, "li", &[]));
         test_tree::set_document(root.read(&main_thread), document.read(&main_thread));
         for node in [a, b, c, d] {
             test_tree::set_document(node.read(&main_thread), document.read(&main_thread));
-            insert_child(&mut main_thread, root, node, None);
+            main_thread.change_tree(|tree| insert_child(tree, root, node, None));
         }
 
         let children = collection(root, CollectionScope::Children, CollectionFilter::All, 0, None, &[]);
@@ -2139,7 +2138,7 @@ mod tests {
             [Some(d), Some(a), Some(d)]
         );
         assert!(children.core.list().is_none());
-        remove_child(&mut main_thread, root, a);
+        main_thread.change_tree(|tree| remove_child(tree, root, a));
         assert_eq!(length(&mut main_thread, children), 3);
         assert!(children.core.list().is_none());
 
@@ -2148,7 +2147,7 @@ mod tests {
             items(&mut main_thread, children, &[0, 1, 2]),
             [Some(b), Some(c), Some(d)]
         );
-        insert_child(&mut main_thread, root, a, None);
+        main_thread.change_tree(|tree| insert_child(tree, root, a, None));
         assert_eq!(length(&mut main_thread, children), 4);
         assert!(children.core.list().is_none());
         assert_eq!(
@@ -2159,7 +2158,7 @@ mod tests {
 
         // Once the caller stops indexing, further mutations and recounts need no array.
         for (node, count) in [(b, 3), (c, 2)] {
-            remove_child(&mut main_thread, root, node);
+            main_thread.change_tree(|tree| remove_child(tree, root, node));
             assert_eq!(length(&mut main_thread, children), count);
             assert!(children.core.list().is_none());
         }
@@ -2169,14 +2168,14 @@ mod tests {
 
     #[test]
     fn a_collection_asked_for_its_nodes_out_of_turn_remembers_the_list_of_them() {
-        let mut main_thread = MainThread::for_test();
+        let mut main_thread = MayRunScript::for_test();
         let document = NodeRef::from(test_tree::node(&main_thread, NodeType::DOCUMENT_NODE));
         let root = element(&main_thread, "ul", &[]);
         let nodes: [NodeRef; 6] = core::array::from_fn(|_| element(&main_thread, "li", &[]));
         test_tree::set_document(root.read(&main_thread), document.read(&main_thread));
         for node in nodes {
             test_tree::set_document(node.read(&main_thread), document.read(&main_thread));
-            insert_child(&mut main_thread, root, node, None);
+            main_thread.change_tree(|tree| insert_child(tree, root, node, None));
         }
 
         let children = collection(root, CollectionScope::Children, CollectionFilter::All, 0, None, &[]);
@@ -2191,7 +2190,7 @@ mod tests {
         );
         assert_eq!(children.core.list().map(<[NodeMember]>::len), Some(6));
 
-        remove_child(&mut main_thread, root, nodes[3]);
+        main_thread.change_tree(|tree| remove_child(tree, root, nodes[3]));
         assert_eq!(items(&mut main_thread, children, &[3]), [Some(nodes[4])]);
         assert!(children.core.list().is_none());
         assert_eq!(length(&mut main_thread, children), 5);

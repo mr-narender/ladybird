@@ -8,6 +8,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::foreign::ForeignCellSlot;
@@ -18,14 +19,18 @@ use crate::layout::value::Value;
 use crate::runtime::abstract_operations::call_function_object;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::function_object::FunctionObject;
+use crate::snapshot::HostDefined;
 
 // 9.5.1 JobCallback Records, https://tc39.es/ecma262/#sec-jobcallback-records
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "JobCallback")]
 pub struct JobCallback {
     header: CellHeader,
+    #[snapshot("[[Callback]]")]
     callback: Member<FunctionObject>, // [[Callback]]
-    custom_data: ForeignCellSlot,     // [[HostDefined]]
+    #[snapshot("[[HostDefined]]")]
+    custom_data: HostDefined<Self>, // [[HostDefined]]
 }
 
 const _: () = assert!(size_of::<JobCallback>() == 24);
@@ -37,7 +42,7 @@ impl JobCallback {
         vm.heap().allocate(|_| JobCallback {
             header: CellHeader::for_class(Self::CLASS),
             callback: Member::new(callback),
-            custom_data,
+            custom_data: HostDefined::new(custom_data),
         })
     }
 
@@ -67,4 +72,15 @@ pub fn call_job_callback(
 
     // 2. Return ? Call(jobCallback.[[Callback]], V, argumentsList).
     call_function_object(vm, job_callback.callback(), this_value, arguments_list)
+}
+
+#[inline]
+pub(super) fn uses_default_job_callbacks(vm: &Vm) -> bool {
+    core::ptr::fn_addr_eq(
+        vm.host_make_job_callback(),
+        make_job_callback as crate::interpreter::vm::HostMakeJobCallback,
+    ) && core::ptr::fn_addr_eq(
+        vm.host_call_job_callback(),
+        call_job_callback as crate::interpreter::vm::HostCallJobCallback,
+    )
 }

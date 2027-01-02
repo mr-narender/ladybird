@@ -20,18 +20,19 @@ extern "C" {
 
 // Called by Bindings/Rust/src/dom/document.rs.
 FlatPtr web_dom_document_cookie_string(Document*);
-void web_dom_document_receive_set_cookie_string(Document*, FlatPtr set_cookie_string);
+void web_dom_document_reset_cookie_version(Document*);
 GC::ForeignCell* web_dom_document_font_computer(Document*);
-HTML::WindowProxy* web_dom_document_default_view(Document*);
+// Called by Bindings/Rust/src/clipboard/clipboard.rs.
+bool web_clipboard_access_granted_by_embedder(Document*, bool write);
 
 FlatPtr web_dom_document_cookie_string(Document* document)
 {
     return document->cookie_string().to_raw_leaked();
 }
 
-void web_dom_document_receive_set_cookie_string(Document* document, FlatPtr set_cookie_string)
+void web_dom_document_reset_cookie_version(Document* document)
 {
-    document->receive_set_cookie_string(Utf16String::from_raw(set_cookie_string));
+    document->reset_cookie_version();
 }
 
 GC::ForeignCell* web_dom_document_font_computer(Document* document)
@@ -39,10 +40,10 @@ GC::ForeignCell* web_dom_document_font_computer(Document* document)
     return &document->font_computer();
 }
 
-// NB: The bindings convert the WindowProxy to the object that scripts of the realm of the call see for it.
-HTML::WindowProxy* web_dom_document_default_view(Document* document)
+bool web_clipboard_access_granted_by_embedder(Document* document, bool write)
 {
-    return document->default_view().ptr();
+    auto access = document->clipboard_access_granted_by_embedder();
+    return write ? access.write : access.read;
 }
 }
 

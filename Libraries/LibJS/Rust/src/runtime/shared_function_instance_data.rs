@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 pub use crate::ast::FunctionKind;
 use crate::bytecode::executable::{Executable, TemplateObjectCache};
@@ -63,7 +64,7 @@ pub enum ConstructorKind {
 
 /// [[ClassFieldInitializerName]]: Variant<PropertyKey, PrivateName, Empty>. Only whether there is a name matters, so a
 /// Private Name is kept as its description.
-#[derive(Clone, Debug, Default, Trace)]
+#[derive(Clone, Debug, Default, Trace, Snapshot)]
 pub enum ClassFieldInitializerName {
     PropertyKey(PropertyKey),
     PrivateName(#[gc(untraced)] Utf16FlyString),
@@ -607,6 +608,37 @@ impl SharedFunctionInstanceData {
         }
     }
 
+    /// What the code of the function made as it was linked and ran, and keeps if it is flushed: the shared data of the
+    /// functions in it, and the cache of each of its template objects.
+    pub(crate) fn with_parts_that_outlive_a_flush<T>(
+        &self,
+        function: impl FnOnce(&[Gc<SharedFunctionInstanceData>], &[Gc<TemplateObjectCache>]) -> T,
+    ) -> T {
+        if let Some(executable) = self.executable() {
+            return function(
+                executable.shared_function_data_slice(),
+                executable.template_object_caches_slice(),
+            );
+        }
+        let flushed_code = self.storage.rare_data.get().map(|data| data.flushed_code.borrow());
+        match flushed_code.as_deref() {
+            Some(Some(code)) => function(&code.shared_function_data, &code.template_object_caches),
+            _ => function(&[], &[]),
+        }
+    }
+
+    /// Has the next call compile the function, as if the executable, which did not run yet, had been flushed.
+    pub(crate) fn drop_executable_that_did_not_run(&self) {
+        let Some(executable) = self.executable() else {
+            return;
+        };
+        self.rare_data().flushed_code.replace(Some(Box::new(FlushedCode {
+            shared_function_data: executable.shared_function_data_slice().to_vec(),
+            template_object_caches: executable.template_object_caches_slice().to_vec(),
+        })));
+        self.set_executable(None);
+    }
+
     /// Whether the function's executable was flushed, and not compiled again yet.
     pub fn has_flushed_code(&self) -> bool {
         self.storage
@@ -714,6 +746,17 @@ impl SharedFunctionInstanceData {
 
     pub fn is_class_constructor(&self) -> bool {
         self.metadata_bit(asm_call_metadata::IS_CLASS_CONSTRUCTOR)
+    }
+
+    /// A default derived constructor with no instance elements just forwards to its superclass.
+    pub(crate) fn is_forwarding_constructor(&self) -> bool {
+        use libjs_parser::columns::function_flag;
+
+        self.constructor_kind() == ConstructorKind::Derived
+            && self.payload().is_some_and(|payload| {
+                payload.script.index.flags[payload.row.0 as usize] & function_flag::DEFAULT_CONSTRUCTOR != 0
+                    && payload.instance_elements.is_none()
+            })
     }
 
     pub fn constructor_kind(&self) -> ConstructorKind {

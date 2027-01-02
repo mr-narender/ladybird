@@ -100,9 +100,9 @@ impl CommitNotifications {
 
     /// Tells the host of a viewport reset and the commit's messages, which it answers synchronously, while no mutable arena
     /// borrow is active.
-    pub(crate) fn notify_host(
+    pub(crate) fn notify_host<'host, T: super::commit_messages::MessageToken<'host>>(
         self,
-        main_thread: &mut crate::stage::MainThread,
+        token: &mut T,
         document: crate::dom::node_ref::NodeRef,
         document_host: &crate::render_state::DocumentHost,
         read: &crate::render_state::BegunRead,
@@ -110,7 +110,7 @@ impl CommitNotifications {
         if self.viewport_recommitted {
             crate::painting::ffi::viewport_row_was_reset(document_host);
         }
-        super::commit_messages::apply(main_thread, document, document_host, read, &self.messages);
+        super::commit_messages::apply(token, document, document_host, read, &self.messages);
     }
 }
 
@@ -197,7 +197,11 @@ fn has_descendant_dependent_paint(arena: &LayoutNodeArena, node: NodeSlotId) -> 
             _ => false,
         }
     }
-    crate::painting::style_queries::handle_value(&style.background().background_clip).is_some_and(clips_text)
+    style
+        .background()
+        .background_clip
+        .optional_data()
+        .is_some_and(clips_text)
 }
 
 fn line_root_changes_repaint_inline_box(
@@ -664,12 +668,7 @@ impl<'tree> Commit<'_, 'tree> {
             (None, link.change_from(None))
         };
         if let Some(shift) = link.placement.default_scroll_shift() {
-            self.arena_mut().set_default_scroll_shift(
-                node,
-                shift.anchor,
-                shift.compensates_for_horizontal_scroll,
-                shift.compensates_for_vertical_scroll,
-            );
+            self.arena_mut().set_default_scroll_shift(node, shift);
         }
         if !keeps_committed_subtree {
             self.arena_mut().forget_committed_out_of_flow_facts(node);
@@ -944,9 +943,9 @@ impl<'tree> Commit<'_, 'tree> {
         if change.placement_changed || change.box_properties_changed {
             self.note_background_geometry_change(node, change.placement_changed);
         }
-        // NB: A box that position-visibility hides or shows again leaves or joins the paint tree while its row lives,
-        //     which the incremental update of the visual contexts does not follow.
-        if change.hidden_by_position_visibility_changed {
+        // NB: A box that position-visibility or collapsed columns hide or show again leaves or joins the paint tree while
+        //     its row lives, which the incremental update of the visual contexts does not follow.
+        if change.hidden_from_display_changed {
             self.arena_mut()
                 .paintable_rows_mut()
                 .request_full_visual_context_rebuild(

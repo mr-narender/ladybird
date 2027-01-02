@@ -21,6 +21,7 @@ use core::ptr::NonNull;
 use ak::Utf16FlyString;
 use hashbrown::HashMap;
 use libgc_api::Trace;
+use libsnapshot_rust::SnapshotInParts;
 
 use super::bindings::OnMainThread;
 use super::cssom_view::{document_element, forced_read};
@@ -37,7 +38,7 @@ use super::pseudo_element::stand_for_pseudo_element;
 use super::queries::containing_shadow_root;
 use super::rare_extras::{ensure_rare_extras, rare_extras};
 use super::remove::remove_all_children;
-use super::shadow_root::create_view_transition_tree_root;
+use super::shadow_root::create_detached_user_agent_shadow_root;
 use crate::animations::animation::AnimationHandle;
 use crate::animations::timeline::TimelineKind;
 use crate::animations::timeline_host::document_animations;
@@ -46,10 +47,12 @@ use crate::css::selector::{PseudoElementType, view_transition_type_state_name};
 use crate::css::style::dom_inputs::{record_element_custom_states_changed, record_element_state_changed};
 use crate::css::style::engine_calls::with_engine;
 use crate::css::style::input_types::StateFact;
+use crate::css::style::sheet_input::flush_deferred_style_change_event;
 use crate::css::style::{arrival_walk, departure_walk};
 use crate::painting::replaced_paint_facts::ImagePaintFacts;
 pub use crate::painting::view_transition_image::{ViewTransitionCapture, ViewTransitionImage};
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// A view transition pseudo-element.
 /// https://drafts.csswg.org/css-view-transitions-1/#view-transition-pseudo-elements
@@ -109,8 +112,8 @@ struct ViewTransitionExtras {
 }
 
 /// The field of the rarer extras of a document or an element that holds its ViewTransitionExtras.
-#[derive(Default)]
-pub(crate) struct ViewTransitionField(OnceCell<Box<ViewTransitionExtras>>);
+#[derive(Default, SnapshotInParts)]
+pub(crate) struct ViewTransitionField(#[snapshot(waits_for = "a view transition")] OnceCell<Box<ViewTransitionExtras>>);
 
 // SAFETY: Visits the nodes in place, in memory that the node owns, which only the algorithms here write while it lives,
 //         never a finalizer or sweep callback.
@@ -137,10 +140,15 @@ fn view_transition_extras<'a>(node: NodeRef) -> Option<&'a ViewTransitionExtras>
         .map(|extras| &**extras)
 }
 
-/// Whether the computed value of the tree-scoped `property` of `element` is associated with its document, as what a
+/// Whether the computed value of the tree-scoped `property` of `element`, or of its `pseudo_element`, is associated with its document, as what a
 /// style sheet of the document declares is, rather than with a shadow root.
 /// https://drafts.csswg.org/css-shadow-1/#tree-scoped-name
-pub(super) fn tree_scoped_value_is_of_the_document(_: &MainThread<'_>, element: NodeRef, property: u16) -> bool {
+pub(super) fn tree_scoped_value_is_of_the_document(
+    _: &MainThread<'_>,
+    element: NodeRef,
+    pseudo_element: Option<u8>,
+    property: u16,
+) -> bool {
     // OPTIMIZATION: Only the style sheets of shadow trees that an element is in, hosts, or is slotted into declare
     //               something else for it, or for an ancestor that it inherits from.
     if containing_shadow_root(element).is_none()
@@ -148,6 +156,10 @@ pub(super) fn tree_scoped_value_is_of_the_document(_: &MainThread<'_>, element: 
             .all(|ancestor| ancestor.shadow_root().is_none() && ancestor.assigned_slot().is_none())
     {
         return true;
+    }
+    // FIXME: Ask for the scope of the declaration that wins for the pseudo-element.
+    if pseudo_element.is_some() {
+        return false;
     }
     let (Some(host), Some(node)) = (element.document_core().style_engine_host(), element.style_node_id()) else {
         return false;
@@ -292,12 +304,13 @@ pub fn set_up_view_transition_tree(
     document: &NodeCell,
     groups: &[ViewTransitionGroupEntry<'_>],
 ) {
-    let (mut main_thread, document) = super::bindings::main_thread_and_node(cx, document);
+    let (mut main_thread, document) = super::bindings::may_run_script_and_node(cx, document);
+    flush_deferred_style_change_event(&mut main_thread, document);
     debug_assert!(view_transition_tree_root(document).is_none());
     let Some(host) = document_element(document) else {
         return;
     };
-    let root = create_view_transition_tree_root(&mut main_thread, host);
+    let root = create_detached_user_agent_shadow_root(&mut main_thread, host);
     root.document_fragment_core()
         .expect("a shadow root is a DocumentFragment")
         .set_host(Some(host.pointer()));
@@ -342,7 +355,7 @@ pub fn set_up_view_transition_tree(
 /// Appends a new element standing for `pseudo_element` of `originating_element`, with the view transition name `name`
 /// and the natural size `natural_size` and the captured image `image` of its replaced content, to `parent`, and returns it.
 fn append_element(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     parent: NodeRef,
     originating_element: NodeRef,
     pseudo_element: ViewTransitionPseudoElement,
@@ -378,7 +391,8 @@ fn append_element(
 
 /// Removes the view transition tree of `document`, if it has one.
 pub fn clear_view_transition_tree(cx: impl OnMainThread, document: &NodeCell) {
-    let (mut main_thread, document) = super::bindings::main_thread_and_node(cx, document);
+    let (mut main_thread, document) = super::bindings::may_run_script_and_node(cx, document);
+    flush_deferred_style_change_event(&mut main_thread, document);
     let Some(root) = view_transition_tree_root(document) else {
         return;
     };
@@ -671,11 +685,17 @@ fn view_transition_tree_of(element: NodeRef) -> Option<NodeRef> {
     view_transition_tree_root(element.document()).filter(|root| root.host() == Some(element))
 }
 
-/// Hands `append` each element of `document` that has a box, in paint order: where painting first reaches one of its
+/// Hands `append` each element of `document` and each ::before, ::after and ::backdrop, as its element and the
+/// [`PseudoElementType`](crate::css::selector::PseudoElementType) of it, that has a box, in paint order: where painting first reaches one of its
 /// boxes. Layout must be up to date. The element is only guaranteed to stay alive until `append` next calls into C++,
 /// so it must root it before then.
 /// https://drafts.csswg.org/css-view-transitions-1/#capture-old-state-algorithm
-pub fn elements_in_paint_order(cx: impl OnMainThread, document: &NodeCell, mut append: impl FnMut(&NodeCell)) {
+pub fn elements_in_paint_order(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    mut append: impl FnMut(&NodeCell, Option<u8>),
+) {
+    use crate::layout::node_data::{GENERATED_FOR_AFTER, GENERATED_FOR_BACKDROP, GENERATED_FOR_BEFORE};
     use crate::painting::paint_read::{GeometryRead, PaintRow};
     let (mut main_thread, document) = super::bindings::main_thread_and_node(cx, document);
     let Some(host) = document.document_core().style_engine_host() else {
@@ -689,25 +709,34 @@ pub fn elements_in_paint_order(cx: impl OnMainThread, document: &NodeCell, mut a
             return;
         }
         crate::painting::paint_order_plan::for_each_box_in_paint_order(rows, viewport, |slot| {
-            if let Some(style_node) = rows
-                .node(slot)
-                .filter(|row| row.is_dom_backed())
-                .and_then(|_| identities.style_node(slot))
+            let Some(row) = rows.node(slot) else {
+                return;
+            };
+            let Some(style_node) = identities.style_node(slot) else {
+                return;
+            };
+            let generated_for = row.generated_for();
+            if row.is_dom_backed() {
+                style_nodes.push((style_node, None));
+            } else if matches!(
+                generated_for,
+                GENERATED_FOR_BEFORE | GENERATED_FOR_AFTER | GENERATED_FOR_BACKDROP
+            ) && identities.bound_pseudo_element_row(style_node, generated_for) == Some(slot)
             {
-                style_nodes.push(style_node);
+                style_nodes.push((style_node, Some(generated_for - 1)));
             }
         });
     });
     // NB: An element with several boxes is reached at the first of them.
     let mut appended = crate::fast_hash::FastSet::default();
-    for style_node in style_nodes {
-        if !appended.insert(style_node) {
+    for (style_node, pseudo_element) in style_nodes {
+        if !appended.insert((style_node, pseudo_element)) {
             continue;
         }
         if let Some(element) = crate::css::style::style_nodes::node_for_style_node(document, style_node.raw())
             .filter(|node| node.is_element())
         {
-            append(element.cell());
+            append(element.cell(), pseudo_element);
         }
     }
 }

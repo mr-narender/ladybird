@@ -352,10 +352,18 @@ impl<'a> GraphBuilder<'a, '_> {
         self.refine(condition, continue_when, inputs)
     }
 
-    /// A missing element is absent only when the prototype chain supplies no indexed properties.
-    pub(super) fn branch_if_elements_may_be_inherited(&mut self, slow_paths: &mut SlowPaths<'a>, address: NodeId) {
+    /// The cells used by `emit_branch_on_no_inherited_elements()`.
+    pub(super) fn embed_prototypes_for_indexed_lookup(&mut self) {
+        if let Some(set) = self.runtime.default_array_prototype_chain_watchpoint_set {
+            self.embed(set);
+        }
         self.embed(self.runtime.array_prototype);
         self.embed(self.runtime.object_prototype);
+    }
+
+    /// A missing element is absent only when the prototype chain supplies no indexed properties.
+    pub(super) fn branch_if_elements_may_be_inherited(&mut self, slow_paths: &mut SlowPaths<'a>, address: NodeId) {
+        self.embed_prototypes_for_indexed_lookup();
         self.branch_to_slow_path(slow_paths, BranchCondition::NoInheritedElements, &[address], true);
     }
 
@@ -377,25 +385,10 @@ impl<'a> GraphBuilder<'a, '_> {
     /// truthy, and takes cold edges of `slow_paths` to the instruction's slow
     /// path where it is falsy.
     pub(super) fn branch_to_slow_path_unless_truthy(&mut self, slow_paths: &mut SlowPaths<'a>, value: NodeId) {
-        let source = self.block;
-        let truthy = self.add_block_after(source);
-        let falsy = self.add_cold_block(source);
-        let fallback = self.add_block_after(source);
         self.assume_no_htmldda_objects();
-        self.set_control(
-            Op::BranchTruthy {
-                if_true: truthy,
-                if_false: falsy,
-                fallback,
-            },
-            &[value],
-        );
+        let (truthy, falsy) = self.branch_with_cold_side(BranchCondition::Truthy, &[value], true);
         slow_paths.cold.push(falsy);
-        self.block = fallback;
-        let boolean = self.emit(Op::ToBoolean, &[value], Some(Repr::Bool));
-        let (fallback_truthy, fallback_falsy) = self.branch_with_cold_side(BranchCondition::Bool, &[boolean], true);
-        slow_paths.cold.push(fallback_falsy);
-        self.join_blocks(&[truthy, fallback_truthy]);
+        self.block = truthy;
     }
 
     /// Like `branch_to_slow_path()`, where the values for which `condition`

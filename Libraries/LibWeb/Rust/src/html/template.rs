@@ -6,12 +6,10 @@
 
 //! The template element, https://html.spec.whatwg.org/multipage/scripting.html#the-template-element
 
-use crate::dom::entry_node::EntryNode;
-use core::ptr::NonNull;
+use crate::dom::adopt::adopt_from_other_document;
 
 use libgc_api::Trace;
 
-use crate::dom::adopt::adopt;
 use crate::dom::clone::CloneError;
 use crate::dom::clone::Cloning;
 use crate::dom::clone::clone_a_node;
@@ -19,7 +17,6 @@ use crate::dom::document::create_document;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DOCUMENT_IS_HTML_DOCUMENT, NodeMember};
 use crate::dom::node_objects::create_document_fragment;
@@ -27,6 +24,8 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::RootedNodes;
 use crate::html::navigable_container::about_blank;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
+use crate::stage::TreeChange;
 
 /// The state of a template element.
 #[derive(Trace)]
@@ -128,7 +127,7 @@ pub(crate) fn creation_steps(main_thread: &mut MainThread<'_>, template: NodeRef
 /// The cloning steps of a template element.
 /// https://html.spec.whatwg.org/multipage/scripting.html#the-template-element:concept-node-clone-ext
 pub(crate) fn cloning_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     cloning: &mut Cloning<'_>,
     node: NodeRef,
     copy: NodeRef,
@@ -166,19 +165,21 @@ pub(crate) fn cloning_steps(
 
 /// The adopting steps of a template element.
 /// https://html.spec.whatwg.org/multipage/scripting.html#the-template-element:concept-node-adopt-ext
-pub(crate) fn adopting_steps(main_thread: &mut MainThread<'_>, node: NodeRef, _old_document: NodeRef) {
+pub(crate) fn adopting_steps(tree: &mut TreeChange<'_, '_>, node: NodeRef, _old_document: NodeRef) {
     // The adopting steps (with node and oldDocument as parameters) for template elements are the following:
 
     // 1. Let document be node's node document's appropriate template contents owner document.
-    let document = appropriate_template_contents_owner_document(main_thread, node.document());
+    let document = appropriate_template_contents_owner_document(tree, node.document());
 
     // 2. Adopt node's template contents (a DocumentFragment object) into document.
-    adopt(main_thread, template_contents(node), document);
-}
-
-/// The template contents of `template`, a template element.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_template_contents(template: EntryNode<'_>) -> NonNull<NodeCell> {
-    let (_, template) = template.enter();
-    NonNull::from(template_contents(template).cell())
+    // NB: The contents have no parent.
+    // AD-HOC: Contents that are a shadow root stay in the document of its host, see adopt().
+    let contents = template_contents(node);
+    if contents.is_shadow_root() {
+        return;
+    }
+    let old_document = contents.document();
+    if document != old_document {
+        adopt_from_other_document(tree, contents, old_document, document);
+    }
 }

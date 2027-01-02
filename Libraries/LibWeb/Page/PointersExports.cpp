@@ -90,16 +90,13 @@ void web_page_note_press_event(DOM::Document* document, PressEvent event)
     case PressEvent::TakesFocus:
         page.set_focused_navigable(*navigable);
         break;
-    case PressEvent::ChangesKeyboardScrollTarget:
-        page.invalidate_compositor_keyboard_scroll_state_for_document(*document);
-        break;
     }
 }
 
 void web_page_note_hover_may_be_stale(DOM::Document* document)
 {
     if (auto navigable = document->navigable())
-        HTML::main_thread_event_loop().note_hover_may_be_stale(*navigable);
+        navigable->event_handler().note_hover_may_be_stale();
 }
 
 bool web_compositor_context_of_document(DOM::Document* document, CompositorContextOfDocument& context)
@@ -108,7 +105,7 @@ bool web_compositor_context_of_document(DOM::Document* document, CompositorConte
     if (!navigable || !navigable->has_compositor_context())
         return false;
     auto& page = document->page();
-    context = { page.has_compositor_host() ? page.compositor_host().compositor_connection() : nullptr, navigable->compositor_context().id(), page.client().device_pixels_per_css_pixel() };
+    context = { page.has_compositor_host() ? page.compositor_host().compositor_connection() : nullptr, navigable->compositor_context().id(), navigable->device_pixels_per_css_pixel() };
     return true;
 }
 

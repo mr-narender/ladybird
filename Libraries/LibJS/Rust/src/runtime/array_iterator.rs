@@ -7,35 +7,33 @@
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::{Loader, Refusal, Snapshot};
 
 use crate::gc::class::{GcCell, define_cell};
+use crate::gc::defer_gc::DeferGc;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::member::RecordedCell;
-use crate::layout::object::{Object, TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID};
+use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::length_of_array_like;
 use crate::runtime::array::Array;
 use crate::runtime::array_buffer::Order;
-use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Throw, ThrowCompletionOr};
-use crate::runtime::error::ErrorKind;
-use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::iterator::{BuiltinIteratorNext, BuiltinIteratorStep, IteratorRecordImpl, iterator_close};
+use crate::runtime::iterator::{IteratorRecordImpl, iterator_close};
 use crate::runtime::object::{
-    MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyKind, define_object_class,
+    IndexedStorageKind, IterationKind, MayInterfereWithIndexedPropertyAccess, NewElements, PropertyKind,
 };
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
 use crate::runtime::regexp_constructor::is_raw_native_function_running;
-use crate::runtime::typed_array::{
-    is_typed_array_out_of_bounds, make_typed_array_with_buffer_witness_record, typed_array_get_element,
-    typed_array_length, typed_array_of_object, typed_array_record_if_valid,
-};
+use crate::runtime::typed_array::{typed_array_of_object, typed_array_record_if_valid};
 use crate::runtime::typed_array_prototype;
+use crate::runtime::value_storage;
+use crate::snapshot::expect;
 
 pub(crate) fn uses_builtin_array_iterator(vm: &Vm, realm: Gc<Realm>, method: Gc<FunctionObject>) -> bool {
     method == realm.intrinsics().array_prototype_values_function(vm)
@@ -84,7 +82,7 @@ pub(crate) fn builtin_array_iterator_after_steps(
     let iterator = ArrayIterator::create(vm, realm, items, PropertyKind::Value);
     iterator.index.set(steps);
     let next_method = Value::from_object(realm_watchpoints::array_iterator_builtin_next(realm));
-    IteratorRecordImpl::new(Some(iterator.upcast()), next_method, false)
+    IteratorRecordImpl::new(iterator.upcast(), next_method, false)
 }
 
 /// CloseArrayIteratorAndThrow ( arrayLike, steps, error ), for builtin files.
@@ -95,22 +93,31 @@ pub(crate) fn close_array_iterator_and_throw_abstract_operation(vm: &Vm) -> Thro
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "ArrayIterator", after = ArrayIterator::check_loaded)]
 pub struct ArrayIterator {
     base: Object,
+    #[snapshot("[[IteratedArrayLike]]")]
     pub(crate) array: RecordedCell<Value>, // [[IteratedArrayLike]]
     #[gc(untraced)]
-    pub(crate) iteration_kind: PropertyKind, // [[ArrayLikeIterationKind]]
+    #[snapshot("[[ArrayLikeIterationKind]]")]
+    pub(crate) iteration_kind: IterationKind, // [[ArrayLikeIterationKind]]
     #[gc(untraced)]
+    #[snapshot("[[ArrayLikeNextIndex]]")]
     pub(crate) index: Cell<u64>, // [[ArrayLikeNextIndex]]
 }
 
-define_object_class!(ArrayIterator, extends: [Object], methods: {
-    as_builtin_iterator_if_next_is_not_redefined: ArrayIterator::as_builtin_iterator_if_next_is_not_redefined,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_cell!(ArrayIterator, Object, extends: [Object]);
 
 impl ArrayIterator {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        let array = self.array.get();
+        expect(
+            array.is_object() || array.is_undefined(),
+            "an array iterator goes through no object",
+        )
+    }
+
     /// The array iterator that GetIterator gets for `value` without running any code, whose next method is the builtin
     /// %ArrayIteratorPrototype%.next of `realm`: an array iterator that inherits from %ArrayIteratorPrototype% of the
     /// realm without an own @@iterator or `next`, which %IteratorPrototype%[@@iterator] returns (see
@@ -146,28 +153,98 @@ impl ArrayIterator {
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
             array: RecordedCell::new(array),
-            iteration_kind,
+            iteration_kind: IterationKind(iteration_kind),
             index: Cell::new(0),
         })
     }
 
-    fn as_builtin_iterator_if_next_is_not_redefined(_: &Object, next_method: Value) -> Option<BuiltinIteratorNext> {
-        // NB: Only functions are native functions, so this checks is_function() rather than is_object().
-        if next_method.is_function() {
-            let next_function = next_method.as_function();
-            if next_function.as_native_function().is_some() && next_function.is_array_prototype_next_builtin() {
-                return Some(ArrayIterator::builtin_next);
+    /// The length when reading elements cannot call user code or throw.
+    #[inline]
+    fn simple_length(source: &Object) -> Option<usize> {
+        if source.is_typed_array() {
+            let view = typed_array_of_object(source);
+            // NB: Another agent can grow a length-tracking view between steps.
+            if view.array_length().is_auto() && view.viewed_array_buffer().is_shared_array_buffer() {
+                return None;
             }
+            return view.length_if_in_bounds(Order::SeqCst);
         }
-        None
+        (source.is_simple_dense_array() && !source.has_unallocated_holes())
+            .then(|| source.indexed_array_like_size() as usize)
     }
 
-    fn builtin_next(object: &Object, vm: &Vm) -> ThrowCompletionOr<BuiltinIteratorStep> {
-        let iterator = object
-            .as_gc()
-            .downcast::<ArrayIterator>()
-            .expect("the builtin step of an ArrayIterator steps an ArrayIterator");
-        Ok(iterator.step(vm)?.into())
+    /// The JIT can omit the native call frame if the step cannot call JavaScript.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn try_step(&self, vm: &Vm) -> Option<Value> {
+        use crate::runtime::completion::Must;
+
+        let source = self.array.get();
+        if source.is_undefined() {
+            return None;
+        }
+        let array = source.as_object();
+        let length = Self::simple_length(&array)?;
+        self.step_at(vm, &array, self.index.get(), length as u64).must()
+    }
+
+    pub(super) fn try_collect_remaining(&self, vm: &Vm, array: &Object) -> bool {
+        let source = self.array.get();
+        if source.is_undefined() {
+            return true;
+        }
+        if !Self::try_fill_array(vm, array, &source.as_object(), self.index.get(), self.iteration_kind.0) {
+            return false;
+        }
+        self.array.set(Value::UNDEFINED);
+        true
+    }
+
+    /// Fill an empty array when neither reading the length nor getting elements can run user code.
+    #[inline]
+    pub(crate) fn try_fill_array(vm: &Vm, array: &Object, source: &Object, index: u64, kind: PropertyKind) -> bool {
+        if kind == PropertyKind::Value && source.is_simple_packed_array() {
+            let length = source.indexed_array_like_size();
+            let start = index.min(u64::from(length)) as u32;
+            array.set_dense_slice(source, start, length - start);
+            return true;
+        }
+
+        let Some(length) = Self::simple_length(source) else {
+            return false;
+        };
+
+        let start = index.min(length as u64) as usize;
+        let count = length - start;
+        if count > value_storage::MAX_CAPACITY as usize {
+            return false;
+        }
+        DeferGc::scope(vm, |defer_gc| {
+            let elements = NewElements::dense_with(vm, defer_gc, count, |slots| {
+                if kind == PropertyKind::Key {
+                    for (slot, index) in slots.iter_mut().zip(start..length) {
+                        *slot = Value::from_f64(index as f64);
+                    }
+                } else if source.is_typed_array() {
+                    typed_array_of_object(source).copy_elements_to_values(vm, defer_gc, start, slots);
+                } else {
+                    for (slot, index) in slots.iter_mut().zip(start..length) {
+                        *slot = source
+                            .indexed_get(index as u32)
+                            .map_or(Value::UNDEFINED, |entry| entry.value);
+                    }
+                }
+                if kind == PropertyKind::KeyAndValue {
+                    let realm = vm.current_realm().expect("an iterator steps in a realm");
+                    for (slot, index) in slots.iter_mut().zip(start..length) {
+                        *slot = Value::from_object(Array::create_pair(vm, realm, Value::from_f64(index as f64), *slot));
+                    }
+                }
+                IndexedStorageKind::Packed
+            });
+            array.replace_indexed_elements(elements);
+        });
+        true
     }
 
     /// The value of the next step of %ArrayIteratorPrototype%.next ( ), or None where the iterator is done.
@@ -191,11 +268,17 @@ impl ArrayIterator {
         let index = self.index.get();
 
         // 7. Let kind be O.[[ArrayLikeIterationKind]].
-        let kind = self.iteration_kind;
-
         // 8. If array has a [[TypedArrayName]] internal slot, then
         // 9. Else,
         let length = iterated_array_like_length(vm, &array)?;
+        self.step_at(vm, &array, index, length)
+    }
+
+    // NB: Reading length can reenter this iterator, so use the index from before
+    //     the lookup. The iteration kind never changes.
+    #[inline]
+    fn step_at(&self, vm: &Vm, array: &Object, index: u64, length: u64) -> ThrowCompletionOr<Option<Value>> {
+        let kind = self.iteration_kind.0;
 
         // 10. If index ≥ len, then
         if index >= length {
@@ -221,7 +304,7 @@ impl ArrayIterator {
         else {
             // a. Let elementKey be ! ToString(indexNumber).
             // b. Let elementValue be ? Get(array, elementKey).
-            let element_value = iterated_array_like_element(vm, &array, index)?;
+            let element_value = iterated_array_like_element(vm, array, index)?;
 
             // c. If kind is VALUE, then
             if kind == PropertyKind::Value {
@@ -235,7 +318,7 @@ impl ArrayIterator {
 
                 // ii. Let result be CreateArrayFromList(« indexNumber, elementValue »).
                 let realm = vm.current_realm().expect("an iterator steps in a realm");
-                Value::from_object(Array::create_from(vm, realm, &[index_number, element_value]))
+                Value::from_object(Array::create_pair(vm, realm, index_number, element_value))
             }
         };
 
@@ -245,26 +328,11 @@ impl ArrayIterator {
 }
 
 /// Steps 8 and 9 of %ArrayIteratorPrototype%.next ( ): the length of the array-like that an array iterator iterates.
+#[inline]
 pub fn iterated_array_like_length(vm: &Vm, array: &Object) -> ThrowCompletionOr<u64> {
     // 8. If array has a [[TypedArrayName]] internal slot, then
     if array.is_typed_array() {
-        let typed_array = typed_array_of_object(array);
-
-        // OPTIMIZATION: An array that caches the offset of its data is in bounds and has a fixed length.
-        if typed_array.cached_data_offset() != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID {
-            return Ok(typed_array.array_length().length() as u64);
-        }
-
-        // a. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(array, SEQ-CST).
-        let typed_array_record = make_typed_array_with_buffer_witness_record(typed_array, Order::SeqCst);
-
-        // b. If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
-        if is_typed_array_out_of_bounds(&typed_array_record) {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::BufferOutOfBounds, &[&"TypedArray"]);
-        }
-
-        // c. Let len be TypedArrayLength(taRecord).
-        return Ok(typed_array_length(&typed_array_record) as u64);
+        return Ok(typed_array_of_object(array).validated_length(vm)? as u64);
     }
 
     // 9. Else,
@@ -274,23 +342,21 @@ pub fn iterated_array_like_length(vm: &Vm, array: &Object) -> ThrowCompletionOr<
 
 /// Steps 14.a and 14.b of %ArrayIteratorPrototype%.next ( ): the element at `index` of the array-like that an array
 /// iterator iterates.
+#[inline]
 pub fn iterated_array_like_element(vm: &Vm, array: &Object, index: u64) -> ThrowCompletionOr<Value> {
     // a. Let elementKey be ! ToString(indexNumber).
     // b. Let elementValue be ? Get(array, elementKey).
+    // OPTIMIZATION: [[Get]] of a typed array goes right to TypedArrayGetElement for an integer index.
+    if array.is_typed_array() {
+        return Ok(typed_array_of_object(array).get_element(vm, index as usize));
+    }
+
     // OPTIMIZATION: Use the interpreter's indexed lookup for array indices. Keys from
     //               2^32 - 1 onwards are named properties on ordinary objects.
     if index < u64::from(u32::MAX)
         && let Some(value) = array.try_get_indexed_property(index as u32)
     {
         return Ok(value);
-    }
-
-    // OPTIMIZATION: [[Get]] of a typed array goes right to TypedArrayGetElement for an integer index.
-    if array.is_typed_array()
-        && let Ok(index) = u32::try_from(index)
-    {
-        let index = CanonicalIndex::new(CanonicalIndexType::Index, index);
-        return Ok(typed_array_get_element(vm, typed_array_of_object(array), index));
     }
 
     array.get(vm, &PropertyKey::from_number(index))

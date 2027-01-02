@@ -20,6 +20,7 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
+use libipc_rust::wire::{Decode, Encode};
 use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     Attribute, CellHeader, DeferGc, DirectGetter, DirectGetterClass, EmbedderCell, EmbedderClass, EmbedderValue,
@@ -28,6 +29,7 @@ use libjs_rust::api::{
     RawNativeFunction, RawNativeFunctionPointer, Realm, RecordedCell, ThrowCompletionOr, Trace, Value, Vm,
     WrapperOffsets, get_function_realm, host_class_of, host_data_of, is_host_instance_of,
 };
+use libsnapshot_rust::{SnapshotInParts, Writer};
 use libweb_rust::dom::bindings::InterfaceObjectRef;
 
 use libweb_rust::dom::direct_getters::{self, Field, node_class_id_range};
@@ -240,6 +242,16 @@ pub(crate) trait Interface: Wrappable + Trace + Sized + 'static {
     fn wrapper_class() -> &'static JSHostClass;
 }
 
+/// For an object that is made again with the page, which no script may have seen.
+impl<T: Interface + SnapshotInParts> SnapshotInParts for Wrapped<T> {
+    fn refuse_what_files_lack(&self, writer: &mut Writer<'_>) {
+        if self.main_world_wrapper.get().is_some() {
+            writer.refuse(format!("a {} object", T::NAME));
+        }
+        self.implementation.refuse_what_files_lack(writer);
+    }
+}
+
 impl<T: Interface> EmbedderValue for Wrapped<T> {
     const CLASS: &'static EmbedderClass<Self> = T::CELL_CLASS;
 }
@@ -318,6 +330,10 @@ pub(crate) fn allocate<T: Interface>(vm: &Vm, build: impl FnOnce(&DeferGc<'_>) -
         if size != 0 {
             vm.heap().did_allocate_external_memory(size);
         }
+    }
+    if let Some(event_target) = object.cpp_parent() {
+        // SAFETY: The object keeps the EventTarget that it owns alive.
+        unsafe { CppEventTarget::from_raw(event_target.as_ptr()) }.set_owner(object);
     }
     object
 }
@@ -574,6 +590,11 @@ pub(crate) fn wrap<T: Interface>(cx: &BrandedCallContext<'_>, object: Ref<T>) ->
     )
 }
 
+/// As wrap(), in a realm that runs no script.
+pub(crate) fn wrap_in_realm<T: Interface>(vm: &Vm, realm: Gc<Realm>, object: Ref<T>) -> Gc<Object> {
+    find_or_create_wrapper(vm, realm, object.relevant_realm(), &ObjectToWrap::new(&object))
+}
+
 /// What creating the wrapper of an object of an interface reads of the object, so that all interfaces share the code
 /// that does so.
 struct ObjectToWrap<'a> {
@@ -688,7 +709,7 @@ pub(crate) fn construct_wrapper<T: Interface>(
 
 /// A new object of an interface implemented in C++ that the constructor steps of the interface create in Rust.
 pub(crate) trait ConstructedCppObject {
-    /// The start of the cell of the object, a Bindings::GCAllocatedWrappable.
+    /// The start of the cell of the object, a Bindings::Wrappable.
     fn wrappable(&self) -> NonNull<c_void>;
 }
 
@@ -821,6 +842,15 @@ impl InterfaceCell {
         unsafe { crate::bindings::cpp_cell::vm_of_cell(core::ptr::from_ref(self).cast()) }
     }
 
+    /// The wrapper of the object in the main world, if it has one.
+    pub(crate) fn main_world_wrapper(&self) -> Option<Gc<HostObject>> {
+        let cell = core::ptr::from_ref(self).cast::<u8>();
+        // SAFETY: The cells of all interfaces have the wrapper at the same offset, and this one is live.
+        let wrapper: &RecordedCell<Option<Gc<HostObject>>> =
+            unsafe { &*cell.add(Wrapped::<()>::MAIN_WORLD_WRAPPER_OFFSET_IN_CELL).cast() };
+        wrapper.get()
+    }
+
     /// The object of the interface whose cell this is.
     pub(crate) fn object<T: Interface>(&self) -> Ref<T> {
         self.object_if()
@@ -878,7 +908,7 @@ pub(crate) fn realm_is_window(realm: Gc<Realm>) -> bool {
 
 /// The navigator compatibility mode, numbered as Web::NavigatorCompatibilityMode is.
 #[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 pub(crate) enum NavigatorCompatibilityMode {
     Chrome = 0,
     Gecko = 1,

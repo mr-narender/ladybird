@@ -22,10 +22,12 @@ use crate::css::style::language_inputs;
 use crate::css::style::sheet_input::host_of;
 use crate::css::style_value::StyleValueData;
 use crate::css::style_value_arc::StyleValueArc;
+use crate::dom::bindings::main_thread_and_node;
 use crate::dom::cssom_view::{document_element, forced_read};
 use crate::dom::element::as_element;
 use crate::dom::hooks;
 use crate::dom::hooks::IsSubtreeRoot;
+use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
@@ -36,6 +38,9 @@ use crate::html::html_element::the_html_element;
 use crate::html::script::strip_leading_and_trailing_ascii_whitespace;
 use crate::html::source_set::media_matches_the_environment;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
+use crate::stage::OnMainThread;
+use crate::stage::TreeChange;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 use libwebcommon_rust::referrer_policy::{DEFAULT_REFERRER_POLICY, ReferrerPolicy};
 
@@ -213,12 +218,45 @@ fn update_referrer_policy(main_thread: &mut MainThread<'_>, element: NodeRef) {
         return;
     }
 
+    if let Some(policy) = referrer_policy_of(main_thread, element) {
+        let document = element.document();
+        document
+            .document_core()
+            .a_meta_element_has_set_the_referrer_policy
+            .set(true);
+        hooks::set_referrer_policy(main_thread, document, policy);
+        report_container_state_of_child_navigables(main_thread, document);
+    }
+}
+
+/// Whether the meta elements of `document` give it its referrer policy, `policy`, once more as they are inserted one
+/// after the other. They don't if script has changed them in another order, or removed the one that decides.
+pub fn referrer_policy_follows_from_meta_elements(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    policy: ReferrerPolicy,
+) -> bool {
+    let (main_thread, document) = main_thread_and_node(cx, document);
+    let meta_elements = document
+        .descendants()
+        .filter(|&element| element.class_id() == NodeClassId::HTMLMetaElement)
+        .filter(|&element| metadata_name(&main_thread, element) == Some(MetadataName::Referrer));
+    let policies = meta_elements.filter_map(|element| referrer_policy_of(&main_thread, element));
+    let has_been_set_by_one = &document.document_core().a_meta_element_has_set_the_referrer_policy;
+    match policies.last() {
+        Some(last_policy) => has_been_set_by_one.get() && last_policy == policy,
+        None => !has_been_set_by_one.get(),
+    }
+}
+
+/// Steps 3 to 6 of https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
+fn referrer_policy_of(main_thread: &MainThread<'_>, element: NodeRef) -> Option<ReferrerPolicy> {
     // 3. If element does not have a content attribute, or that attribute's value is the empty string, then return.
     let content = {
         let element = as_element(main_thread, element);
         match attribute_in_no_namespace(element, ak::fly_string_raw!("content")) {
             Some(content) if !content.is_empty() => content.to_utf16_string(),
-            _ => return,
+            _ => return None,
         }
     };
 
@@ -227,25 +265,20 @@ fn update_referrer_policy(main_thread: &mut MainThread<'_>, element: NodeRef) {
 
     // 5. If value is one of the values given in the first column of the following table, then set value to the value
     //    given in the second column:
-    let policy = if value.eq_ignore_ascii_case("never") {
-        ReferrerPolicy::NoReferrer
+    if value.eq_ignore_ascii_case("never") {
+        Some(ReferrerPolicy::NoReferrer)
     } else if value.eq_ignore_ascii_case("default") {
-        DEFAULT_REFERRER_POLICY
+        Some(DEFAULT_REFERRER_POLICY)
     } else if value.eq_ignore_ascii_case("always") {
-        ReferrerPolicy::UnsafeUrl
+        Some(ReferrerPolicy::UnsafeUrl)
     } else if value.eq_ignore_ascii_case("origin-when-crossorigin") {
-        ReferrerPolicy::OriginWhenCrossOrigin
+        Some(ReferrerPolicy::OriginWhenCrossOrigin)
     }
     // 6. If value is a referrer policy, then set element's node document's policy container's referrer policy to
     //    policy.
-    else if let Some(policy) = ReferrerPolicy::from_keyword(value) {
-        policy
-    } else {
-        return;
-    };
-    let document = element.document();
-    hooks::set_referrer_policy(main_thread, document, policy);
-    report_container_state_of_child_navigables(main_thread, document);
+    else {
+        ReferrerPolicy::from_keyword(value)
+    }
 }
 
 /// `value` as a value of the property `property`, if it is one.
@@ -298,7 +331,7 @@ fn content_language_candidate(input: Utf16StringUnits<'_>) -> Option<ak::Utf16St
 }
 
 /// The insertion steps of a meta element.
-pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: NodeRef) {
+pub(crate) fn insertion_steps(main_thread: &mut MayRunScript<'_>, inserted_node: NodeRef) {
     update_metadata(main_thread, inserted_node, None);
 
     // https://html.spec.whatwg.org/multipage/semantics.html#pragma-directives
@@ -405,20 +438,29 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
     }
 }
 
+/// What the insertion steps of a meta element come to in a loaded page. A pragma directive does what it does once, so the
+/// document has its pragma-set default language, its Content Security Policies and the refresh it waits for already.
+///
+/// NB: The last element in tree order that names a referrer policy decides it here, but the one that was inserted or
+///     changed last did in the page. A page where the two differ must not be saved.
+pub(crate) fn insertion_steps_in_loaded_page(main_thread: &mut MayRunScript<'_>, inserted_node: NodeRef) {
+    update_metadata(main_thread, inserted_node, None);
+}
+
 /// The removing steps of a meta element.
 pub(crate) fn removing_steps(
-    main_thread: &mut MainThread<'_>,
+    tree: &mut TreeChange<'_, '_>,
     removed_node: NodeRef,
     _is_subtree_root: IsSubtreeRoot,
     _old_ancestor: NodeRef,
     _old_root: NodeRef,
 ) {
-    update_metadata(main_thread, removed_node, None);
+    update_metadata(tree, removed_node, None);
 }
 
 /// The attribute change steps of a meta element.
 pub(crate) fn attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     old_value: Option<BorrowedString>,

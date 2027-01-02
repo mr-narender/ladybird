@@ -151,9 +151,12 @@ public:
 
     bool microtask_queue_empty() const { return m_microtask_checkpoint_state.microtask_queue_size == 0; }
 
+    // Whether a task, a microtask or another step that is yet to run or to end is the page's, or does not say whose it is.
+    bool has_work_that_may_belong_to(Page const&) const;
+
     void spin_until(GC::Ref<GC::Function<bool()>> goal_condition);
     void process();
-    void request_rendering_update();
+    void note_rendering_update_request(bool coalesced);
     enum class RenderingOpportunitySource {
         Compositor,
         LocalTimer,
@@ -162,6 +165,7 @@ public:
     };
     bool rendering_opportunity(HighResolutionTime::DOMHighResTimeStamp frame_time, RenderingOpportunitySource);
     void advance_last_render_opportunity_time(HighResolutionTime::DOMHighResTimeStamp frame_time);
+    bool remove_queued_rendering_task();
     bool rendering_task_queued_or_running() const { return m_rendering_task_queued || m_running_rendering_task; }
     double last_render_opportunity_time() const { return m_last_render_opportunity_time; }
     void queue_task_to_process_input_events();
@@ -190,7 +194,7 @@ public:
         --m_microtask_checkpoint_state.microtask_checkpoint_deferrals;
     }
 
-    void unregister_document(Badge<DOM::Document>, DOM::Document&);
+    void unregister_document(DOM::Document&);
 
     // An SVG image document with animations asked for a frame, so the next rendering update updates its animations.
     void decoded_svg_document_with_animations_did_request_frame(DOM::Document&);
@@ -350,7 +354,6 @@ private:
     bool m_input_events_task_queued { false };
     // Whether that task came while a rendering update was in flight, and runs again once the update is over.
     bool m_input_events_wait_for_rendering_update_in_flight { false };
-    bool m_rendering_update_requested { false };
     MonotonicTime m_rendering_task_queued_time { MonotonicTime::now_coarse() };
 
     RenderingSchedulerCounters m_rendering_scheduler_counters;

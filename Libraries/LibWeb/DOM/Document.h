@@ -19,6 +19,7 @@
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefPtr.h>
+#include <AK/Time.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
@@ -40,21 +41,19 @@
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/DocumentReadyState.h>
-#include <LibWeb/HTML/GlobalEventHandlers.h>
 #include <LibWeb/HTML/PaintConfig.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/ScriptRegistry.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
-#include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Painting/DisplayListRecording.h>
 #include <LibWeb/Painting/Forward.h>
 #include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWeb/ValueParserRustFFI.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/Bindings/Document.h>
 #include <LibWebCommon/Bindings/NavigationType.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
+#include <LibWebCommon/CSS/PseudoElement.h>
 #include <LibWebCommon/DOM/AncestorOrigins.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
@@ -63,6 +62,7 @@
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
+#include <LibWebCommon/HighResolutionTime/DOMHighResTimeStamp.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 
 namespace Web {
@@ -149,21 +149,12 @@ public:
 
     void update_has_mutation_listener();
 
-    // Everything a style input record cannot name by an identity of its own: the viewport moving,
-    // a counter style arriving, or another untracked environment input changing. A record taken under one version
-    // answers for nothing once it moves.
-    u64 style_environment_version() const { return m_document_core.style_environment_version; }
-
     void populate_with_html_head_and_body();
-
-    void request_frame_for_pending_repaint();
 
     bool has_spelling_markers() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_HAS_SPELLING_MARKERS; }
 
     // The cookie-string for the document's URL for a "non-HTTP" API.
     Utf16String cookie_string();
-    // Receives a set-cookie-string for the document's URL via a "non-HTTP" API.
-    void receive_set_cookie_string(Utf16View);
     bool is_cookie_averse() const;
 
     void set_cookie_version_index(Core::SharedVersionIndex cookie_version_index) { m_cookie_version_index = cookie_version_index; }
@@ -215,20 +206,7 @@ public:
 
     // https://www.w3.org/TR/SVG2/struct.html#InterfaceDocumentExtensions
 
-    HTML::HTMLHtmlElement* html_element();
-    GC::Ptr<HTML::HTMLTitleElement> title_element();
-
     HTML::HTMLElement* body();
-
-    HTML::HTMLHtmlElement const* html_element() const
-    {
-        return const_cast<Document*>(this)->html_element();
-    }
-
-    GC::Ptr<HTML::HTMLTitleElement const> title_element() const
-    {
-        return const_cast<Document*>(this)->title_element();
-    }
 
     HTML::HTMLElement const* body() const
     {
@@ -265,6 +243,9 @@ public:
     bool has_flown_style_update() const { return m_document_core.style_update_flags & RustFFI::DOCUMENT_STYLE_UPDATE_HAS_FLOWN; }
     // Restyle the elements whose style computed from what `changes` names of the document's environment.
     void record_style_environment_change(StyleEnvironmentChange changes);
+
+    // The device pixels per CSS pixel of the page, which the zoom of the containers around the document multiplies.
+    double device_pixels_per_css_pixel() const;
     void update_layout(UpdateLayoutReason);
     [[nodiscard]] bool layout_is_up_to_date() const;
     bool reads_layout_as_it_flew() const { return m_document_core.reads_layout_as_it_flew; }
@@ -298,7 +279,6 @@ public:
     HTML::ScriptRegistry const& script_registry() const { return m_script_registry; }
 
     bool in_quirks_mode() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_IN_QUIRKS_MODE; }
-    bool in_limited_quirks_mode() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::InLimitedQuirksMode); }
 
     // The used `color-scheme` of the element referencing this document, when it is an SVG being
     // used as an image. `prefers-color-scheme` inside such a document answers with it rather than
@@ -329,11 +309,14 @@ public:
     GC::Ptr<Node> focused_area() { return m_document_core.focused_area; }
     GC::Ptr<Node const> focused_area() const { return m_document_core.focused_area; }
 
-    GC::Ptr<Node const> target_element() const { return m_document_core.target_element; }
-
     HTML::DocumentReadyState readiness() const { return static_cast<HTML::DocumentReadyState>(m_document_core.readiness); }
 
     void set_has_service_worker_jobs_waiting_for_dom_content_loaded() { m_document_core.has_service_worker_jobs_waiting_for_dom_content_loaded = true; }
+
+    // The steps run once the document, which stays empty, is loaded. Until did_load_saved_page(), it has not reported that.
+    void load_saved_page_once_loaded(GC::Ref<GC::Function<void()>>);
+    bool waits_for_saved_page() const { return !!m_steps_that_load_saved_page; }
+    void did_load_saved_page();
 
     void report_finished_loading();
     void notify_of_readiness();
@@ -341,12 +324,6 @@ public:
     [[nodiscard]] GC::Ptr<HTML::Window> window() const { return m_document_core.window; }
 
     void set_window(HTML::Window&);
-
-    // NB: Steps of LibWeb that the document open steps run, see Bindings/Rust/src/dom/document.rs.
-    void erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated();
-
-    GC::Ptr<HTML::WindowProxy const> default_view() const;
-    GC::Ptr<HTML::WindowProxy> default_view();
 
     Utf16FlyString const& content_type() const { return m_document_core.content_type; }
     void set_content_type(Utf16FlyString content_type) { m_document_core.content_type = move(content_type); }
@@ -357,9 +334,6 @@ public:
     bool ready_for_post_load_tasks() const { return m_document_core.ready_for_post_load_tasks; }
     bool active_parser_was_aborted() const { return has_loading_flag(RustFFI::DocumentLoadingFlag::ActiveParserWasAborted); }
 
-    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#print-when-loaded
-    void set_print_when_loaded() { set_loading_flag(RustFFI::DocumentLoadingFlag::PrintWhenLoaded, true); }
-
     void completely_finish_loading();
     bool completely_loaded_deferred() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::CompletelyLoadedIsDeferred); }
 
@@ -369,8 +343,8 @@ public:
     // container in this document.
     void navigate_focus_sequentially_into(bool forward);
     void navigate_focus_sequentially_from_container(Node& container, bool forward);
-    bool selection_is_eligible_for_text_fragment_generation(Range const&) const;
-    Optional<URL::URL> generate_text_fragment_url(Range const&, URL::URL const& current_url);
+    // NB: For WebContent, which cannot call into Rust directly.
+    Optional<URL::URL> generate_text_fragment_url(Range const&) const;
     bool browsing_context_group_has_multiple_contexts() const;
     bool browsing_context_group_has_remote_contexts() const { return m_browsing_context_group_has_remote_contexts; }
 
@@ -388,10 +362,7 @@ public:
     // destroyed, or its active document, or a document's navigable or unload counter.
     static void invalidate_full_activity();
 
-    void set_allow_declarative_shadow_roots(HTML::HTMLParser::AllowDeclarativeShadowRoots allow_declarative_shadow_roots);
-
-    GC::Ref<HTML::History> history();
-    GC::Ref<HTML::History> history() const;
+    void set_history_index_and_length(u64 index, u64 length);
 
     bool hidden() const;
     // https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
@@ -467,7 +438,6 @@ public:
     void set_policy_container(NonnullRefPtr<HTML::PolicyContainer>);
 
     Vector<GC::Root<HTML::Navigable>> descendant_navigables() const;
-    Vector<GC::Root<HTML::Navigable>> inclusive_descendant_navigables() const;
     Vector<GC::Root<HTML::Navigable>> ancestor_navigables() const;
     Vector<GC::Root<HTML::Navigable>> document_tree_child_navigables() const;
 
@@ -540,15 +510,10 @@ public:
 
     // What the paint and hit testing properties of the document are prepared for.
     Layout::RustFFI::PaintPreparationFacts paint_preparation_facts();
-    void schedule_full_accumulated_visual_context_rebuild(Layout::RustFFI::VisualContextUpdateScope);
 
     // The page's wheel event listener state generation at the newest change to this document's blocking listeners.
     u64 wheel_event_listener_state_generation() const { return m_wheel_event_listener_state_generation; }
     void set_wheel_event_listener_state_generation(u64 generation) { m_wheel_event_listener_state_generation = generation; }
-
-    // Moves on whenever a style sheet may have come or gone for the document or one of its shadow roots, as with a
-    // scope's rule cache or the document's shadow roots.
-    u64 style_sheet_set_generation() const { return m_document_core.style_sheet_set_generation; }
 
     // https://drafts.csswg.org/css-position-4/#document-top-layer
     // NB: libweb_rust keeps the top layer, see Rust/src/dom/top_layer.rs.
@@ -576,11 +541,6 @@ public:
     void set_navigable(GC::Ptr<HTML::LocalNavigable>);
     void node_navigable_did_change(GC::Ptr<HTML::Navigable> previous_navigable, GC::Ptr<HTML::Navigable>);
 
-    void set_needs_repaint(Badge<Page, HTML::LocalNavigable, Web::EventHandler>, InvalidateDisplayList should_invalidate_display_list = InvalidateDisplayList::PaintCommandsAndHitTestList)
-    {
-        set_needs_repaint(should_invalidate_display_list);
-    }
-
     // Records the document's display list in step with the host, once a recording in flight has been taken in, and
     // answers whether it had a box to record.
     bool record_display_list(Layout::BegunRead const& read, HTML::PaintConfig, Painting::PaintCommandCacheMode);
@@ -600,8 +560,6 @@ public:
 
     RenderingStats* rendering_stats() const { return m_rendering_stats.ptr(); }
     RenderingStats& ensure_rendering_stats() const;
-
-    void set_needs_to_record_display_list(InvalidateDisplayList = InvalidateDisplayList::PaintCommandsAndHitTestList);
 
     bool has_active_view_transition() const;
     void update_view_transition_pseudo_element_styles();
@@ -631,7 +589,6 @@ public:
     bool content_blocking_enabled() const;
 
     GC::Ptr<HTML::CustomElementRegistry> custom_element_registry() const;
-    void set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry>);
 
     Optional<ContainerDocumentOrigins> const& container_document_origins() const { return m_container_document_origins; }
     void set_container_document_origins(Optional<ContainerDocumentOrigins> origins) { m_container_document_origins = move(origins); }
@@ -667,9 +624,7 @@ private:
     // Records the document's viewport for the host to publish, or, given `committed`, commits the recording.
     Optional<Painting::DisplayListRecording> start_recording(Layout::BegunRead const&, HTML::PaintConfig, Painting::PaintCommandCacheMode, Optional<Compositor::FlightPresentation>&& committed);
 
-    void set_needs_repaint(InvalidateDisplayList = InvalidateDisplayList::PaintCommandsAndHitTestList);
-
-    virtual void finalize() override final;
+    friend struct RustNodeObjectHooks;
 
     template<typename GetNotifier, typename... Args>
     void notify_each_document_observer(GetNotifier&& get_notifier, Args&&... args)
@@ -692,8 +647,8 @@ private:
         m_document_core.loading_flags = static_cast<u8>(value ? (m_document_core.loading_flags | to_underlying(flag)) : (m_document_core.loading_flags & ~to_underlying(flag)));
     }
 
-    // The counters behind Node::dom_tree_version() and of the character data, for the document's tree, whose
-    // layout libweb_rust defines (see Rust/src/dom/tree_version.rs), which reads and moves them in place.
+    // The DOM tree version and the character data version of the document's tree, whose layout libweb_rust defines (see
+    // Rust/src/dom/tree_version.rs), which reads and moves them in place.
     // NB: In a union, so that Document() can leave it as libweb_rust made it.
     union {
         RustFFI::TreeVersions m_tree_versions;
@@ -749,8 +704,11 @@ private:
 
     GC::Ptr<GC::ForeignCell> m_devtools_console;
 
+    GC::Ptr<GC::Function<void()>> m_steps_that_load_saved_page;
+
     Core::SharedVersion m_cookie_version { Core::INVALID_SHARED_VERSION };
     Optional<Core::SharedVersionIndex> m_cookie_version_index;
+    Optional<UnixDateTime> m_cookie_expiry;
     Utf16String m_cookie;
 
     Vector<GC::Ref<GC::Cell>> m_web_extension_contexts;

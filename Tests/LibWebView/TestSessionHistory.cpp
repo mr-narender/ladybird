@@ -2338,3 +2338,52 @@ TEST_CASE(push_in_a_frame_of_a_document_before_the_current_step)
     histories.push(frame, named_entry(0, "f2"sv, document_f));
     EXPECT_EQ(histories.visits(), "0:a f1 | 1:c - | *2:a f2"sv);
 }
+
+TEST_CASE(navigation_api_entries_of_a_document_with_another_origin)
+{
+    FrameHistories histories;
+    histories.initialize({ named_entry(0, "a1"sv, document_a), named_entry(1, "a2"sv, document_a) }, { 0, 1 }, 1);
+    auto entry_count = [&](Web::HTML::HistoryEntryUpdates const& updates) {
+        return histories.history.get_session_history_entries_for_the_navigation_api(histories.top, 1, updates)->size();
+    };
+    auto& document_state = *histories.history.entry_at(1)->document_state;
+    EXPECT_EQ(&document_state, histories.history.entry_at(0)->document_state.ptr());
+    document_state.origin = parse_url("https://a.test/"sv).origin();
+    EXPECT_EQ(entry_count({}), 2uz);
+
+    Web::HTML::HistoryEntryUpdates updates;
+    updates.replacement_document_state = document_state.descriptor();
+    updates.replacement_document_state->id = allocate_test_ui_process_document_state_id();
+    updates.origin = document_state.origin;
+    EXPECT_EQ(entry_count(updates), 2uz);
+
+    updates.origin = parse_url("https://b.test/"sv).origin();
+    EXPECT_EQ(entry_count(updates), 1uz);
+}
+
+TEST_CASE(history_length_and_index_of_an_entry_that_gets_another_document_state)
+{
+    FrameHistories histories;
+    (void)histories.add_frame(histories.top, "frame"sv, document_a);
+    histories.initialize({
+                             named_entry(0, "a"sv, document_a, { nested_history("frame"sv, { named_entry(0, "f1"sv, document_f), named_entry(1, "f2"sv, document_f) }) }),
+                             named_entry(2, "c"sv, document_c),
+                         },
+        { 0, 1, 2 }, 2);
+    auto& entry = *histories.history.get_the_target_history_entry(histories.top, 1);
+
+    Web::HTML::HistoryEntryUpdates updates;
+    auto length_and_index = histories.history.get_the_history_object_length_and_index(1, entry, updates);
+    EXPECT_EQ(length_and_index.script_history_length, 3uz);
+    EXPECT_EQ(length_and_index.script_history_index, 1uz);
+
+    updates.replacement_document_state = entry.document_state->descriptor();
+    updates.replacement_document_state->id = allocate_test_ui_process_document_state_id();
+    length_and_index = histories.history.get_the_history_object_length_and_index(1, entry, updates);
+    EXPECT_EQ(length_and_index.script_history_length, 2uz);
+    EXPECT_EQ(length_and_index.script_history_index, 0uz);
+    EXPECT_EQ(histories.history.used_steps(), (Vector<i32> { 0, 1, 2 }));
+
+    histories.history.did_replace_document_state_of(entry);
+    EXPECT_EQ(histories.history.used_steps(), (Vector<i32> { 0, 2 }));
+}

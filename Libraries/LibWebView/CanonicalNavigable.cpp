@@ -321,7 +321,9 @@ void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescripto
         return;
     }
 
-    if (is_top_level_traversable() && user_involvement == Web::HTML::UserNavigationInvolvement::BrowserUI)
+    // NB: A javascript: URL does nothing if the document is lost, so the traversal bringing that document back goes on.
+    auto is_javascript_url_without_document = url.scheme() == "javascript"sv && !active_document().host();
+    if (is_top_level_traversable() && user_involvement == Web::HTML::UserNavigationInvolvement::BrowserUI && !is_javascript_url_without_document)
         traversable.end_earlier_traversals();
 
     // NB: The page hosting navigable's active document, which has its container if any process does, runs steps 11,
@@ -774,6 +776,10 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
     document->set_embedder_policy(navigation_params.policy_container->embedder_policy);
     document->set_csp_derived_sandboxing_flags(navigation_params.policy_container->csp_list.csp_derived_sandboxing_flags());
     document->set_permissions_policy(initialization.permissions_policy);
+    if (navigation_params.request || navigation_params.saved_page)
+        document->set_response(navigation_params.response->status(), header_list);
+    if (navigation_params.saved_page)
+        document->set_is_of_saved_page();
 
     // 17. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
     //     objects list creation steps given document and navigationParams's iframe element referrer policy.
@@ -1221,6 +1227,10 @@ RefPtr<WebContentClient> CanonicalNavigable::preferred_process_for(CanonicalDocu
 
 ErrorOr<RefPtr<WebContentClient>> CanonicalNavigable::process_to_host(CanonicalDocument const& document) const
 {
+    // NB: A process can end over a saved page that it can't load, which must not take other pages with it.
+    if (document.is_of_saved_page())
+        return nullptr;
+
     // NB: An agent that already has a process cannot move to another one.
     if (auto process = document.relevant_global_object().agent().hosting_process()) {
         if (!process->can_reuse_for(document))
@@ -1762,6 +1772,7 @@ bool CanonicalNavigable::active_document_is(CanonicalSessionHistoryEntry const& 
 //     replaced state keep its document until entry is activated.
 void CanonicalNavigable::apply_history_entry_updates(CanonicalSessionHistoryEntry& entry, Web::HTML::HistoryEntryUpdates const& updates)
 {
+    auto loaded_another_url = updates.url.has_value() && !updates.url->equals(entry.url, URL::ExcludeFragment::Yes);
     if (updates.url.has_value())
         entry.url = *updates.url;
     if (updates.replace_fragment_directive)
@@ -1771,8 +1782,13 @@ void CanonicalNavigable::apply_history_entry_updates(CanonicalSessionHistoryEntr
     if (updates.replacement_document_state.has_value() && entry.document_state->id != updates.replacement_document_state->id) {
         auto document_state = CanonicalDocumentState::create_from_descriptor(*updates.replacement_document_state, entry.document_state->initiator);
         document_state->populated_document = exchange(entry.document_state->populated_document, {});
-        if (document_state->populated_document)
+        // NB: An error page has another origin too, and the entry can still load its URL again after one.
+        if (!loaded_another_url) {
+            document_state->held_local_file_content = entry.document_state->held_local_file_content;
+            document_state->held_extension_uuid = entry.document_state->held_extension_uuid;
+        } else if (document_state->populated_document) {
             document_state->record_populated_document(*document_state->populated_document);
+        }
         if (m_document_state_populated_by_history_job == entry.document_state)
             m_document_state_populated_by_history_job = document_state;
         entry.document_state = move(document_state);
@@ -2010,7 +2026,7 @@ void CanonicalNavigable::set_the_ongoing_navigation(OngoingNavigation value)
         cancel_uncommitted_navigation(*superseded_navigation);
 }
 
-void CanonicalNavigable::set_ongoing_navigation(CanonicalNavigation::Start navigation)
+void CanonicalNavigable::add_navigation(CanonicalNavigation::Start navigation)
 {
     if (auto* log = Core::StatsLog::the(); log && is_top_level_traversable()) {
         JsonObject data;
@@ -2020,16 +2036,22 @@ void CanonicalNavigable::set_ongoing_navigation(CanonicalNavigation::Start navig
         log->event("navigation_start"sv, move(data));
     }
 
-    // NB: Taken before the handle covering this navigation's start is dropped below, so that a revoked entry is not
-    //     let go of in between.
     auto blob_url = BlobURLHandle::for_url(blob_url_store(), navigation.url);
 
     ExtensionWebNavigation::navigation_did_start(*this, navigation.url);
 
+    auto added_navigation = CanonicalNavigation::create(move(navigation));
+    added_navigation->blob_url = move(blob_url);
+    m_navigations.append(move(added_navigation));
+}
+
+void CanonicalNavigable::set_ongoing_navigation(CanonicalNavigation::Start navigation)
+{
     auto navigation_id = navigation.navigation_id;
-    auto ongoing_navigation = CanonicalNavigation::create(move(navigation));
-    ongoing_navigation->blob_url = move(blob_url);
-    m_navigations.append(move(ongoing_navigation));
+
+    // NB: The navigation takes its blob URL handle before the one covering its start is dropped, so that a revoked entry
+    //     is not let go of in between.
+    add_navigation(move(navigation));
     set_the_ongoing_navigation(move(navigation_id));
 
     // NB: An admitted navigation supersedes a pending BiDi reload. Late events from an older navigation do not.
@@ -2044,13 +2066,24 @@ Web::HTML::JavaScriptURLTarget CanonicalNavigable::begin_evaluating_javascript_u
         .document_id = active_document().id(),
         .target_snapshot_params = target_snapshot_params,
     };
-    set_ongoing_navigation({
+    CanonicalNavigation::Start navigation {
         .url = url,
         .navigation_id = navigation_id,
         .sequence_number = top_level_traversable().next_sequence_number(),
         .state = CanonicalNavigation::EvaluatingJavaScriptURL { target },
         .page = host,
-    });
+    };
+
+    // AD-HOC: A javascript: URL often creates no document, so an earlier navigation goes on. The page stops that one if
+    //         the javascript: URL does create a document.
+    auto ongoing_navigation_id = this->ongoing_navigation_id();
+    auto ongoing_navigation = ongoing_navigation_id.has_value() ? navigation_with_id(*ongoing_navigation_id) : nullptr;
+    if (ongoing_navigation && !ongoing_navigation->state.has<CanonicalNavigation::EvaluatingJavaScriptURL>()) {
+        add_navigation(move(navigation));
+        return target;
+    }
+
+    set_ongoing_navigation(move(navigation));
     if (is_top_level_traversable() && host.displays_tab())
         host.begin_top_level_load(url);
     return target;
@@ -2160,15 +2193,27 @@ void CanonicalNavigable::begin_handoff(Web::HTML::CrossProcessId operation_id)
 }
 
 // The history job handing the navigable over ended, just before the page it was handed to activates its document, if
-// it does. The waiting navigations continue in arrival order, behind any arriving until then, once that is handled.
+// it does.
 void CanonicalNavigable::end_handoff(Web::HTML::CrossProcessId operation_id)
 {
     if (!m_handoff.has_value() || m_handoff->operation_id != operation_id || m_handoff->is_over)
         return;
     m_handoff->is_over = true;
+    continue_navigations_waiting_for_handoff();
+}
 
-    Core::deferred_invoke([weak_this = make_weak_ptr(), operation_id] {
+// The waiting navigations continue in arrival order, behind any arriving until then, once this task is over.
+void CanonicalNavigable::continue_navigations_waiting_for_handoff()
+{
+    if (!m_handoff.has_value() || !m_handoff->is_over)
+        return;
+
+    Core::deferred_invoke([weak_this = make_weak_ptr(), operation_id = m_handoff->operation_id] {
         if (!weak_this || !weak_this->m_handoff.has_value() || weak_this->m_handoff->operation_id != operation_id)
+            return;
+        // NB: If the tab was handed to a page whose process is lost, they wait for the page that stands in for the lost
+        //     document.
+        if (weak_this->is_top_level_traversable() && !weak_this->top_level_traversable().page_hosting(*weak_this))
             return;
         auto handoff = weak_this->m_handoff.release_value();
         weak_this->continue_navigation_waiting_for_worker();
@@ -2179,6 +2224,14 @@ void CanonicalNavigable::end_handoff(Web::HTML::CrossProcessId operation_id)
         }
         if (weak_this)
             weak_this->top_level_traversable().run_webdriver_commands_waiting_for_a_document();
+    });
+}
+
+bool CanonicalNavigable::has_waiting_navigation_away_from_lost_document() const
+{
+    // NB: A lost document is not there to evaluate a javascript: URL against.
+    return m_handoff.has_value() && any_of(m_handoff->waiting_navigations, [](auto const& waiting) {
+        return waiting.navigation.url.scheme() != "javascript"sv;
     });
 }
 

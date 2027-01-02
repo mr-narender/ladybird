@@ -20,12 +20,14 @@ use crate::css::style::sheet_imports::StyleSheetImport;
 use crate::css::style_sheet::NativeStyleSheet;
 use crate::dom::dispatch::EventHooks;
 use crate::dom::document_highlights::HighlightRegistryOps;
-use crate::dom::hooks::InlineType;
+use crate::dom::hooks::{HookException, InlineType};
 use crate::dom::intersection_observation::IntersectionObserverHooks;
 use crate::dom::mutation_observers::MutationObserverHooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_object_hooks::NodeObjectHooks;
 use crate::dom::promise::PromiseHooks;
+use crate::dom::qualified_name::QualifiedNameImpl;
+use crate::dom::range::RangeCell;
 use crate::dom::scroll_hooks::ScrollHooks;
 use crate::html::close_watcher::CloseWatcherScriptOps;
 use crate::html::custom_element_registry::CustomElementHooks;
@@ -42,10 +44,16 @@ use crate::html::rendering_update::RenderingUpdateHooks;
 use crate::html::script::{InlineScriptPosition, ScriptElementFetchOptions};
 use crate::html::window_hooks::WindowHooks;
 use crate::page::PageHooks;
-use crate::stage::MainThread;
+use crate::stage::{MainThread, ScriptHook};
 use crate::svg::use_element::ResourceDocumentHooks;
 
+/// See [`SecurityHooks::trusted_types_compliant_attribute_value`].
+pub type CompliantAttributeValue =
+    fn(element: &NodeCell, name: &QualifiedNameImpl, value: Utf16String) -> Result<Utf16String, HookException>;
+
 /// What the bindings do to keep content from running script that its policies do not allow.
+///
+/// Only a ScriptHook can run script, or update style or layout.
 pub struct SecurityHooks {
     /// Whether the Should element's inline behavior be blocked by Content Security Policy? algorithm returns "Blocked"
     /// when executed upon the element, the type, and the source. Runs no script, and leaves the tree as it is.
@@ -57,6 +65,9 @@ pub struct SecurityHooks {
     /// https://w3c.github.io/trusted-types/dist/spec/#prepare-script-text
     pub trusted_type_compliant_script_text:
         fn(element: &NodeCell, script_text: &Utf16String, sink_is_html: bool) -> Option<Utf16String>,
+    /// The Trusted Types-compliant value of the attribute with the name of the element, given the value. Can run script.
+    /// https://w3c.github.io/trusted-types/dist/spec/#validate-attribute-mutation
+    pub trusted_types_compliant_attribute_value: ScriptHook<CompliantAttributeValue>,
 }
 
 /// What the bindings do for the security of content. One of the hooks can run script, so nothing borrowed from the tree
@@ -66,6 +77,8 @@ pub(crate) fn security_hooks(_main_thread: &mut MainThread<'_>) -> &'static Secu
 }
 
 /// What the bindings do for the script elements.
+///
+/// Only a ScriptHook can run script, or update style or layout.
 pub struct ScriptHooks {
     /// Whether the running script is of a wrapper world other than the main one. Runs no script.
     pub running_script_is_of_other_world: fn() -> bool,
@@ -79,25 +92,28 @@ pub struct ScriptHooks {
     /// # Safety
     ///
     /// `result` must be a live cell that create_an_import_map_parse_result() answered.
-    pub register_an_import_map: unsafe fn(element: &NodeCell, result: NonNull<c_void>),
+    pub register_an_import_map: ScriptHook<unsafe fn(element: &NodeCell, result: NonNull<c_void>)>,
     /// Fetches a classic script given the CORS setting of the options and the name of an encoding, and marks the
     /// element as ready given the result.
     /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-script
     pub fetch_a_classic_script:
-        fn(element: &NodeCell, url: &Url, options: ScriptElementFetchOptions, encoding: &Utf16String),
+        ScriptHook<fn(element: &NodeCell, url: &Url, options: ScriptElementFetchOptions, encoding: &Utf16String)>,
     /// Fetches an external module script graph, whose integrity metadata it resolves first where the options have none,
     /// and queues a task that marks the element as ready given the result.
     /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-script-tree
-    pub fetch_an_external_module_script_graph: fn(element: &NodeCell, url: Url, options: ScriptElementFetchOptions),
+    pub fetch_an_external_module_script_graph:
+        ScriptHook<fn(element: &NodeCell, url: Url, options: ScriptElementFetchOptions)>,
     /// Fetches an inline module script graph given the document base URL of the element, and queues a task that marks
     /// the element as ready given the result.
     /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-an-inline-module-script-graph
-    pub fetch_an_inline_module_script_graph: fn(
-        element: &NodeCell,
-        source_text: Utf16String,
-        position: InlineScriptPosition,
-        options: ScriptElementFetchOptions,
-    ),
+    pub fetch_an_inline_module_script_graph: ScriptHook<
+        fn(
+            element: &NodeCell,
+            source_text: Utf16String,
+            position: InlineScriptPosition,
+            options: ScriptElementFetchOptions,
+        ),
+    >,
     /// Creates a classic script, an HTML::Script, given the document base URL of the element.
     /// https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-classic-script
     pub create_a_classic_script: fn(
@@ -112,14 +128,14 @@ pub struct ScriptHooks {
     /// # Safety
     ///
     /// `script` must be a live HTML::ClassicScript.
-    pub run_a_classic_script: unsafe fn(script: NonNull<c_void>),
+    pub run_a_classic_script: ScriptHook<unsafe fn(script: NonNull<c_void>)>,
     /// Runs a module script. Runs script.
     /// https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
     ///
     /// # Safety
     ///
     /// `script` must be a live HTML::ModuleScript.
-    pub run_a_module_script: unsafe fn(script: NonNull<c_void>),
+    pub run_a_module_script: ScriptHook<unsafe fn(script: NonNull<c_void>)>,
 }
 
 /// What the bindings do for the script elements. Some of the hooks can run script, so nothing borrowed from the tree
@@ -130,13 +146,15 @@ pub(crate) fn script_hooks(_main_thread: &mut MainThread<'_>) -> &'static Script
 
 /// How the bindings perform a microtask checkpoint, which can run script.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
+///
+/// Only a ScriptHook can run script, or update style or layout.
 pub struct MicrotaskHooks {
-    pub perform_a_checkpoint: fn(),
+    pub perform_a_checkpoint: ScriptHook<fn()>,
     /// Performs a microtask checkpoint if the JavaScript execution context stack is empty.
-    pub perform_a_checkpoint_if_no_script_runs: fn(),
+    pub perform_a_checkpoint_if_no_script_runs: ScriptHook<fn()>,
     /// Performs a microtask checkpoint with the JavaScript execution context stack set aside, as spinning the event
     /// loop does.
-    pub perform_a_checkpoint_outside_of_script: fn(),
+    pub perform_a_checkpoint_outside_of_script: ScriptHook<fn()>,
     /// Has checkpoints wait until as many calls of `resume_checkpoints` follow.
     pub defer_checkpoints: fn(),
     pub resume_checkpoints: fn(),
@@ -152,10 +170,14 @@ pub(crate) fn microtask_hooks(_main_thread: &mut MainThread<'_>) -> &'static Mic
     &bindings_hooks().microtasks
 }
 
+/// Only a ScriptHook can run script, or update style or layout.
 pub struct BindingsHooks {
     pub animations: AnimationHooks,
     pub clipboard: ClipboardHooks,
     pub close_watchers: CloseWatcherScriptOps,
+    /// Makes a live range from (`start_node`, `start_offset`) to (`end_node`, `end_offset`).
+    pub create_range:
+        fn(start_node: &NodeCell, start_offset: u32, end_node: &NodeCell, end_offset: u32) -> NonNull<RangeCell>,
     pub custom_elements: CustomElementHooks,
     /// Discards the fetches that the speculative HTML parser of the document started.
     pub discard_speculative_preloads: fn(document: &NodeCell),
@@ -183,7 +205,7 @@ pub struct BindingsHooks {
     pub pointers: PointersHooks,
     pub promises: PromiseHooks,
     /// Runs the steps for the link element. Can start fetches, and run script.
-    pub run_linked_resource_steps: fn(link: &NodeCell, LinkedResourceSteps),
+    pub run_linked_resource_steps: ScriptHook<fn(link: &NodeCell, LinkedResourceSteps)>,
     pub rendering_update: RenderingUpdateHooks,
     pub resource_documents: ResourceDocumentHooks,
     pub scripts: ScriptHooks,

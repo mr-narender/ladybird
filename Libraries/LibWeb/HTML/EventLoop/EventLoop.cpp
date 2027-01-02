@@ -60,6 +60,8 @@ void web_html_restore_the_javascript_execution_context_stack();
 bool web_html_javascript_execution_context_stack_is_empty();
 // Defined in Bindings/Rust/src/html/environments.rs.
 bool web_html_backup_incumbent_settings_object_stack_is_empty();
+// Defined in Bindings/Rust/src/html/frozen_pages.rs.
+bool web_html_any_microtask_is_held();
 // Defined in Bindings/Rust/src/html/shared_resource_request.rs.
 size_t web_rust_shared_resource_requests_count(DOM::Document&);
 // Defined in Bindings/Rust/src/request_idle_callback/idle_periods.rs.
@@ -68,6 +70,9 @@ bool web_html_start_an_idle_period_if_due(bool last_idle_period_ran_out);
 // Called by Bindings/Rust/src/request_idle_callback/idle_periods.rs.
 u64 web_html_event_loop_task_generation();
 double web_html_event_loop_last_render_opportunity_time();
+
+// Called by Bindings/Rust/src/snapshot/mod.rs.
+void web_html_for_each_source_of_a_queued_task(void* context, void (*on_source)(void* context, i32 source));
 }
 
 GC_DEFINE_ALLOCATOR(EventLoop);
@@ -145,6 +150,20 @@ void EventLoop::visit_edges(Visitor& visitor)
     visitor.visit(m_rendering_task_function);
     visitor.visit(m_navigables_with_frames_in_flight);
     visitor.visit(m_navigables_with_clock_lanes);
+}
+
+bool EventLoop::has_work_that_may_belong_to(Page const& page) const
+{
+    // NB: A nested event loop has script waiting further up the stack. Steps in parallel are posted to the platform event
+    //     loop, without a word of whose they are.
+    auto const& platform_event_queue = Core::ThreadEventQueue::current();
+    return platform_event_queue.is_processing_nested()
+        || platform_event_queue.has_undispatched_events()
+        || platform_event_queue.has_pending_events()
+        || !microtask_queue_empty()
+        || web_html_any_microtask_is_held()
+        || !m_reached_step_1_tasks.is_empty()
+        || m_task_queue->has_tasks_that_may_belong_to(page);
 }
 
 void EventLoop::schedule()
@@ -409,20 +428,18 @@ bool EventLoop::run_one_turn_of_the_processing_model()
     return has_runnable_tasks;
 }
 
-void EventLoop::request_rendering_update()
+void EventLoop::note_rendering_update_request(bool coalesced)
 {
     ++m_rendering_scheduler_counters.update_requests;
     if (m_running_rendering_task)
         ++m_rendering_scheduler_counters.update_requests_while_rendering;
 
-    if (m_rendering_update_requested || m_rendering_task_queued) {
+    if (coalesced) {
         ++m_rendering_scheduler_counters.coalesced_update_requests;
         note_rendering_trace_event(m_running_rendering_task ? "request while rendering, coalesced"sv : "request, coalesced"sv);
         return;
     }
     note_rendering_trace_event(m_running_rendering_task ? "request while rendering"sv : "request"sv);
-
-    m_rendering_update_requested = true;
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
@@ -442,8 +459,6 @@ bool EventLoop::rendering_opportunity(HighResolutionTime::DOMHighResTimeStamp fr
     //         so the PageClient can schedule it for the next opportunity instead of queueing a second rendering task.
     if (m_running_rendering_task)
         return false;
-
-    m_rendering_update_requested = false;
 
     if (m_rendering_task_queued)
         return true;
@@ -476,6 +491,17 @@ bool EventLoop::rendering_opportunity(HighResolutionTime::DOMHighResTimeStamp fr
     m_rendering_task_queued_time = MonotonicTime::now();
     queue_a_task(Task::Source::Rendering, this, nullptr, *m_rendering_task_function);
     ++m_rendering_scheduler_counters.opportunities_that_queued_a_task;
+    return true;
+}
+
+bool EventLoop::remove_queued_rendering_task()
+{
+    if (!m_rendering_task_queued)
+        return false;
+    m_task_queue->remove_tasks_matching([](auto const& task) {
+        return task.source() == Task::Source::Rendering;
+    });
+    m_rendering_task_queued = false;
     return true;
 }
 
@@ -658,7 +684,7 @@ void EventLoop::process_input_events() const
                 result = EventResult::NothingToScroll;
             }
 
-            page_client.did_handle_input_event(event.page_id, event.event);
+            page_client.did_handle_input_event(event.event);
             finish_handling_input_event(input_event_id(event.event), result, input_routing_decision_for_finished_input_event(result));
         }
 
@@ -668,10 +694,10 @@ void EventLoop::process_input_events() const
         }
     };
 
-    // Every page hosting a document takes the input events queued for it, once.
+    // Every page hosting a document takes the input events queued for it, once. Those for a frozen page stay queued.
     GC::RootVector<GC::Ref<Page>> pages;
     for (auto& navigable : all_local_navigables()) {
-        if (!navigable.is_local_root() || navigable.has_been_destroyed())
+        if (!navigable.is_local_root() || navigable.has_been_destroyed() || navigable.page().is_frozen())
             continue;
         auto document = navigable.active_document();
         if (!document || document->is_decoded_svg())
@@ -856,6 +882,9 @@ static bool is_renderable(DOM::Document const& document)
     if (!document.is_fully_active())
         return false;
 
+    if (document.page().is_frozen())
+        return false;
+
     // doc is render-blocked;
     if (document.is_render_blocked())
         return false;
@@ -969,6 +998,10 @@ Vector<GC::Root<DOM::Document>> EventLoop::take_clock_lanes_and_input_events_in(
         auto document = owed.navigable->active_document();
         if (!document || !document->is_fully_active() || owed.navigable->has_been_destroyed())
             continue;
+        if (document->page().is_frozen()) {
+            queue_hover_that_may_be_stale(*owed.navigable);
+            continue;
+        }
         // Script that ran for an earlier navigable's events may have moved the element the lane hovered elsewhere.
         GC::Ptr<DOM::Node> hover_target = owed.hover_target.ptr();
         if (hover_target && &hover_target->document() != document.ptr())
@@ -1375,8 +1408,9 @@ bool EventLoop::finish_ended_rendering_update_as_its_layout_flew(StyleLeftNothin
             return false;
         }
         // NB: The layout that flew made the first boxes with content-visibility: auto, which skip their contents until
-        //     step 16 determines whether they are relevant to the user.
-        if (document.has_boxes_with_auto_content_visibility()) {
+        //     step 16 determines whether they are relevant to the user. Or it made the first boxes with a default anchor,
+        //     and step 16 determines whether they hide with it.
+        if (document.has_boxes_with_auto_content_visibility() || Layout::RustFFI::document_host_last_layout_had_default_anchors(document.render_host())) {
             m_rendering_update_in_flight->flown_layout_left_document_unlaid = true;
             return false;
         }
@@ -1673,8 +1707,9 @@ void EventLoop::update_hovers_that_may_be_stale(HoverUpdatePoint hover_update_po
     for (auto& navigable : navigables) {
         if (navigable->has_been_destroyed())
             continue;
-        // A hover that waits for a frame, or for a rendering update, comes here again as it lands or begins.
-        if (navigable->event_handler().update_hover_where_the_pointer_rests(hover_update_point))
+        // A hover that waits for a frame, or for a rendering update, comes here again as it lands or begins. One over a
+        // frozen page does so until the page goes on.
+        if (navigable->page().is_frozen() || navigable->event_handler().update_hover_where_the_pointer_rests(hover_update_point))
             queue_hover_that_may_be_stale(*navigable);
     }
 }
@@ -1903,7 +1938,7 @@ void EventLoop::add_stats(JsonObject& values) const
     values.set("rendering.update_duration_us"sv, m_rendering_scheduler_counters.update_microseconds);
 }
 
-void EventLoop::unregister_document(Badge<DOM::Document>, DOM::Document& document)
+void EventLoop::unregister_document(DOM::Document& document)
 {
     forget_rendering_stats(document);
 }
@@ -1956,6 +1991,15 @@ double web_html_event_loop_last_render_opportunity_time()
     return main_thread_event_loop().last_render_opportunity_time();
 }
 
+void web_html_for_each_source_of_a_queued_task(void* context, void (*on_source)(void* context, i32 source))
+{
+    main_thread_event_loop().task_queue().for_each_task([&](Task const& task) {
+        // NB: Any change of a page asks for a rendering update, which shows what is there.
+        if (task.source() != Task::Source::Rendering)
+            on_source(context, to_underlying(task.source()));
+    });
+}
+
 EventLoop::PauseHandle::PauseHandle(EventLoop& event_loop, EnvironmentSettingsObject const& global_settings_object, HighResolutionTime::DOMHighResTimeStamp time_before_pause)
     : event_loop(event_loop)
     , global_settings_object(global_settings_object)
@@ -1991,12 +2035,7 @@ EventLoop::PauseHandle EventLoop::pause(UpdateTheRendering should_update_the_ren
         && finish_rendering_update_in_flight() == LeavesWorkToNextUpdate::No)
         should_update_the_rendering = UpdateTheRendering::No;
     if (should_update_the_rendering == UpdateTheRendering::Yes && !m_running_rendering_task) {
-        if (m_rendering_task_queued) {
-            m_task_queue->remove_tasks_matching([](auto const& task) {
-                return task.source() == Task::Source::Rendering;
-            });
-            m_rendering_task_queued = false;
-        }
+        remove_queued_rendering_task();
         m_last_render_opportunity_time = max(m_last_render_opportunity_time, HighResolutionTime::unsafe_shared_current_time());
         TemporaryChange synchronous_rendering_update { m_running_synchronous_rendering_update, true };
         update_the_rendering();

@@ -5,61 +5,87 @@
  */
 
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
+use core::ptr::NonNull;
 
 use ak::{Span, Utf16String};
 use libaudio_rust::playback_group_id::PlaybackGroupId;
-use libgfx_rust::IntSize;
+use libcore_rust::process::terminate_immediately;
 use libgfx_rust::image_frame::ImageFrameHandle;
-use libjs_rust::api::{EmbedderCell, Root, Trace, Value, Vm};
+use libgfx_rust::{IntRect, IntSize};
+use libhttp_rust::cookie::ParsedCookie;
+use libhttp_rust::ipc_types::HTTP_Cookie_Cookie;
+use libipc_rust::cpp_connection::{CppConnection, FfiConnection, RawAttachment, RawMessage};
+use libipc_rust::url::Url as WireUrl;
+use libipc_rust::wire::{AsyncMessage, Decode, EndpointMessage, SyncMessage};
+use libjs_rust::api::{Root, Trace, Value, Vm};
+use libscreencapture_rust::ipc_types::{
+    ScreenCapture_DisplayCaptureDenial as DisplayCaptureDenial,
+    ScreenCapture_DisplayCaptureOutcome as DisplayCaptureOutcome, ScreenCapture_SelectionOptions as SelectionOptions,
+};
 use liburl_rust::{RustUrl, Url};
 use libweb_rust::dom::fullscreen::FullscreenRequestType;
+use libweb_rust::editing::composition::InputMethodState;
 use libweb_rust::editing::spelling::SpellingError;
+use libweb_rust::editing::writing_suggestions::Suggestion;
+use libweb_rust::html::session_history_entry::SessionHistoryEntry;
+use libweb_rust::translation::Run;
 use libwebcommon_rust::html::cross_process_id::CrossProcessId;
 
-use super::text_services::{self, LentRequest, LentSuggestion};
-use super::translation::{self, LentRun, LentUnit};
+use super::find_in_page::FindInPageResult;
+use super::platform_image::shareable_copy;
+use super::text_services::TextReplacement;
+use super::translation::TranslationUnit;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::clipboard::system_clipboard::{Item, Representation};
 use crate::dom::document::CppDocument;
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
 use crate::fetch::infrastructure::http::responses::ImmutableBytes;
 use crate::html::favicon::FaviconChangeCause;
 use crate::html::navigable::CppBrowsingContext;
 use crate::html::window::UserActivationConsumption;
+use crate::internals::internals::SpellingMenuItem;
+use crate::ipc_types::web_content_client::messages::*;
+use crate::ipc_types::{
+    Web_NotificationsAPI_NotificationData as NotificationData, web_content_client, web_worker_client,
+};
 use crate::permissions::permissions::PermissionName;
 use crate::permissions_api::permission_status::PermissionState;
-use crate::permissions_api::permissions::{DeviceIsNamed, PendingDecision, did_answer_permission_request};
+use crate::permissions_api::permissions::DeviceIsNamed;
+use crate::pointer_lock::PointerLockResponse;
+use crate::web_authentication::ceremony::{
+    AuthenticatorError, CeremonyResult, GetAssertionRequest, GetAssertionResponse, MakeCredentialRequest,
+    MakeCredentialResponse,
+};
 use crate::webdriver::json::{ErrorSlot, JsonBuilder, JsonCloneSteps, Session, json_clone_steps};
-
-/// Gamepad::ReceivedDualRumbleEffect.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct ReceivedDualRumbleEffect {
-    pub(crate) low_frequency_rumble: u16,
-    pub(crate) high_frequency_rumble: u16,
-}
-
-/// Gamepad::ReceivedTriggerRumbleEffect.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct ReceivedTriggerRumbleEffect {
-    pub(crate) left_rumble: u16,
-    pub(crate) right_rumble: u16,
-}
-
-#[derive(Default)]
-pub(crate) struct ReceivedRumbleEffects {
-    pub(crate) dual_rumble_effects: Vec<ReceivedDualRumbleEffect>,
-    pub(crate) trigger_rumble_effects: Vec<ReceivedTriggerRumbleEffect>,
-}
-
-type ReceiveRumbleEffects =
-    unsafe extern "C" fn(*mut c_void, Span<'_, ReceivedDualRumbleEffect>, Span<'_, ReceivedTriggerRumbleEffect>);
 
 unsafe extern "C" {
     fn web_page_client_id(page_client: *mut c_void) -> u64;
     fn web_page_client_allocate_cross_process_id(page_client: *mut c_void, id: &mut CrossProcessId);
+    fn web_page_client_connection_to_browser(
+        page_client: *mut c_void,
+        connection: &mut MaybeUninit<FfiConnection>,
+    ) -> bool;
+    fn web_page_client_test_connection(page_client: *mut c_void, connection: &mut MaybeUninit<FfiConnection>) -> bool;
+    fn web_page_client_worker_connection_to_browser(
+        page_client: *mut c_void,
+        connection: &mut MaybeUninit<FfiConnection>,
+    ) -> bool;
+    fn web_page_client_request_from_browser(
+        page_client: *mut c_void,
+        request: Span<'_, u8>,
+        attachments: Span<'_, RawAttachment>,
+        response_message_id: i32,
+        scope: *mut c_void,
+        context: *mut c_void,
+        on_reply: unsafe extern "C" fn(*mut c_void, *const RawMessage<'_>),
+        destroy_context: unsafe extern "C" fn(*mut c_void),
+    );
+    fn web_page_client_create_request_scope() -> NonNull<c_void>;
+    fn web_page_client_delete_request_scope(scope: NonNull<c_void>);
     fn web_page_client_device_pixels_per_css_pixel(page_client: *mut c_void) -> f64;
-    fn web_page_client_audio_context_playback_group(page_client: *mut c_void) -> u64;
+    fn web_page_client_audio_playback_group(page_client: *mut c_void) -> u64;
     fn web_page_client_maximum_frames_per_second(page_client: *mut c_void) -> f64;
     fn web_page_client_wait_for_display_tick(page_client: *mut c_void) -> bool;
     fn web_page_client_page_did_report_worker_exception(
@@ -69,14 +95,22 @@ unsafe extern "C" {
         lineno: u32,
         colno: u32,
     );
-    fn web_page_client_page_did_consume_user_activation(
-        page_client: *mut c_void,
-        consumption: UserActivationConsumption,
-    );
-    fn web_page_client_page_did_notify_about_user_activation(page_client: *mut c_void, document: *mut c_void);
+    fn web_page_client_request_frame(page_client: *mut c_void);
     fn web_page_client_is_headless(page_client: *mut c_void) -> bool;
     fn web_page_client_has_active_devtools_client(page_client: *mut c_void) -> bool;
-    fn web_page_client_page_did_update_indexed_database(page_client: *mut c_void, update: ak::Span<'_, u8>);
+    #[expect(improper_ctypes, reason = "C++ reads the entry through its own declaration")]
+    fn web_page_client_page_did_update_session_history_entry_navigation_api_state(
+        page_client: *mut c_void,
+        navigable_id: &CrossProcessId,
+        entry: &SessionHistoryEntry,
+        navigation_api_state: Span<'_, u8>,
+    );
+    #[expect(improper_ctypes, reason = "C++ reads the entry through its own declaration")]
+    fn web_page_client_page_did_update_session_history_entry_scroll_restoration_mode(
+        page_client: *mut c_void,
+        navigable_id: &CrossProcessId,
+        entry: &SessionHistoryEntry,
+    );
     fn web_page_client_page_did_change_favicon(
         page_client: *mut c_void,
         document: *mut c_void,
@@ -93,97 +127,70 @@ unsafe extern "C" {
     );
     fn web_page_client_page_did_use_service_worker_script(page_client: *mut c_void, url: &RustUrl);
     fn web_page_client_page_did_fetch_imported_service_worker_script_from_network(page_client: *mut c_void);
-    fn web_page_client_set_virtual_gamepad_button(page_client: *mut c_void, handle: u32, button: i32, down: bool);
-    fn web_page_client_set_virtual_gamepad_axis(page_client: *mut c_void, handle: u32, axis: i32, value: i16);
-    fn web_page_client_disconnect_virtual_gamepad(page_client: *mut c_void, handle: u32);
-    fn web_page_client_virtual_gamepad_received_rumble_effects(
-        page_client: *mut c_void,
-        handle: u32,
-        context: *mut c_void,
-        receive: ReceiveRumbleEffects,
-    );
     fn web_page_client_received_message_from_web_ui(
         page_client: *mut c_void,
         name: usize,
         context: *mut c_void,
         steps: JsonCloneSteps,
     );
-    fn web_page_client_request_fullscreen(
+    fn web_page_client_page_did_complete_container_unfullscreen(
         page_client: *mut c_void,
-        request: u8,
-        navigable_id: &CrossProcessId,
-        request_type: FullscreenRequestType,
+        requesting_navigable_id: &CrossProcessId,
     );
-    fn web_page_client_page_did_exit_picture_in_picture(page_client: *mut c_void);
-    fn web_page_client_page_did_change_picture_in_picture_video_size(page_client: *mut c_void, video_size: &IntSize);
-    fn web_page_client_request_geolocation(
-        page_client: *mut c_void,
-        request: GeolocationClientRequest,
-        id: u64,
-        document: *mut c_void,
-    );
-    fn web_page_client_request_permission(
-        page_client: *mut c_void,
-        document: *mut c_void,
-        name: PermissionName,
-        names_device: bool,
-        request: *mut c_void,
-        on_answer: unsafe extern "C" fn(&EmbedderCell<PendingDecision>, PermissionState),
-    );
-    fn web_page_client_request_spell_check(
-        page_client: *mut c_void,
-        text: usize,
-        request: *mut c_void,
-        on_answer: unsafe extern "C" fn(&LentRequest, Span<'_, SpellingError>),
-    );
-    fn web_page_client_request_writing_suggestion(
-        page_client: *mut c_void,
-        text: usize,
-        caret_offset: u32,
-        request: *mut c_void,
-        on_answer: OnSuggestion,
-    );
-    fn web_page_client_request_text_replacement(
-        page_client: *mut c_void,
-        text: usize,
-        request: *mut c_void,
-        on_answer: OnSuggestion,
-    );
-    fn web_page_client_request_spelling_menu_action_for_testing(page_client: *mut c_void, action: u8, guess_index: u32);
-    fn web_page_client_request_translation(
-        page_client: *mut c_void,
-        runs: Span<'_, LentRun<'_>>,
-        unit: *mut c_void,
-        on_answer: unsafe extern "C" fn(&LentUnit, Option<&Span<'_, LentRun<'_>>>),
-    );
-    fn web_page_client_request_page_translation_for_testing(page_client: *mut c_void, target_language: usize);
 }
 
-/// What the page asks its client to do for a request to enter or to exit fullscreen.
-pub(super) enum FullscreenClientRequest {
-    EnterWindow,
-    ExitWindow,
-    /// Makes the container of the navigable, which another process holds, fullscreen.
-    EnterContainer(CrossProcessId, FullscreenRequestType),
-    /// Has the document of the container of the navigable, which another process holds, exit fullscreen.
-    ExitContainer(CrossProcessId),
-    /// Tells the process of the navigable that the documents above it have left fullscreen.
-    DidExitContainer(CrossProcessId),
+/// Ends the requests that were sent in it as it is dropped: Their callbacks are dropped without a call, and the Browser
+/// hears that the requests it did not answer yet are cancelled.
+pub(crate) struct RequestScope(NonNull<c_void>);
+
+impl RequestScope {
+    pub(crate) fn new() -> Self {
+        // SAFETY: The scope is this one's until it is dropped.
+        Self(unsafe { web_page_client_create_request_scope() })
+    }
 }
 
-/// What the page asks its client to do for a request for the position of the device.
-#[repr(u8)]
-pub(super) enum GeolocationClientRequest {
-    Position,
-    CancelPosition,
-    StartWatch,
-    StopWatch,
+impl Drop for RequestScope {
+    fn drop(&mut self) {
+        // SAFETY: new() made the scope, and nothing else deletes it.
+        unsafe { web_page_client_delete_request_scope(self.0) };
+    }
 }
 
-type OnSuggestion = unsafe extern "C" fn(&LentRequest, Option<&LentSuggestion<'_>>);
+type OnReply<Response> = Option<Box<dyn FnOnce(Option<Response>)>>;
+
+/// # Safety
+///
+/// `context` must be a live `OnReply<Response>` that nothing else refers to, and `reply` what
+/// `IPC::RawMessage::hand_to_rust()` hands over, or null.
+unsafe extern "C" fn run_on_reply<Response: EndpointMessage + Decode>(
+    context: *mut c_void,
+    reply: *const RawMessage<'_>,
+) {
+    // SAFETY: Guaranteed by the caller. The message is read once, so it is handed over once.
+    let (on_reply, response) = unsafe {
+        let response = (!reply.is_null()).then(|| reply.read().into_response()).flatten();
+        ((*context.cast::<OnReply<Response>>()).take(), response)
+    };
+    on_reply.expect("a request gets one reply")(response);
+}
+
+/// # Safety
+///
+/// `context` must be an `OnReply<Response>` in a Box that the caller gives up.
+unsafe extern "C" fn destroy_on_reply<Response>(context: *mut c_void) {
+    // SAFETY: Guaranteed by the caller.
+    drop(unsafe { Box::from_raw(context.cast::<OnReply<Response>>()) });
+}
 
 #[derive(Clone, Trace)]
 pub(crate) struct CppPageClient(CppCell);
+
+/// Waits for the response of the Browser. This process has nothing left to do once the Browser is gone.
+pub(crate) fn response_to<Request: SyncMessage>(connection: &CppConnection, request: Request) -> Request::Response {
+    let response = connection.send_sync(request);
+    response.unwrap_or_else(|| terminate_immediately(0))
+}
 
 impl CppPageClient {
     pub(crate) fn from_lent(page_client: &LentCppCell<cpp_class::PageClient>) -> Self {
@@ -203,6 +210,138 @@ impl CppPageClient {
         unsafe { web_page_client_id(self.0.as_ptr()) }
     }
 
+    /// Posts the message, which is lost once the Browser is gone, and if the client is not that of a page of a tab.
+    pub(crate) fn post_to_browser(&self, message: impl EndpointMessage<Endpoint = web_content_client::Endpoint>) {
+        if let Some(connection) = self.connection_to_browser() {
+            connection.post(message);
+        }
+    }
+
+    /// Waits for the response of the Browser. None if the client is not that of a page of a tab.
+    pub(crate) fn ask_browser<Request>(&self, request: Request) -> Option<Request::Response>
+    where
+        Request: SyncMessage<Endpoint = web_content_client::Endpoint>,
+    {
+        let connection = self.connection_to_browser()?;
+        Some(response_to(&connection, request))
+    }
+
+    /// The connection to the Browser, if this is the client of a page of a tab.
+    pub(crate) fn connection_to_browser(&self) -> Option<CppConnection> {
+        self.connection(web_page_client_connection_to_browser)
+    }
+
+    /// The connection to the Browser, if this is the client of the page of a worker.
+    fn worker_connection_to_browser(&self) -> Option<CppConnection> {
+        self.connection(web_page_client_worker_connection_to_browser)
+    }
+
+    /// The connection that the Browser makes when it runs tests. What the page sent the Browser before arrives first.
+    pub(crate) fn test_connection(&self) -> Option<CppConnection> {
+        self.connection(web_page_client_test_connection)
+    }
+
+    fn connection(
+        &self,
+        connection_of: unsafe extern "C" fn(*mut c_void, &mut MaybeUninit<FfiConnection>) -> bool,
+    ) -> Option<CppConnection> {
+        let mut connection = MaybeUninit::uninit();
+        // SAFETY: The page client is live, and hands over a reference to a connection of this thread if it has one.
+        unsafe {
+            connection_of(self.0.as_ptr(), &mut connection).then(|| CppConnection::adopt(connection.assume_init()))
+        }
+    }
+
+    /// The cookies that scripts of the environment may read for the URL.
+    // NB: The request fails once a worker is terminated or loses its connection, which then gets no cookies.
+    pub(crate) fn cookies_for_script(
+        &self,
+        environment: &CppEnvironmentSettingsObject,
+        url: &Url,
+    ) -> Vec<HTTP_Cookie_Cookie> {
+        let environment_id = environment.id().into();
+        let url = WireUrl::from_serialization(url.as_str());
+        let cookies = if let Some(connection) = self.worker_connection_to_browser() {
+            let request = web_worker_client::messages::DidRequestAllCookiesCookiestore { environment_id, url };
+            connection.send_sync(request).map(|response| response.cookies)
+        } else {
+            let request = DidRequestAllCookiesCookiestore {
+                page_id: self.id(),
+                environment_id,
+                url,
+            };
+            self.ask_browser(request).map(|response| response.cookies)
+        };
+        cookies.unwrap_or_default()
+    }
+
+    /// Has the Browser store a cookie that a script of the environment sets.
+    // NB: The Browser stores the cookie before it replies, so a request made after this observes it.
+    pub(crate) fn set_cookie_from_script(
+        &self,
+        environment: &CppEnvironmentSettingsObject,
+        url: &Url,
+        cookie: ParsedCookie,
+    ) {
+        let environment_id = environment.id().into();
+        let url = WireUrl::from_serialization(url.as_str());
+        let cookie = cookie.into();
+        if let Some(connection) = self.worker_connection_to_browser() {
+            connection.send_sync(web_worker_client::messages::DidSetCookie {
+                environment_id,
+                url,
+                cookie,
+            });
+        } else {
+            self.ask_browser(DidSetCookie {
+                page_id: self.id(),
+                environment_id,
+                url,
+                cookie,
+            });
+        }
+    }
+
+    /// Sends the request, and calls back with the response, or with None once the page or the Browser is gone. The
+    /// callback is dropped without a call if the client is not that of a page of a tab.
+    pub(crate) fn request_from_browser<Request>(
+        &self,
+        request: Request,
+        on_reply: impl FnOnce(Option<Request::Response>) + 'static,
+    ) where
+        Request: AsyncMessage<Endpoint = web_content_client::Endpoint>,
+    {
+        self.request_in_scope(request, None, on_reply);
+    }
+
+    /// The same for a request that ends with the scope, if there is one.
+    fn request_in_scope<Request>(
+        &self,
+        request: Request,
+        scope: Option<&RequestScope>,
+        on_reply: impl FnOnce(Option<Request::Response>) + 'static,
+    ) where
+        Request: AsyncMessage<Endpoint = web_content_client::Endpoint>,
+    {
+        let context: Box<OnReply<Request::Response>> = Box::new(Some(Box::new(on_reply)));
+        let (bytes, attachments) = request.encode_message().expect("the requests of a page encode");
+        let attachments: Vec<_> = attachments.into_iter().map(RawAttachment::from_attachment).collect();
+        // SAFETY: The page client is live, and takes over the attachments and the context, which is of the type that
+        //         both functions expect. The rest is lent for the call.
+        unsafe {
+            web_page_client_request_from_browser(
+                self.0.as_ptr(),
+                Span::new(&bytes),
+                Span::new(&attachments),
+                <Request::Response as EndpointMessage>::MESSAGE_ID,
+                scope.map_or(core::ptr::null_mut(), |scope| scope.0.as_ptr()),
+                Box::into_raw(context).cast(),
+                run_on_reply::<Request::Response>,
+                destroy_on_reply::<Request::Response>,
+            );
+        }
+    }
+
     pub(crate) fn allocate_cross_process_id(&self) -> CrossProcessId {
         let mut id = CrossProcessId::default();
         // SAFETY: The page client is live.
@@ -215,9 +354,9 @@ impl CppPageClient {
         unsafe { web_page_client_device_pixels_per_css_pixel(self.0.as_ptr()) }
     }
 
-    pub(crate) fn audio_context_playback_group(&self) -> PlaybackGroupId {
+    pub(crate) fn audio_playback_group(&self) -> PlaybackGroupId {
         // SAFETY: The page client is live.
-        PlaybackGroupId::new(unsafe { web_page_client_audio_context_playback_group(self.0.as_ptr()) })
+        PlaybackGroupId::new(unsafe { web_page_client_audio_playback_group(self.0.as_ptr()) })
     }
 
     pub(crate) fn maximum_frames_per_second(&self) -> f64 {
@@ -251,13 +390,21 @@ impl CppPageClient {
     }
 
     pub(crate) fn page_did_consume_user_activation(&self, consumption: UserActivationConsumption) {
-        // SAFETY: The page client is live.
-        unsafe { web_page_client_page_did_consume_user_activation(self.0.as_ptr(), consumption) };
+        let page_id = self.id();
+        self.post_to_browser(DidConsumeUserActivation { page_id, consumption });
     }
 
     pub(crate) fn page_did_notify_about_user_activation(&self, document: &CppDocument) {
-        // SAFETY: The page client and the document are live.
-        unsafe { web_page_client_page_did_notify_about_user_activation(self.0.as_ptr(), document.as_ptr()) };
+        self.post_to_browser(DidNotifyAboutUserActivation {
+            page_id: self.id(),
+            document_id: document.cross_process_id(),
+        });
+    }
+
+    /// Has the event loop update the rendering again.
+    pub(crate) fn request_frame(&self) {
+        // SAFETY: The page client is live.
+        unsafe { web_page_client_request_frame(self.0.as_ptr()) };
     }
 
     pub(crate) fn is_headless(&self) -> bool {
@@ -272,9 +419,49 @@ impl CppPageClient {
 
     /// Sends DevTools the update of what it shows of the databases of the page, which is JSON.
     pub(crate) fn page_did_update_indexed_database(&self, update: &str) {
-        // SAFETY: The page client is live, and the update is lent for the call.
+        self.post_to_browser(DidUpdateIndexedDatabase {
+            page_id: self.id(),
+            update: update.into(),
+        });
+    }
+
+    pub(crate) fn page_did_update_session_history_entry_navigation_api_state(
+        &self,
+        navigable_id: CrossProcessId,
+        entry: &SessionHistoryEntry,
+    ) {
+        let state = entry.navigation_api_state();
+        // SAFETY: The page client is live, and the rest is lent for the call.
         unsafe {
-            web_page_client_page_did_update_indexed_database(self.0.as_ptr(), ak::Span::new(update.as_bytes()));
+            web_page_client_page_did_update_session_history_entry_navigation_api_state(
+                self.0.as_ptr(),
+                &navigable_id,
+                entry,
+                Span::new(&state),
+            );
+        }
+    }
+
+    pub(crate) fn page_did_request_storage_usage(&self, environment: &CppEnvironmentSettingsObject) -> u64 {
+        let request = DidRequestStorageUsage {
+            page_id: self.id(),
+            environment_id: environment.id().into(),
+        };
+        self.ask_browser(request).map_or(0, |response| response.usage)
+    }
+
+    pub(crate) fn page_did_update_session_history_entry_scroll_restoration_mode(
+        &self,
+        navigable_id: CrossProcessId,
+        entry: &SessionHistoryEntry,
+    ) {
+        // SAFETY: The page client is live, and the rest is lent for the call.
+        unsafe {
+            web_page_client_page_did_update_session_history_entry_scroll_restoration_mode(
+                self.0.as_ptr(),
+                &navigable_id,
+                entry,
+            );
         }
     }
 
@@ -325,46 +512,6 @@ impl CppPageClient {
         unsafe { web_page_client_page_did_fetch_imported_service_worker_script_from_network(self.0.as_ptr()) };
     }
 
-    pub(crate) fn set_virtual_gamepad_button(&self, handle: u32, button: i32, down: bool) {
-        // SAFETY: The page client is live.
-        unsafe { web_page_client_set_virtual_gamepad_button(self.0.as_ptr(), handle, button, down) };
-    }
-
-    pub(crate) fn set_virtual_gamepad_axis(&self, handle: u32, axis: i32, value: i16) {
-        // SAFETY: The page client is live.
-        unsafe { web_page_client_set_virtual_gamepad_axis(self.0.as_ptr(), handle, axis, value) };
-    }
-
-    pub(crate) fn disconnect_virtual_gamepad(&self, handle: u32) {
-        // SAFETY: The page client is live.
-        unsafe { web_page_client_disconnect_virtual_gamepad(self.0.as_ptr(), handle) };
-    }
-
-    pub(crate) fn virtual_gamepad_received_rumble_effects(&self, handle: u32) -> ReceivedRumbleEffects {
-        unsafe extern "C" fn receive(
-            context: *mut c_void,
-            dual_rumble_effects: Span<'_, ReceivedDualRumbleEffect>,
-            trigger_rumble_effects: Span<'_, ReceivedTriggerRumbleEffect>,
-        ) {
-            // SAFETY: The context is the effects below, which nothing else refers to during the call.
-            let effects = unsafe { &mut *context.cast::<ReceivedRumbleEffects>() };
-            effects.dual_rumble_effects = dual_rumble_effects.as_slice().to_vec();
-            effects.trigger_rumble_effects = trigger_rumble_effects.as_slice().to_vec();
-        }
-
-        let mut effects = ReceivedRumbleEffects::default();
-        // SAFETY: The page client is live, and the effects outlive the call.
-        unsafe {
-            web_page_client_virtual_gamepad_received_rumble_effects(
-                self.0.as_ptr(),
-                handle,
-                (&raw mut effects).cast(),
-                receive,
-            );
-        }
-        effects
-    }
-
     pub(crate) fn received_message_from_web_ui(
         &self,
         vm: &Vm,
@@ -384,116 +531,360 @@ impl CppPageClient {
         }
     }
 
-    pub(super) fn request_fullscreen(&self, request: FullscreenClientRequest) {
-        let standard = FullscreenRequestType::Standard;
-        let (request, navigable_id, request_type) = match request {
-            FullscreenClientRequest::EnterWindow => (0, CrossProcessId::default(), standard),
-            FullscreenClientRequest::ExitWindow => (1, CrossProcessId::default(), standard),
-            FullscreenClientRequest::EnterContainer(navigable_id, request_type) => (2, navigable_id, request_type),
-            FullscreenClientRequest::ExitContainer(navigable_id) => (3, navigable_id, standard),
-            FullscreenClientRequest::DidExitContainer(navigable_id) => (4, navigable_id, standard),
-        };
-        // SAFETY: The page client is live.
-        unsafe { web_page_client_request_fullscreen(self.0.as_ptr(), request, &navigable_id, request_type) };
+    /// Asks for the window to become fullscreen, or to leave it.
+    pub(super) fn request_fullscreen_window(&self, is_fullscreen: bool) {
+        let page_id = self.id();
+        if is_fullscreen {
+            self.post_to_browser(DidRequestFullscreenWindow { page_id });
+        } else {
+            self.post_to_browser(DidRequestExitFullscreen { page_id });
+        }
+    }
+
+    /// Makes the container of the navigable, which another process holds, fullscreen.
+    pub(super) fn request_container_fullscreen(
+        &self,
+        navigable_id: CrossProcessId,
+        requesting_navigable_id: CrossProcessId,
+        request_type: FullscreenRequestType,
+    ) {
+        self.post_to_browser(RequestNavigableContainerFullscreen {
+            page_id: self.id(),
+            navigable_id,
+            requesting_navigable_id,
+            request_type,
+        });
+    }
+
+    /// Has the document of the container of the navigable, which another process holds, exit fullscreen.
+    pub(super) fn request_container_unfullscreen(&self, navigable_id: CrossProcessId) {
+        let page_id = self.id();
+        self.post_to_browser(RequestNavigableContainerUnfullscreen { page_id, navigable_id });
+    }
+
+    /// Tells the process of the navigable that the documents above it have left fullscreen.
+    pub(super) fn page_did_complete_container_unfullscreen(&self, requesting_navigable_id: CrossProcessId) {
+        // SAFETY: The page client is live, and the ID is lent for the call.
+        unsafe {
+            web_page_client_page_did_complete_container_unfullscreen(self.0.as_ptr(), &requesting_navigable_id);
+        }
     }
 
     /// Closes the Picture-in-Picture window of the page.
     pub(crate) fn page_did_exit_picture_in_picture(&self) {
-        // SAFETY: The page client is live.
-        unsafe { web_page_client_page_did_exit_picture_in_picture(self.0.as_ptr()) };
+        self.post_to_browser(DidExitPictureInPicture { page_id: self.id() });
     }
 
     pub(crate) fn page_did_change_picture_in_picture_video_size(&self, video_size: IntSize) {
-        // SAFETY: The page client is live.
-        unsafe { web_page_client_page_did_change_picture_in_picture_video_size(self.0.as_ptr(), &video_size) };
+        let page_id = self.id();
+        self.post_to_browser(DidChangePictureInPictureVideoSize { page_id, video_size });
     }
 
-    pub(super) fn request_geolocation(&self, request: GeolocationClientRequest, id: u64, document: &CppDocument) {
-        // SAFETY: The page client and the document are live.
-        unsafe { web_page_client_request_geolocation(self.0.as_ptr(), request, id, document.as_ptr()) };
+    pub(crate) fn page_did_release_pointer_lock(&self, released_by_document: bool) {
+        self.post_to_browser(DidReleasePointerLock {
+            page_id: self.id(),
+            released_by_document,
+        });
     }
 
-    // SAFETY (of each request): The page client is live, the strings are lent for the call, and the function that C++
-    //                           hands the client keeps the request alive until the answer calls back with it.
+    /// Calls `on_reply` with whether the Browser has shown the notification.
+    pub(crate) fn request_show_notification(
+        &self,
+        notification_id: u64,
+        document: &CppDocument,
+        data: NotificationData,
+        icon: Option<ImageFrameHandle>,
+        on_reply: impl FnOnce(bool) + 'static,
+    ) {
+        let request = DidRequestShowNotification {
+            page_id: self.id(),
+            notification_id,
+            document_id: document.cross_process_id(),
+            data,
+            icon: icon.as_ref().map(shareable_copy),
+        };
+        self.request_from_browser(request, |reply| on_reply(reply.is_some_and(|reply| reply.shown)));
+    }
+
+    pub(crate) fn page_did_request_close_notification(&self, notification_id: u64) {
+        let page_id = self.id();
+        self.post_to_browser(DidRequestCloseNotification {
+            page_id,
+            notification_id,
+        });
+    }
+
+    pub(crate) fn page_did_abandon_notification(&self, notification_id: u64) {
+        let page_id = self.id();
+        self.post_to_browser(DidAbandonNotification {
+            page_id,
+            notification_id,
+        });
+    }
+
+    pub(crate) fn page_did_handle_notification_click(&self, notification_id: u64, into_focus: bool) {
+        self.post_to_browser(DidHandleNotificationClick {
+            page_id: self.id(),
+            notification_id,
+            into_focus,
+        });
+    }
+
+    /// The page did not start capturing a session that a request of it was granted, and is done with it.
+    pub(crate) fn page_did_fail_to_start_display_capture(&self, session_id: u64) {
+        let page_id = self.id();
+        self.post_to_browser(DidFailToStartDisplayCapture { page_id, session_id });
+    }
+
+    pub(crate) fn stop_gamepad_effects(&self, handle: u32) {
+        self.post_to_browser(GamepadStopEffects { handle });
+    }
+
+    /// Has the system clipboard hold the representations, as its one item. The document that writes them is None if it is
+    /// not a page that does.
+    pub(crate) fn did_insert_clipboard_item(
+        &self,
+        system_clipboard_representations: Vec<Representation>,
+        presentation_style: &str,
+        writing_document_id: Option<CrossProcessId>,
+    ) {
+        self.post_to_browser(DidInsertClipboardItem {
+            page_id: self.id(),
+            item: Item {
+                system_clipboard_representations,
+            },
+            presentation_style: presentation_style.into(),
+            writing_document_id,
+        });
+    }
+
+    /// Asks for what the system clipboard holds, which the callback gets None for if the page may not read it.
+    pub(crate) fn request_clipboard_entries(
+        &self,
+        reading_document_id: CrossProcessId,
+        on_reply: impl FnOnce(Option<Vec<Item>>) + 'static,
+    ) {
+        let request = DidRequestClipboardEntries {
+            page_id: self.id(),
+            reading_document_id,
+        };
+        self.request_from_browser(request, |reply| on_reply(reply.and_then(|reply| reply.items)));
+    }
+
+    pub(crate) fn request_clipboard_entries_for_paste(&self, on_reply: impl FnOnce(Option<Vec<Item>>) + 'static) {
+        let request = DidRequestClipboardEntriesForPaste { page_id: self.id() };
+        self.request_from_browser(request, |reply| on_reply(reply.and_then(|reply| reply.items)));
+    }
+
+    pub(super) fn did_run_clipboard_command(&self) {
+        self.post_to_browser(DidRunClipboardCommand { page_id: self.id() });
+    }
+
+    pub(super) fn did_update_primary_selection(&self, text: &Utf16String) {
+        self.post_to_browser(DidUpdatePrimarySelection {
+            page_id: self.id(),
+            text: text.into(),
+        });
+    }
+
+    pub(super) fn did_update_input_method_state(&self, caret_rect: Option<IntRect>, state: InputMethodState) {
+        self.post_to_browser(DidUpdateInputMethodState {
+            page_id: self.id(),
+            caret_rect,
+            is_enabled: state.is_enabled,
+            is_sensitive: state.is_sensitive,
+            cursor_position: state.cursor,
+            anchor_position: state.anchor,
+            text_before_cursor: (&state.text_before_cursor).into(),
+            text_after_cursor: (&state.text_after_cursor).into(),
+            input_mode: state.input_mode,
+        });
+    }
+
+    pub(super) fn did_find_in_page(&self, result: FindInPageResult) {
+        self.post_to_browser(DidFindInPage {
+            page_id: self.id(),
+            current_match_index: result.current_match_index,
+            total_match_count: result.total_match_count,
+        });
+    }
+
+    pub(super) fn request_geolocation_position(
+        &self,
+        request_id: u64,
+        document: &CppDocument,
+        scope: &RequestScope,
+        on_reply: impl FnOnce(Option<DidRequestGeolocationPositionResponse>) + 'static,
+    ) {
+        let request = DidRequestGeolocationPosition {
+            page_id: self.id(),
+            request_id,
+            document_id: document.cross_process_id(),
+        };
+        self.request_in_scope(request, Some(scope), on_reply);
+    }
+
+    pub(super) fn start_geolocation_position_watch(&self, request_id: u64, document: &CppDocument) {
+        self.post_to_browser(DidStartGeolocationPositionWatch {
+            page_id: self.id(),
+            request_id,
+            document_id: document.cross_process_id(),
+        });
+    }
+
+    pub(super) fn stop_geolocation_position_watch(&self, request_id: u64) {
+        let page_id = self.id();
+        self.post_to_browser(DidStopGeolocationPositionWatch { page_id, request_id });
+    }
 
     pub(crate) fn request_permission(
         &self,
         document: &CppDocument,
         name: PermissionName,
         device_is_named: DeviceIsNamed,
-        request: &EmbedderCell<PendingDecision>,
+        on_reply: impl FnOnce(PermissionState) + 'static,
     ) {
-        // SAFETY: See above. The document is live.
-        unsafe {
-            web_page_client_request_permission(
-                self.0.as_ptr(),
-                document.as_ptr(),
-                name,
-                device_is_named == DeviceIsNamed::Yes,
-                core::ptr::from_ref(request).cast_mut().cast(),
-                did_answer_permission_request,
-            );
-        }
+        let request = DidRequestPermission {
+            page_id: self.id(),
+            document_id: document.cross_process_id(),
+            name: name.as_str().into(),
+            names_device: device_is_named == DeviceIsNamed::Yes,
+        };
+        self.request_from_browser(request, |reply| {
+            on_reply(reply.map_or(PermissionState::Denied, |reply| reply.outcome));
+        });
     }
 
-    pub(super) fn request_spell_check(&self, text: &Utf16String, request: &CppCell) {
-        // SAFETY: See above.
-        unsafe {
-            web_page_client_request_spell_check(
-                self.0.as_ptr(),
-                text.raw_identity(),
-                request.as_ptr(),
-                text_services::did_check_spelling,
-            );
-        }
+    /// Asks the Browser to have the user select a display to capture for the document, of the kinds of surface given, of
+    /// which there is at least one, and says whether the page wants the cursor in the frames. A grant names the session
+    /// that the process may open streams of on its connection to its ScreenCaptureServer, and never the source.
+    pub(crate) fn request_display_capture(
+        &self,
+        document: &CppDocument,
+        options: SelectionOptions,
+        show_cursor: bool,
+        on_reply: impl FnOnce(DisplayCaptureOutcome) + 'static,
+    ) {
+        let request = DidRequestDisplayCapture {
+            page_id: self.id(),
+            document_id: document.cross_process_id(),
+            options,
+            show_cursor,
+        };
+        self.request_from_browser(request, |reply| {
+            let failed = DisplayCaptureOutcome::Denied(DisplayCaptureDenial::Failed);
+            on_reply(reply.map_or(failed, |reply| reply.outcome));
+        });
     }
 
-    pub(super) fn request_writing_suggestion(&self, text: &Utf16String, caret_offset: u32, request: &CppCell) {
-        // SAFETY: See above.
-        unsafe {
-            web_page_client_request_writing_suggestion(
-                self.0.as_ptr(),
-                text.raw_identity(),
-                caret_offset,
-                request.as_ptr(),
-                text_services::did_suggest_writing,
-            );
-        }
+    pub(super) fn request_spell_check(&self, text: &Utf16String, on_reply: impl FnOnce(Vec<SpellingError>) + 'static) {
+        let (page_id, text) = (self.id(), text.into());
+        self.request_from_browser(DidRequestSpellCheck { page_id, text }, |reply| {
+            on_reply(reply.map(|reply| reply.errors).unwrap_or_default());
+        });
     }
 
-    pub(super) fn request_text_replacement(&self, text: &Utf16String, request: &CppCell) {
-        // SAFETY: See above.
-        unsafe {
-            web_page_client_request_text_replacement(
-                self.0.as_ptr(),
-                text.raw_identity(),
-                request.as_ptr(),
-                text_services::did_find_text_replacement,
-            );
-        }
+    pub(super) fn request_writing_suggestion(
+        &self,
+        text: &Utf16String,
+        caret_offset: u32,
+        on_reply: impl FnOnce(Option<Suggestion>) + 'static,
+    ) {
+        let request = DidRequestWritingSuggestion {
+            page_id: self.id(),
+            text: text.into(),
+            caret_offset,
+        };
+        self.request_from_browser(request, |reply| on_reply(reply.and_then(|reply| reply.suggestion)));
     }
 
-    pub(super) fn request_translation(&self, runs: &[LentRun<'_>], unit: &CppCell) {
-        // SAFETY: See above.
-        unsafe {
-            web_page_client_request_translation(
-                self.0.as_ptr(),
-                Span::new(runs),
-                unit.as_ptr(),
-                translation::did_translate,
-            );
-        }
+    pub(super) fn request_text_replacement(
+        &self,
+        text: &Utf16String,
+        on_reply: impl FnOnce(Option<TextReplacement>) + 'static,
+    ) {
+        let (page_id, text) = (self.id(), text.into());
+        self.request_from_browser(DidRequestTextReplacement { page_id, text }, |reply| {
+            on_reply(reply.and_then(|reply| reply.replacement));
+        });
+    }
+
+    pub(super) fn request_translation(&self, unit: TranslationUnit, on_reply: impl FnOnce(Option<Vec<Run>>) + 'static) {
+        let page_id = self.id();
+        self.request_from_browser(DidRequestTranslation { page_id, unit }, |reply| {
+            on_reply(reply.and_then(|reply| reply.runs));
+        });
+    }
+
+    pub(crate) fn has_user_verifying_platform_authenticator(&self) -> bool {
+        let request = DidRequestIsUserVerifyingPlatformAuthenticatorAvailable { page_id: self.id() };
+        self.ask_browser(request).is_some_and(|response| response.is_available)
+    }
+
+    pub(crate) fn request_make_credential(
+        &self,
+        document_id: CrossProcessId,
+        request: MakeCredentialRequest,
+        scope: &RequestScope,
+        on_reply: impl FnOnce(Result<MakeCredentialResponse, AuthenticatorError>) + 'static,
+    ) {
+        let page_id = self.id();
+        let message = DidRequestMakeCredential {
+            page_id,
+            document_id,
+            request,
+        };
+        self.request_in_scope(message, Some(scope), |reply| {
+            on_reply(CeremonyResult::into_result(reply.map(|reply| reply.result)));
+        });
+    }
+
+    pub(crate) fn request_get_assertion(
+        &self,
+        document_id: CrossProcessId,
+        request: GetAssertionRequest,
+        scope: &RequestScope,
+        on_reply: impl FnOnce(Result<GetAssertionResponse, AuthenticatorError>) + 'static,
+    ) {
+        let page_id = self.id();
+        let message = DidRequestGetAssertion {
+            page_id,
+            document_id,
+            request,
+        };
+        self.request_in_scope(message, Some(scope), |reply| {
+            on_reply(CeremonyResult::into_result(reply.map(|reply| reply.result)));
+        });
+    }
+
+    pub(crate) fn request_pointer_lock(
+        &self,
+        document: &CppDocument,
+        has_transient_activation: bool,
+        on_reply: impl FnOnce(PointerLockResponse) + 'static,
+    ) {
+        let request = DidRequestPointerLock {
+            page_id: self.id(),
+            document_id: document.cross_process_id(),
+            has_transient_activation,
+        };
+        self.request_from_browser(request, |reply| {
+            on_reply(reply.map_or(PointerLockResponse::Denied, |reply| reply.response));
+        });
     }
 
     pub(super) fn request_page_translation_for_testing(&self, target_language: &Utf16String) {
-        // SAFETY: The page client is live, and the string is lent for the call.
-        unsafe {
-            web_page_client_request_page_translation_for_testing(self.0.as_ptr(), target_language.raw_identity());
-        }
+        self.post_to_browser(DidRequestPageTranslationForTesting {
+            page_id: self.id(),
+            target_language: target_language.to_utf8().into(),
+        });
     }
 
-    pub(super) fn request_spelling_menu_action_for_testing(&self, action: u8, guess_index: u32) {
-        // SAFETY: The page client is live.
-        unsafe { web_page_client_request_spelling_menu_action_for_testing(self.0.as_ptr(), action, guess_index) };
+    pub(super) fn request_spelling_menu_action_for_testing(&self, action: SpellingMenuItem, guess_index: u32) {
+        self.post_to_browser(DidRequestSpellingMenuActionForTesting {
+            page_id: self.id(),
+            action,
+            guess_index,
+        });
     }
 }

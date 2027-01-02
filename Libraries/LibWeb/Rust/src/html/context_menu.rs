@@ -9,32 +9,44 @@
 use core::ops::ControlFlow;
 use core::ptr::NonNull;
 
+use ak::{Utf16String, Utf16View};
+
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixelSize, CssPixels};
-use crate::dom::bindings::{OnMainThread, main_thread_and_node};
+use crate::dom::bindings::main_thread_and_node;
+use crate::dom::bindings::{OnMainThread, may_run_script_and_node};
 use crate::dom::box_description::dom_node_of_row;
 use crate::dom::cssom_view::{
     bounding_client_rect_of, document_element, forced_read, range_client_rects_contain_point,
 };
 use crate::dom::dispatch::fire_a_synthetic_pointer_event;
 use crate::dom::editability::is_editable_or_editing_host;
+use crate::dom::element::as_element;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::event_listeners::has_event_listener_of_type_in;
+use crate::dom::hooks;
 use crate::dom::language::parent_or_shadow_host_element;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::containing_shadow_root;
-use crate::dom::range::RangeCell;
+use crate::dom::range::{RangeCell, range_boundary_points};
 use crate::dom::visual_viewport::DocumentVisualViewport;
+use crate::editing::clipboard::serialize_as_plain_text_for_clipboard;
+use crate::editing::formatting::child_count;
 use crate::html::body::body_element;
 use crate::html::focus::focused_area;
 use crate::html::hover_link::enclosing_link_element;
 use crate::html::image::current_src;
 use crate::html::mouse_selection::{HitWalk, MouseSelection, MouseSelector};
+use crate::html::navigable_container::node_navigable;
+use crate::html::presentational_hints::attribute;
 use crate::html::text_control::is_text_control;
+use crate::html::text_directive::range_is_eligible_for_text_fragment_generation;
 use crate::layout::node_facts::kind_is_text;
 use crate::painting::paint_read::PaintRead as _;
 use crate::selection::core::get_selection;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// Where a context menu opens, if the mouse opened it.
 #[derive(Clone, Copy)]
@@ -62,8 +74,8 @@ pub fn context_menu_target(
     event_target: &NodeCell,
     position: Option<ContextMenuPosition>,
 ) -> Option<ContextMenuTarget> {
-    let (_, event_target) = main_thread_and_node(cx, event_target);
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (_, event_target) = may_run_script_and_node(cx, event_target);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
 
     let (target, mut node) = match position {
         // AD-HOC: Retarget the user-agent context menu now that layout has potentially changed.
@@ -130,13 +142,30 @@ pub fn context_menu_target(
     })
 }
 
-/// The range that is selected in `document`, if it is not collapsed, and `viewport_position` is in it where one is given.
-pub fn selected_range(
+/// A new range of what is selected in `document`, if that is not collapsed, `viewport_position` is in it where one is
+/// given, and a text fragment can be generated for it, which takes a document of a top-level traversable.
+pub fn range_for_text_fragment(
     cx: impl OnMainThread,
     document: &NodeCell,
     viewport_position: Option<CssPixelPoint>,
 ) -> Option<NonNull<RangeCell>> {
-    selected_range_at(cx, main_thread_and_node(cx, document).1, viewport_position)
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    node_navigable(document).filter(|navigable| navigable.is_top_level_traversable())?;
+    let range = selected_range_at(cx, document, viewport_position)?;
+    // SAFETY: The selection keeps its range alive, and nothing below runs script.
+    let range = unsafe { range.as_ref() };
+    if !range_is_eligible_for_text_fragment_generation(&mut main_thread, document, range) {
+        return None;
+    }
+    let ((start, start_offset), (end, end_offset)) = range_boundary_points(&main_thread, range);
+    let (start, end) = (NodeRef::from(start), NodeRef::from(end));
+    Some(hooks::create_range(
+        &mut main_thread,
+        start,
+        start_offset,
+        end,
+        end_offset,
+    ))
 }
 
 /// Whether something is selected in `document`, and `position` is in it where one is given.
@@ -145,7 +174,7 @@ pub fn has_selection(cx: impl OnMainThread, document: &NodeCell, position: Optio
 }
 
 fn has_selection_at(cx: impl OnMainThread, document: NodeRef, position: Option<ContextMenuPosition>) -> bool {
-    let mut main_thread = MainThread::of(cx);
+    let mut main_thread = MayRunScript::of(cx);
     if get_selection(document).is_none_or(|selection| selection.is_composed_collapsed(&main_thread)) {
         return false;
     }
@@ -199,7 +228,7 @@ fn has_own_context_menu(main_thread: &MainThread<'_>, node: NodeRef) -> bool {
 /// the user is pointing at. This looks through such layers for an image, but stops at one that hides what is below it,
 /// and at one whose page may be handling context menus itself.
 fn image_beneath_overlays(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     document: NodeRef,
     position: CssPixelPoint,
 ) -> Option<NodeRef> {
@@ -248,7 +277,7 @@ pub fn maybe_open_keyboard_context_menu(
     document: &NodeCell,
     modifiers: u32,
 ) -> Option<NonNull<NodeCell>> {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     let element = focused_area(document)
         .filter(|area| area.is_element())
         .or_else(|| body_element(document))
@@ -265,8 +294,8 @@ pub fn maybe_open_keyboard_context_menu(
 pub fn keyboard_context_menu_position(cx: impl OnMainThread, document: &NodeCell, element: &NodeCell) -> CssPixelPoint {
     let mut visual_viewport = DocumentVisualViewport::of(cx, document);
     let position = visual_viewport.offset();
-    let (_, element) = main_thread_and_node(cx, element);
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (_, element) = may_run_script_and_node(cx, element);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     if focused_area(document) != Some(element) {
         return position;
     }
@@ -280,4 +309,40 @@ pub fn keyboard_context_menu_position(cx: impl OnMainThread, document: &NodeCell
         return position;
     }
     CssPixelPoint::new(visible_rect.left(), visible_rect.bottom())
+}
+
+/// The label that menus.onShown and menus.onClicked report for `link`, whose URL serializes to `url`, as the raw word
+/// of a string that the caller takes. It is the text that copying the contents of the link gives, including the
+/// alternative text of an image inside the link. The layout must be up to date.
+///
+/// # Safety
+///
+/// `url` must be the raw word of a string that the caller holds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_link_text_for_context_menu(link: EntryNode<'_>, url: usize) -> usize {
+    // Never send more than a menu event can carry.
+    const MAX_LINK_TEXT_LENGTH: usize = 64 * 1024;
+
+    let (mut main_thread, link) = link.enter();
+    let end_of_link = (link, child_count(link));
+    let text = serialize_as_plain_text_for_clipboard(&mut main_thread, (link, 0), end_of_link);
+    let attribute_value = |name| {
+        let value = attribute(as_element(&main_thread, link), name);
+        value.map_or_else(String::new, |value| Utf16View::from(value.units()).to_utf8())
+    };
+    let label = [
+        Utf16View::Utf16(&text).to_utf8(),
+        attribute_value(ak::fly_string_raw!("title")),
+        attribute_value(ak::fly_string_raw!("alt")),
+    ]
+    .iter()
+    .map(|text| text.trim().to_owned())
+    .find(|text| !text.is_empty())
+    .unwrap_or_else(|| {
+        // SAFETY: Guaranteed by the caller.
+        let url = unsafe { Utf16String::from_raw_borrowed(url) };
+        Utf16View::from(url.as_units()).to_utf8()
+    });
+    let label: String = label.chars().take(MAX_LINK_TEXT_LENGTH).collect();
+    Utf16String::from_utf8(&label).into_raw()
 }

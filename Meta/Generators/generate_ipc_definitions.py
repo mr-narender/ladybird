@@ -147,11 +147,14 @@ class Endpoint:
     def validate(self) -> None:
         if self.route is None:
             return
-        if self.names_rust_for_some_message():
-            raise RuntimeError(f"{self.name} is routed, so its messages cannot be [RustReceiver] or [RustSender]")
         for message in self.messages:
             if not self.routes(message):
                 continue
+            # NB: The C++ stub verifies the claim that the route argument makes, and answers nothing where it is false.
+            if message.is_received_in_rust() and message.is_synchronous:
+                raise RuntimeError(
+                    f"{self.name}::{message.name} is synchronous and routed, so it cannot be [RustReceiver]"
+                )
             # A routed message whose object is gone is dropped, and a synchronous sender waits for an answer. An
             # empty one acknowledges; one carrying values would be invented, and the zero of a type is an answer.
             if message.is_synchronous and message.outputs and not message.is_answered_later:
@@ -1119,9 +1122,11 @@ def write_stub_class(out: TextIO, implementation: TextIO, endpoint: Endpoint) ->
     # anything of it is decided by the types themselves.
     argument_types: List[str] = []
     for message in endpoint.messages:
+        # NB: This stub decodes the route argument, which comes first, of a message Rust receives as well.
+        decoded_inputs = message.inputs
         if message.is_received_in_rust():
-            continue
-        for parameter in message.inputs:
+            decoded_inputs = message.inputs[:1] if endpoint.routes(message) else []
+        for parameter in decoded_inputs:
             if parameter.type not in argument_types:
                 argument_types.append(parameter.type)
 
@@ -1129,13 +1134,14 @@ def write_stub_class(out: TextIO, implementation: TextIO, endpoint: Endpoint) ->
     if argument_types:
         bases += f"\n    , public IPC::SenderClaimReceivers<{', '.join(argument_types)}>"
 
-    # A claim is verified on the decoded arguments, which this stub never has for a message Rust receives. A message only
-    # Rust sends and receives has no C++ sender to make a claim, and may carry types C++ does not know.
+    # A claim is verified on the decoded arguments, which this stub has none of but the route argument for a message Rust
+    # receives. A message only Rust sends and receives has no C++ sender to make a claim, and may carry types C++ does
+    # not know.
     types_received_in_rust: List[str] = []
     for message in endpoint.messages:
         if not message.is_received_in_rust() or not message.has_cpp_class():
             continue
-        for parameter in message.inputs:
+        for parameter in message.inputs[1:] if endpoint.routes(message) else message.inputs:
             if parameter.type not in types_received_in_rust:
                 types_received_in_rust.append(parameter.type)
     for type in types_received_in_rust:
@@ -1164,7 +1170,8 @@ public:
         body.write(f"\n        case (int)Messages::{endpoint.name}::MessageID::{pascal_name}:\n")
 
         if message.is_received_in_rust():
-            body.write("            return handle_raw(static_cast<IPC::RawMessage&>(*message));")
+            handler = "handle_routed_raw" if endpoint.routes(message) else "handle_raw"
+            body.write(f"            return {handler}(static_cast<IPC::RawMessage&>(*message));")
         elif message.inputs or message.is_answered_later:
             body.write(f"            return handle_{message.name}(*message);")
         else:
@@ -1252,8 +1259,28 @@ public:
         params = cpp_stub_parameters(message, message.inputs)
         out.write(f"    virtual {return_type} {message.name}({params}) = 0;\n")
 
-    if endpoint.has_messages_received_in_rust():
+    received_in_rust = [message for message in endpoint.messages if message.is_received_in_rust()]
+    if any(not endpoint.routes(message) for message in received_in_rust):
         out.write("    virtual ErrorOr<OwnPtr<IPC::MessageBuffer>> handle_raw(IPC::RawMessage&) = 0;\n")
+    route = endpoint.route
+    if route is not None and any(endpoint.routes(message) for message in received_in_rust):
+        write_method(
+            out,
+            implementation,
+            f"{endpoint.name}Stub",
+            "ErrorOr<OwnPtr<IPC::MessageBuffer>> handle_routed_raw(IPC::RawMessage& message)",
+            f"""
+        auto {route.name} = message.decode_first_argument<{route.type}>();
+        if ({route.name}.is_error() || !IPC::verify_message_argument(*this, {route.name}.value())) {{
+            did_misbehave(message.message_name(), "argument '{route.name}' is not a valid claim for this sender"sv);
+            return nullptr;
+        }}
+        return handle_raw({route.name}.value(), message);
+""",
+        )
+        out.write(
+            f"    virtual ErrorOr<OwnPtr<IPC::MessageBuffer>> handle_raw({route.type} {route.name}, IPC::RawMessage&) = 0;\n"
+        )
 
     out.write("};\n")
 
@@ -1271,7 +1298,7 @@ public:
 """)
 
     for message in endpoint.messages:
-        if not endpoint.routes(message):
+        if not endpoint.routes(message) or message.is_received_in_rust():
             continue
         return_type = cpp_stub_return_type(endpoint, message)
         params = cpp_stub_parameters(message, message.inputs[1:])
@@ -1288,15 +1315,15 @@ def write_routing_stub_class(out: TextIO, implementation: TextIO, endpoint: Endp
 
     out.write(f"""
 // A receiver that hands each message about a {endpoint.route_scope()} to that {endpoint.route_scope()}'s stub, and drops
-// it when there is none. It still answers the unrouted messages itself, and may take a routed one back by
-// overriding it.
+// it when there is none. It still answers the unrouted messages and those that Rust receives itself, and may take a
+// routed one back by overriding it.
 {class_declaration(endpoint, f"{endpoint.name}{scope}RoutingStub")} : public {endpoint.name}Stub {{
 public:
     virtual {endpoint.name}{scope}Stub* {stub_accessor}({route.type} const&) = 0;
 """)
 
     for message in endpoint.messages:
-        if not endpoint.routes(message):
+        if not endpoint.routes(message) or message.is_received_in_rust():
             continue
         params = cpp_stub_parameters(message, message.inputs)
         arg_parts = [p.name if is_primitive_or_simple_type(p.type) else f"move({p.name})" for p in message.inputs[1:]]
@@ -1407,7 +1434,7 @@ public:
 """)
 
     for message in endpoint.messages:
-        if not endpoint.binds(message):
+        if message.is_sent_from_rust() or not endpoint.binds(message):
             continue
         write_bound_proxy_method(out, implementation, endpoint, message, message.is_synchronous, is_try=False)
         if message.is_synchronous:
@@ -1817,6 +1844,7 @@ RUST_BUILTIN_TYPES = {
     "double": "f64",
     "String": "::libipc_rust::wire::Utf8String",
     "ByteString": "::libipc_rust::wire::ByteString",
+    "Utf16FlyString": "::libipc_rust::wire::Utf16String",
     "Utf16String": "::libipc_rust::wire::Utf16String",
     "ByteBuffer": "::std::vec::Vec<u8>",
     "Empty": "()",

@@ -19,6 +19,7 @@ use core::ptr::NonNull;
 
 use ak::Utf16StringUnits;
 use libgc_api::Trace;
+use libsnapshot_rust::{SnapshotInParts, Writer};
 
 use crate::dom::element_core::ELEMENT_EXTRA_HAS_SVG_REFLECTED_OBJECTS;
 use crate::dom::node_ref::NodeRef;
@@ -43,6 +44,16 @@ pub(crate) enum ReflectedObjectKey {
     Svg { attribute: &'static str, slot: u8 },
     /// An object that the node makes the first time it is asked for and keeps from then on.
     Kept(KeptObject),
+}
+
+impl ReflectedObjectKey {
+    /// Whether an attribute makes the object again, which has no state but the node that it is of.
+    fn is_of_attribute_that_only_shows_node(self) -> bool {
+        matches!(
+            self,
+            Self::TokenList(_) | Self::Kept(KeptObject::Dataset | KeptObject::Implementation)
+        )
+    }
 }
 
 /// An object that a node makes the first time it is asked for and keeps from then on, such as the one that a
@@ -80,6 +91,7 @@ pub enum KeptObject {
 }
 
 /// An object that a reflecting IDL attribute of an element returned, and the key it is kept under.
+/// Only a ScriptHook can run script, or update style or layout.
 struct ReflectedObject {
     key: ReflectedObjectKey,
     synchronize: Option<SynchronizeSteps>,
@@ -94,11 +106,34 @@ struct ReflectedObject {
 #[derive(Default)]
 pub(crate) struct ReflectedObjectsField(OnceCell<Box<UnsafeCell<Vec<ReflectedObject>>>>);
 
+impl SnapshotInParts for ReflectedObjectsField {
+    fn refuse_what_files_lack(&self, writer: &mut Writer<'_>) {
+        for object in self.objects().unwrap_or_default() {
+            match object.key {
+                // NB: The navigation to the page makes the History again, a loaded document has no use for the others,
+                //     and the bindings refuse what is left in them.
+                ReflectedObjectKey::Kept(
+                    KeptObject::History | KeptObject::MapOfPreloadedResources | KeptObject::SharedResponses,
+                ) => {}
+                key if key.is_of_attribute_that_only_shows_node() => {}
+                _ => writer.refuse("an object that a node keeps"),
+            }
+        }
+    }
+}
+
 impl ReflectedObjectsField {
     /// The objects. Only add() adds to them, which holds no reference to them while it adds one.
     fn objects(&self) -> Option<&[ReflectedObject]> {
         // SAFETY: Nothing changes the objects while a reference to them lives, see add().
         self.0.get().map(|objects| unsafe { (*objects.get()).as_slice() })
+    }
+
+    /// The objects that saved pages have by the attribute that returns them.
+    pub(crate) fn objects_of_attributes(&self) -> impl Iterator<Item = NonNull<c_void>> {
+        let objects = self.objects().unwrap_or_default().iter();
+        let objects = objects.filter(|object| object.key.is_of_attribute_that_only_shows_node());
+        objects.filter_map(|object| object.object.get())
     }
 
     /// The object kept under `key`, if any.

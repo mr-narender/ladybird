@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::gc::class::{Finalize, GcCell, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
@@ -27,8 +28,9 @@ use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::generator_object::IterationResult as HelperIterationResult;
 use crate::runtime::iterator::{
-    IterationResult, IteratorRecord, PrimitiveHandling, get_iterator_direct, get_iterator_flattenable, iterator_close,
-    iterator_step, iterator_step_value, setter_that_ignores_prototype_properties, try_or_close_iterator,
+    IteratorRecord, IteratorRecordImpl, PrimitiveHandling, get_iterator_direct, get_iterator_flattenable,
+    iterator_close, iterator_step, iterator_step_value, setter_that_ignores_prototype_properties,
+    try_or_close_iterator,
 };
 use crate::runtime::iterator_helper::{IteratorHelper, IteratorHelperClosure};
 use crate::runtime::native_function::raw_native;
@@ -38,12 +40,14 @@ use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::this_object;
 use crate::runtime::realm::Realm;
 use crate::runtime::regexp_constructor::is_raw_native_function_running;
-use crate::runtime::static_properties::{accessor, method, static_property_table};
+use crate::runtime::static_properties::{accessor, javascript_method, method, static_property_table};
 use crate::runtime::value::same_value_zero;
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 use crate::utf16::{Utf16StringBuilder, Utf16View};
 
 define_prototype!(IteratorPrototype);
+
+const JAVASCRIPT_FUNCTIONS: &str = include_str!("../../../Runtime/JavaScriptImplementations/IteratorPrototype.js");
 
 fn current_realm(vm: &Vm) -> Gc<Realm> {
     vm.current_realm()
@@ -64,15 +68,27 @@ fn return_undefined() -> HelperIterationResult {
 /// it returns its `this` value.
 pub(crate) static SYMBOL_ITERATOR_FUNCTION: RawNativeFunctionPointer = raw_native!(IteratorPrototype::symbol_iterator);
 
+/// Steps 1 to 5 of the iterator methods taking a callback. Check the callback
+/// before reading next, closing the iterator if the callback is invalid.
+fn iterator_with_callback(vm: &Vm, name: &str) -> ThrowCompletionOr<(IteratorRecordImpl, Gc<FunctionObject>)> {
+    let object = this_object(vm)?;
+    let callback = vm.argument(0);
+    if !callback.is_function() {
+        let iterated = IteratorRecordImpl::new(object, Value::UNDEFINED, false);
+        let error = vm.throw_completion::<Value>(ErrorKind::TypeError, ErrorType::NotAFunction, &[&name]);
+        return Err(iterator_close(vm, &iterated, Completion::from(error)).release_error());
+    }
+    Ok((get_iterator_direct(vm, object)?, callback.as_function()))
+}
+
 /// Steps 3 to 9 of Iterator.prototype.drop ( limit ) and Iterator.prototype.take ( limit ), which return intLimit.
 fn iterator_limit(vm: &Vm, object: Gc<Object>, limit: Value) -> ThrowCompletionOr<f64> {
     // 3. Let iterated be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: undefined, [[Done]]: false }.
-    // OPTIMIZATION: Only the steps that close the iterator make the record.
-    let iterated = || IteratorRecord::create(vm, Some(object), Value::UNDEFINED, false);
+    let iterated = IteratorRecordImpl::new(object, Value::UNDEFINED, false);
 
     // 4. Let numberLimit be Completion(ToNumber(limit)).
     // 5. IfAbruptCloseIterator(numberLimit, iterated).
-    let number_limit = try_or_close_iterator!(vm, &iterated(), limit.to_number(vm));
+    let number_limit = try_or_close_iterator!(vm, &iterated, limit.to_number(vm));
 
     // 6. If numberLimit is NaN, then
     if number_limit.is_nan() {
@@ -80,7 +96,7 @@ fn iterator_limit(vm: &Vm, object: Gc<Object>, limit: Value) -> ThrowCompletionO
         let error = vm.throw_completion::<Value>(ErrorKind::RangeError, ErrorType::NumberIsNaN, &[&"limit"]);
 
         // b. Return ? IteratorClose(iterated, error).
-        return Err(iterator_close(vm, &iterated(), Completion::from(error)).release_error());
+        return Err(iterator_close(vm, &iterated, Completion::from(error)).release_error());
     }
 
     // 7. If numberLimit is finite and numberLimit > 𝔽(2**53 - 1), then
@@ -93,7 +109,7 @@ fn iterator_limit(vm: &Vm, object: Gc<Object>, limit: Value) -> ThrowCompletionO
         );
 
         // b. Return ? IteratorClose(iterated, error).
-        return Err(iterator_close(vm, &iterated(), Completion::from(error)).release_error());
+        return Err(iterator_close(vm, &iterated, Completion::from(error)).release_error());
     }
 
     // 8. Let intLimit be ! ToIntegerOrInfinity(numberLimit).
@@ -105,7 +121,7 @@ fn iterator_limit(vm: &Vm, object: Gc<Object>, limit: Value) -> ThrowCompletionO
         let error = vm.throw_completion::<Value>(ErrorKind::RangeError, ErrorType::NumberIsNegative, &[&"limit"]);
 
         // b. Return ? IteratorClose(iterated, error).
-        return Err(iterator_close(vm, &iterated(), Completion::from(error)).release_error());
+        return Err(iterator_close(vm, &iterated, Completion::from(error)).release_error());
     }
 
     Ok(integer_limit)
@@ -125,16 +141,16 @@ impl IteratorPrototype {
                 method("@@iterator", SYMBOL_ITERATOR_FUNCTION, 0),
                 method("chunks", raw_native!(IteratorPrototype::chunks), 1),
                 method("drop", raw_native!(IteratorPrototype::drop), 1),
-                method("every", raw_native!(IteratorPrototype::every), 1),
+                javascript_method("every", JAVASCRIPT_FUNCTIONS, 1),
                 method("filter", raw_native!(IteratorPrototype::filter), 1),
-                method("find", raw_native!(IteratorPrototype::find), 1),
+                javascript_method("find", JAVASCRIPT_FUNCTIONS, 1),
                 method("flatMap", raw_native!(IteratorPrototype::flat_map), 1),
-                method("forEach", raw_native!(IteratorPrototype::for_each), 1),
+                javascript_method("forEach", JAVASCRIPT_FUNCTIONS, 1),
                 method("includes", raw_native!(IteratorPrototype::includes), 1),
                 method("join", raw_native!(IteratorPrototype::join), 1),
                 method("map", raw_native!(IteratorPrototype::map), 1),
-                method("reduce", raw_native!(IteratorPrototype::reduce), 1),
-                method("some", raw_native!(IteratorPrototype::some), 1),
+                javascript_method("reduce", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("some", JAVASCRIPT_FUNCTIONS, 1),
                 method("take", raw_native!(IteratorPrototype::take), 1),
                 method("toArray", raw_native!(IteratorPrototype::to_array), 0),
                 method("windows", raw_native!(IteratorPrototype::windows), 1),
@@ -165,7 +181,7 @@ impl IteratorPrototype {
         let object = this_object(vm)?;
 
         // 3. Let iterated be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: undefined, [[Done]]: false }.
-        let mut iterated = IteratorRecord::create(vm, Some(object), Value::UNDEFINED, false);
+        let mut iterated = IteratorRecordImpl::new(object, Value::UNDEFINED, false);
 
         // 4. If chunkSize is not an integral Number, then
         if !chunk_size.is_integral_number() {
@@ -268,96 +284,15 @@ impl IteratorPrototype {
         Ok(Value::from_object(result))
     }
 
-    // 27.1.3.3.4 Iterator.prototype.every ( predicate ), https://tc39.es/ecma262/#sec-iterator.prototype.every
-    fn every(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let predicate = vm.argument(0);
-
-        // 1. Let obj be the this value.
-        // 2. If obj is not an Object, throw a TypeError exception.
-        let object = this_object(vm)?;
-
-        // 3. Let iterated be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: undefined, [[Done]]: false }.
-        let mut iterated = IteratorRecord::create(vm, Some(object), Value::UNDEFINED, false);
-
-        // 4. If IsCallable(predicate) is false, then
-        if !predicate.is_function() {
-            // a. Let error be ThrowCompletion(a newly created TypeError object).
-            let error = vm.throw_completion::<Value>(ErrorKind::TypeError, ErrorType::NotAFunction, &[&"predicate"]);
-
-            // b. Return ? IteratorClose(iterated, error).
-            return iterator_close(vm, &iterated, Completion::from(error)).into_throw_completion_or();
-        }
-
-        // 5. Set iterated to ? GetIteratorDirect(obj).
-        iterated = get_iterator_direct(vm, object)?;
-
-        // 6. Let counter be +0𝔽.
-        // 7. Repeat,
-        let mut counter: f64 = 0.0;
-        loop {
-            // a. Let value be ? IteratorStepValue(iterated).
-            let value = iterator_step_value(vm, &iterated)?;
-
-            // b. If value is DONE, return true.
-            let Some(value) = value else {
-                return Ok(Value::TRUE);
-            };
-
-            // c. Let result be Completion(Call(predicate, undefined, « value, counter »)).
-            // d. IfAbruptCloseIterator(result, iterated).
-            let result = try_or_close_iterator!(
-                vm,
-                &iterated,
-                call_function_object(
-                    vm,
-                    predicate.as_function(),
-                    Value::UNDEFINED,
-                    &[value, Value::from_f64(counter)]
-                )
-            );
-
-            // e. If ToBoolean(result) is false, return ? IteratorClose(iterated, NormalCompletion(false)).
-            if !result.to_boolean() {
-                return iterator_close(vm, &iterated, Completion::normal(Value::FALSE)).into_throw_completion_or();
-            }
-
-            // f. NOTE: The following step will not change counter once it reaches 2**53𝔽.
-            // g. Set counter to counter + 1𝔽.
-            counter += 1.0;
-        }
-    }
-
     // 27.1.3.3.5 Iterator.prototype.filter ( predicate ), https://tc39.es/ecma262/#sec-iterator.prototype.filter
     fn filter(vm: &Vm) -> ThrowCompletionOr<Value> {
         let realm = current_realm(vm);
 
-        let predicate = vm.argument(0);
-
-        // 1. Let obj be the this value.
-        // 2. If obj is not an Object, throw a TypeError exception.
-        let object = this_object(vm)?;
-
-        // 3. Let iterated be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: undefined, [[Done]]: false }.
-        let mut iterated = IteratorRecord::create(vm, Some(object), Value::UNDEFINED, false);
-
-        // 4. If IsCallable(predicate) is false, then
-        if !predicate.is_function() {
-            // a. Let error be ThrowCompletion(a newly created TypeError object).
-            let error = vm.throw_completion::<Value>(ErrorKind::TypeError, ErrorType::NotAFunction, &[&"predicate"]);
-
-            // b. Return ? IteratorClose(iterated, error).
-            return iterator_close(vm, &iterated, Completion::from(error)).into_throw_completion_or();
-        }
-
-        // 5. Set iterated to ? GetIteratorDirect(obj).
-        iterated = get_iterator_direct(vm, object)?;
+        let (iterated, predicate) = iterator_with_callback(vm, "predicate")?;
 
         // 6. Let closure be a new Abstract Closure with no parameters that captures iterated and predicate and performs the
         //    following steps when called:
-        let closure = IteratorHelperClosure::Filter {
-            iterated,
-            predicate: predicate.as_function(),
-        };
+        let closure = IteratorHelperClosure::Filter { iterated, predicate };
 
         // 7. Let result be CreateIteratorFromClosure(closure, "Iterator Helper", %IteratorHelperPrototype%, « [[UnderlyingIterators]] »).
         // 8. Set result.[[UnderlyingIterators]] to « iterated ».
@@ -367,89 +302,11 @@ impl IteratorPrototype {
         Ok(Value::from_object(result))
     }
 
-    // 27.1.3.3.6 Iterator.prototype.find ( predicate ), https://tc39.es/ecma262/#sec-iterator.prototype.find
-    fn find(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let predicate = vm.argument(0);
-
-        // 1. Let obj be the this value.
-        // 2. If obj is not an Object, throw a TypeError exception.
-        let object = this_object(vm)?;
-
-        // 3. Let iterated be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: undefined, [[Done]]: false }.
-        let mut iterated = IteratorRecord::create(vm, Some(object), Value::UNDEFINED, false);
-
-        // 4. If IsCallable(predicate) is false, then
-        if !predicate.is_function() {
-            // a. Let error be ThrowCompletion(a newly created TypeError object).
-            let error = vm.throw_completion::<Value>(ErrorKind::TypeError, ErrorType::NotAFunction, &[&"predicate"]);
-
-            // b. Return ? IteratorClose(iterated, error).
-            return iterator_close(vm, &iterated, Completion::from(error)).into_throw_completion_or();
-        }
-
-        // 5. Set iterated to ? GetIteratorDirect(obj).
-        iterated = get_iterator_direct(vm, object)?;
-
-        // 6. Let counter be +0𝔽.
-        // 7. Repeat,
-        let mut counter: f64 = 0.0;
-        loop {
-            // a. Let value be ? IteratorStepValue(iterated).
-            let value = iterator_step_value(vm, &iterated)?;
-
-            // b. If value is DONE, return undefined.
-            let Some(value) = value else {
-                return Ok(Value::UNDEFINED);
-            };
-
-            // c. Let result be Completion(Call(predicate, undefined, « value, counter »)).
-            // d. IfAbruptCloseIterator(result, iterated).
-            let result = try_or_close_iterator!(
-                vm,
-                &iterated,
-                call_function_object(
-                    vm,
-                    predicate.as_function(),
-                    Value::UNDEFINED,
-                    &[value, Value::from_f64(counter)]
-                )
-            );
-
-            // e. If ToBoolean(result) is true, return ? IteratorClose(iterated, NormalCompletion(value)).
-            if result.to_boolean() {
-                return iterator_close(vm, &iterated, Completion::normal(value)).into_throw_completion_or();
-            }
-
-            // f. NOTE: The following step will not change counter once it reaches 2**53𝔽.
-            // g. Set counter to counter + 1𝔽.
-            counter += 1.0;
-        }
-    }
-
     // 27.1.3.3.7 Iterator.prototype.flatMap ( mapper ), https://tc39.es/ecma262/#sec-iterator.prototype.flatmap
     fn flat_map(vm: &Vm) -> ThrowCompletionOr<Value> {
         let realm = current_realm(vm);
 
-        let mapper = vm.argument(0);
-
-        // 1. Let obj be the this value.
-        // 2. If obj is not an Object, throw a TypeError exception.
-        let object = this_object(vm)?;
-
-        // 3. Let iterated be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: undefined, [[Done]]: false }.
-        let mut iterated = IteratorRecord::create(vm, Some(object), Value::UNDEFINED, false);
-
-        // 4. If IsCallable(mapper) is false, then
-        if !mapper.is_function() {
-            // a. Let error be ThrowCompletion(a newly created TypeError object).
-            let error = vm.throw_completion::<Value>(ErrorKind::TypeError, ErrorType::NotAFunction, &[&"mapper"]);
-
-            // b. Return ? IteratorClose(iterated, error).
-            return iterator_close(vm, &iterated, Completion::from(error)).into_throw_completion_or();
-        }
-
-        // 5. Set iterated to ? GetIteratorDirect(obj).
-        iterated = get_iterator_direct(vm, object)?;
+        let (iterated, mapper) = iterator_with_callback(vm, "mapper")?;
 
         let flat_map_iterator = FlatMapIterator::create(vm);
 
@@ -458,7 +315,7 @@ impl IteratorPrototype {
         let closure = IteratorHelperClosure::FlatMap {
             iterated,
             flat_map_iterator,
-            mapper: mapper.as_function(),
+            mapper,
         };
 
         // 7. Let result be CreateIteratorFromClosure(closure, "Iterator Helper", %IteratorHelperPrototype%, « [[UnderlyingIterators]] »).
@@ -467,60 +324,6 @@ impl IteratorPrototype {
 
         // 9. Return result.
         Ok(Value::from_object(result))
-    }
-
-    // 27.1.3.3.8 Iterator.prototype.forEach ( procedure ), https://tc39.es/ecma262/#sec-iterator.prototype.foreach
-    fn for_each(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let procedure = vm.argument(0);
-
-        // 1. Let obj be the this value.
-        // 2. If obj is not an Object, throw a TypeError exception.
-        let object = this_object(vm)?;
-
-        // 3. Let iterated be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: undefined, [[Done]]: false }.
-        let mut iterated = IteratorRecord::create(vm, Some(object), Value::UNDEFINED, false);
-
-        // 4. If IsCallable(procedure) is false, then
-        if !procedure.is_function() {
-            // a. Let error be ThrowCompletion(a newly created TypeError object).
-            let error = vm.throw_completion::<Value>(ErrorKind::TypeError, ErrorType::NotAFunction, &[&"procedure"]);
-
-            // b. Return ? IteratorClose(iterated, error).
-            return iterator_close(vm, &iterated, Completion::from(error)).into_throw_completion_or();
-        }
-
-        // 5. Set iterated to ? GetIteratorDirect(obj).
-        iterated = get_iterator_direct(vm, object)?;
-
-        // 6. Let counter be +0𝔽.
-        // 7. Repeat,
-        let mut counter: f64 = 0.0;
-        loop {
-            // a. Let value be ? IteratorStepValue(iterated).
-            let value = iterator_step_value(vm, &iterated)?;
-
-            // b. If value is DONE, return undefined.
-            let Some(value) = value else {
-                return Ok(Value::UNDEFINED);
-            };
-
-            // c. Let result be Completion(Call(procedure, undefined, « value, counter »)).
-            // d. IfAbruptCloseIterator(result, iterated).
-            try_or_close_iterator!(
-                vm,
-                &iterated,
-                call_function_object(
-                    vm,
-                    procedure.as_function(),
-                    Value::UNDEFINED,
-                    &[value, Value::from_f64(counter)]
-                )
-            );
-
-            // e. NOTE: The following step will not change counter once it reaches 2**53𝔽.
-            // f. Set counter to counter + 1𝔽.
-            counter += 1.0;
-        }
     }
 
     // 27.1.3.3.9 Iterator.prototype.includes ( searchElement [ , skippedElements ] ), https://tc39.es/ecma262/#sec-iterator.prototype.includes
@@ -533,7 +336,7 @@ impl IteratorPrototype {
         let object = this_object(vm)?;
 
         // 3. Let iterated be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: undefined, [[Done]]: false }.
-        let mut iterated = IteratorRecord::create(vm, Some(object), Value::UNDEFINED, false);
+        let mut iterated = IteratorRecordImpl::new(object, Value::UNDEFINED, false);
 
         // 4. If skippedElements is undefined, then
         let to_skip = if skipped_elements.is_undefined() {
@@ -625,7 +428,7 @@ impl IteratorPrototype {
         let object = this_object(vm)?;
 
         // 3. Let iterated be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: undefined, [[Done]]: false }.
-        let mut iterated = IteratorRecord::create(vm, Some(object), Value::UNDEFINED, false);
+        let mut iterated = IteratorRecordImpl::new(object, Value::UNDEFINED, false);
 
         // 4. If separator is undefined, then
         let separator_string = if separator.is_undefined() {
@@ -685,33 +488,11 @@ impl IteratorPrototype {
     fn map(vm: &Vm) -> ThrowCompletionOr<Value> {
         let realm = current_realm(vm);
 
-        let mapper = vm.argument(0);
-
-        // 1. Let obj be the this value.
-        // 2. If obj is not an Object, throw a TypeError exception.
-        let object = this_object(vm)?;
-
-        // 3. Let iterated be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: undefined, [[Done]]: false }.
-        let mut iterated = IteratorRecord::create(vm, Some(object), Value::UNDEFINED, false);
-
-        // 4. If IsCallable(mapper) is false, then
-        if !mapper.is_function() {
-            // a. Let error be ThrowCompletion(a newly created TypeError object).
-            let error = vm.throw_completion::<Value>(ErrorKind::TypeError, ErrorType::NotAFunction, &[&"mapper"]);
-
-            // b. Return ? IteratorClose(iterated, error).
-            return iterator_close(vm, &iterated, Completion::from(error)).into_throw_completion_or();
-        }
-
-        // 5. Set iterated to ? GetIteratorDirect(obj).
-        iterated = get_iterator_direct(vm, object)?;
+        let (iterated, mapper) = iterator_with_callback(vm, "mapper")?;
 
         // 6. Let closure be a new Abstract Closure with no parameters that captures iterated and mapper and performs the
         //    following steps when called:
-        let closure = IteratorHelperClosure::Map {
-            iterated,
-            mapper: mapper.as_function(),
-        };
+        let closure = IteratorHelperClosure::Map { iterated, mapper };
 
         // 7. Let result be CreateIteratorFromClosure(closure, "Iterator Helper", %IteratorHelperPrototype%, « [[UnderlyingIterators]] »).
         // 8. Set result.[[UnderlyingIterators]] to « iterated ».
@@ -719,146 +500,6 @@ impl IteratorPrototype {
 
         // 9. Return result.
         Ok(Value::from_object(result))
-    }
-
-    // 27.1.3.3.12 Iterator.prototype.reduce ( reducer [ , initialValue ] ), https://tc39.es/ecma262/#sec-iterator.prototype.reduce
-    fn reduce(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let reducer = vm.argument(0);
-
-        // 1. Let obj be the this value.
-        // 2. If obj is not an Object, throw a TypeError exception.
-        let object = this_object(vm)?;
-
-        // 3. Let iterated be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: undefined, [[Done]]: false }.
-        let mut iterated = IteratorRecord::create(vm, Some(object), Value::UNDEFINED, false);
-
-        // 4. If IsCallable(reducer) is false, then
-        if !reducer.is_function() {
-            // a. Let error be ThrowCompletion(a newly created TypeError object).
-            let error = vm.throw_completion::<Value>(ErrorKind::TypeError, ErrorType::NotAFunction, &[&"reducer"]);
-
-            // b. Return ? IteratorClose(iterated, error).
-            return iterator_close(vm, &iterated, Completion::from(error)).into_throw_completion_or();
-        }
-
-        // 5. Set iterated to ? GetIteratorDirect(obj).
-        iterated = get_iterator_direct(vm, object)?;
-
-        let mut accumulator;
-        let mut counter: f64;
-
-        // 6. If initialValue is not present, then
-        if vm.argument_count() < 2 {
-            // a. Let accumulator be ? IteratorStepValue(iterated).
-            let maybe_accumulator = iterator_step_value(vm, &iterated)?;
-
-            // b. If accumulator is DONE, throw a TypeError exception.
-            let Some(first_value) = maybe_accumulator else {
-                return vm.throw_completion(ErrorKind::TypeError, ErrorType::ReduceNoInitial, &[]);
-            };
-            accumulator = first_value;
-
-            // c. Let counter be 1𝔽.
-            counter = 1.0;
-        }
-        // 7. Else,
-        else {
-            // a. Let accumulator be initialValue.
-            accumulator = vm.argument(1);
-
-            // b. Let counter be +0𝔽.
-            counter = 0.0;
-        }
-
-        // 8. Repeat,
-        loop {
-            // a. Let value be ? IteratorStepValue(iterated).
-            let value = iterator_step_value(vm, &iterated)?;
-
-            // b. If value is DONE, return accumulator.
-            let Some(value) = value else {
-                return Ok(accumulator);
-            };
-
-            // c. Let result be Completion(Call(reducer, undefined, « accumulator, value, counter »)).
-            // d. IfAbruptCloseIterator(result, iterated).
-            let result = try_or_close_iterator!(
-                vm,
-                &iterated,
-                call_function_object(
-                    vm,
-                    reducer.as_function(),
-                    Value::UNDEFINED,
-                    &[accumulator, value, Value::from_f64(counter)]
-                )
-            );
-
-            // e. Set accumulator to result.
-            accumulator = result;
-
-            // f. NOTE: The following step will not change counter once it reaches 2**53𝔽.
-            // g. Set counter to counter + 1𝔽.
-            counter += 1.0;
-        }
-    }
-
-    // 27.1.3.3.13 Iterator.prototype.some ( predicate ), https://tc39.es/ecma262/#sec-iterator.prototype.some
-    fn some(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let predicate = vm.argument(0);
-
-        // 1. Let obj be the this value.
-        // 2. If obj is not an Object, throw a TypeError exception.
-        let object = this_object(vm)?;
-
-        // 3. Let iterated be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: undefined, [[Done]]: false }.
-        let mut iterated = IteratorRecord::create(vm, Some(object), Value::UNDEFINED, false);
-
-        // 4. If IsCallable(predicate) is false, then
-        if !predicate.is_function() {
-            // a. Let error be ThrowCompletion(a newly created TypeError object).
-            let error = vm.throw_completion::<Value>(ErrorKind::TypeError, ErrorType::NotAFunction, &[&"predicate"]);
-
-            // b. Return ? IteratorClose(iterated, error).
-            return iterator_close(vm, &iterated, Completion::from(error)).into_throw_completion_or();
-        }
-
-        // 5. Set iterated to ? GetIteratorDirect(obj).
-        iterated = get_iterator_direct(vm, object)?;
-
-        // 6. Let counter be +0𝔽.
-        // 7. Repeat,
-        let mut counter: f64 = 0.0;
-        loop {
-            // a. Let value be ? IteratorStepValue(iterated).
-            let value = iterator_step_value(vm, &iterated)?;
-
-            // b. If value is DONE, return false.
-            let Some(value) = value else {
-                return Ok(Value::FALSE);
-            };
-
-            // c. Let result be Completion(Call(predicate, undefined, « value, counter »)).
-            // d. IfAbruptCloseIterator(result, iterated).
-            let result = try_or_close_iterator!(
-                vm,
-                &iterated,
-                call_function_object(
-                    vm,
-                    predicate.as_function(),
-                    Value::UNDEFINED,
-                    &[value, Value::from_f64(counter)]
-                )
-            );
-
-            // e. If ToBoolean(result) is true, return ? IteratorClose(iterated, NormalCompletion(true)).
-            if result.to_boolean() {
-                return iterator_close(vm, &iterated, Completion::normal(Value::TRUE)).into_throw_completion_or();
-            }
-
-            // f. NOTE: The following step will not change counter once it reaches 2**53𝔽.
-            // g. Set counter to counter + 1𝔽.
-            counter += 1.0;
-        }
     }
 
     // 27.1.3.3.14 Iterator.prototype.take ( limit ), https://tc39.es/ecma262/#sec-iterator.prototype.take
@@ -904,21 +545,10 @@ impl IteratorPrototype {
         let iterated = get_iterator_direct(vm, object)?;
 
         // 4. Let items be a new empty List.
-        let items = MarkedVec::new(vm);
-
-        // 5. Repeat,
-        loop {
-            // a. Let value be ? IteratorStepValue(iterated).
-            let value = iterator_step_value(vm, &iterated)?;
-
-            // b. If value is DONE, return CreateArrayFromList(items).
-            let Some(value) = value else {
-                return Ok(Value::from_object(Array::create_from_list(vm, realm, &items)));
-            };
-
-            // c. Append value to items.
-            items.push(value);
-        }
+        // OPTIMIZATION: Build the result in place. No code can observe it before the iteration finishes.
+        let array = Array::create(vm, realm, 0, None).must();
+        iterated.append_to_array(vm, &array)?;
+        Ok(Value::from_object(array))
     }
 
     // 27.1.3.3.16 Iterator.prototype.windows ( windowSize [ , undersized ] ), https://tc39.es/ecma262/#sec-iterator.prototype.windows
@@ -932,7 +562,7 @@ impl IteratorPrototype {
         let object = this_object(vm)?;
 
         // 3. Let iterated be the Iterator Record { [[Iterator]]: obj, [[NextMethod]]: undefined, [[Done]]: false }.
-        let mut iterated = IteratorRecord::create(vm, Some(object), Value::UNDEFINED, false);
+        let mut iterated = IteratorRecordImpl::new(object, Value::UNDEFINED, false);
 
         // 4. If windowSize is not an integral Number, then
         if !window_size.is_integral_number() {
@@ -1056,7 +686,7 @@ impl IteratorPrototype {
 /// The closure of Iterator.prototype.chunks, step 7.
 pub fn chunks_closure(
     vm: &Vm,
-    iterated: Gc<IteratorRecord>,
+    iterated: &IteratorRecordImpl,
     chunk_size: u32,
 ) -> ThrowCompletionOr<HelperIterationResult> {
     // NB: Resuming after the final partial chunk returns without advancing the underlying iterator.
@@ -1070,7 +700,7 @@ pub fn chunks_closure(
     // b. Repeat,
     loop {
         // i. Let value be ? IteratorStepValue(iterated).
-        let value = iterator_step_value(vm, &iterated)?;
+        let value = iterator_step_value(vm, iterated)?;
 
         // ii. If value is DONE, then
         let Some(value) = value else {
@@ -1110,7 +740,7 @@ pub fn chunks_closure(
 pub fn drop_closure(
     vm: &Vm,
     iterator: &IteratorHelper,
-    iterated: Gc<IteratorRecord>,
+    iterated: &IteratorRecordImpl,
     integer_limit: f64,
 ) -> ThrowCompletionOr<HelperIterationResult> {
     // a. Let remaining be 𝔽(intLimit).
@@ -1120,10 +750,10 @@ pub fn drop_closure(
         iterator.increment_counter();
 
         // ii. Let next be ? IteratorStep(iterated).
-        let next = iterator_step(vm, &iterated)?;
+        let next = iterator_step(vm, iterated)?;
 
         // iii. If next is DONE, return ReturnCompletion(undefined).
-        if matches!(next, IterationResult::Done) {
+        if !next {
             return Ok(return_undefined());
         }
     }
@@ -1131,7 +761,7 @@ pub fn drop_closure(
     // c. Repeat,
 
     // i. Let value be ? IteratorStepValue(iterated).
-    let value = iterator_step_value(vm, &iterated)?;
+    let value = iterator_step_value(vm, iterated)?;
 
     // ii. If value is DONE, return ReturnCompletion(undefined).
     let Some(value) = value else {
@@ -1147,14 +777,14 @@ pub fn drop_closure(
 pub fn filter_closure(
     vm: &Vm,
     iterator: &IteratorHelper,
-    iterated: Gc<IteratorRecord>,
+    iterated: &IteratorRecordImpl,
     predicate: Gc<FunctionObject>,
 ) -> ThrowCompletionOr<HelperIterationResult> {
     // a. Let counter be +0𝔽.
     // b. Repeat,
     loop {
         // i. Let value be ? IteratorStepValue(iterated).
-        let value = iterator_step_value(vm, &iterated)?;
+        let value = iterator_step_value(vm, iterated)?;
 
         // ii. If value is DONE, return ReturnCompletion(undefined).
         let Some(value) = value else {
@@ -1165,7 +795,7 @@ pub fn filter_closure(
         // iv. IfAbruptCloseIterator(selected, iterated).
         let selected = try_or_close_iterator!(
             vm,
-            &iterated,
+            iterated,
             call_function_object(
                 vm,
                 predicate,
@@ -1192,14 +822,14 @@ pub fn filter_closure(
 pub fn map_closure(
     vm: &Vm,
     iterator: &IteratorHelper,
-    iterated: Gc<IteratorRecord>,
+    iterated: &IteratorRecordImpl,
     mapper: Gc<FunctionObject>,
 ) -> ThrowCompletionOr<HelperIterationResult> {
     // a. Let counter be +0𝔽.
     // b. Repeat,
 
     // i. Let value be ? IteratorStepValue(iterated).
-    let value = iterator_step_value(vm, &iterated)?;
+    let value = iterator_step_value(vm, iterated)?;
 
     // ii. If value is DONE, return ReturnCompletion(undefined).
     let Some(value) = value else {
@@ -1210,7 +840,7 @@ pub fn map_closure(
     // iv. IfAbruptCloseIterator(mapped, iterated).
     let mapped = try_or_close_iterator!(
         vm,
-        &iterated,
+        iterated,
         call_function_object(
             vm,
             mapper,
@@ -1233,7 +863,7 @@ pub fn map_closure(
 pub fn take_closure(
     vm: &Vm,
     iterator: &IteratorHelper,
-    iterated: Gc<IteratorRecord>,
+    iterated: &IteratorRecordImpl,
     integer_limit: f64,
 ) -> ThrowCompletionOr<HelperIterationResult> {
     // a. Let remaining be 𝔽(intLimit).
@@ -1243,7 +873,7 @@ pub fn take_closure(
     if iterator.counter() >= integer_limit {
         // 1. Return ? IteratorClose(iterated, ReturnCompletion(undefined)).
         let close_result =
-            iterator_close(vm, &iterated, Completion::normal(Value::UNDEFINED)).into_throw_completion_or()?;
+            iterator_close(vm, iterated, Completion::normal(Value::UNDEFINED)).into_throw_completion_or()?;
         return Ok(HelperIterationResult::new(close_result, true));
     }
 
@@ -1251,7 +881,7 @@ pub fn take_closure(
     iterator.increment_counter();
 
     // iii. Let value be ? IteratorStepValue(iterated).
-    let value = iterator_step_value(vm, &iterated)?;
+    let value = iterator_step_value(vm, iterated)?;
 
     // iv. If value is DONE, return ReturnCompletion(undefined).
     let Some(value) = value else {
@@ -1264,9 +894,11 @@ pub fn take_closure(
 }
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "WindowsIterator")]
 pub struct WindowsIterator {
     header: CellHeader,
+    #[snapshot("buffer")]
     buffer: GcRefCell<VecDeque<Value>>,
 }
 
@@ -1291,7 +923,7 @@ impl WindowsIterator {
     pub fn next(
         &self,
         vm: &Vm,
-        iterated: Gc<IteratorRecord>,
+        iterated: &IteratorRecordImpl,
         window_size: u32,
         allow_partial: bool,
     ) -> ThrowCompletionOr<HelperIterationResult> {
@@ -1303,7 +935,7 @@ impl WindowsIterator {
         // b. Repeat,
         loop {
             // i. Let value be ? IteratorStepValue(iterated).
-            let value = iterator_step_value(vm, &iterated)?;
+            let value = iterator_step_value(vm, iterated)?;
 
             // ii. If value is DONE, then
             let Some(value) = value else {
@@ -1353,9 +985,11 @@ impl WindowsIterator {
 
 /// The state of the closure of Iterator.prototype.flatMap: the inner iterator it is flattening.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "FlatMapIterator")]
 pub struct FlatMapIterator {
     header: CellHeader,
+    #[snapshot("innerIterator")]
     inner_iterator: RecordedCell<Option<Gc<IteratorRecord>>>,
 }
 
@@ -1372,7 +1006,7 @@ impl FlatMapIterator {
     pub fn next(
         &self,
         vm: &Vm,
-        iterated: Gc<IteratorRecord>,
+        iterated: &IteratorRecordImpl,
         iterator: &IteratorHelper,
         mapper: Gc<FunctionObject>,
     ) -> ThrowCompletionOr<HelperIterationResult> {
@@ -1382,7 +1016,7 @@ impl FlatMapIterator {
             if let Some(inner_iterator) = self.inner_iterator.get() {
                 // 1. Let innerValue be Completion(IteratorStepValue(innerIterator)).
                 // 2. IfAbruptCloseIterator(innerValue, iterated).
-                let inner_value = try_or_close_iterator!(vm, &iterated, iterator_step_value(vm, &inner_iterator));
+                let inner_value = try_or_close_iterator!(vm, iterated, iterator_step_value(vm, &inner_iterator));
 
                 // 3. If innerValue is DONE, then
                 let Some(inner_value) = inner_value else {
@@ -1398,7 +1032,7 @@ impl FlatMapIterator {
             }
 
             // i. Let value be ? IteratorStepValue(iterated).
-            let value = iterator_step_value(vm, &iterated)?;
+            let value = iterator_step_value(vm, iterated)?;
 
             // ii. If value is DONE, return ReturnCompletion(undefined).
             let Some(value) = value else {
@@ -1409,7 +1043,7 @@ impl FlatMapIterator {
             // iv. IfAbruptCloseIterator(mapped, iterated).
             let mapped = try_or_close_iterator!(
                 vm,
-                &iterated,
+                iterated,
                 call_function_object(
                     vm,
                     mapper,
@@ -1422,12 +1056,13 @@ impl FlatMapIterator {
             // vi. IfAbruptCloseIterator(innerIterator, iterated).
             let inner_iterator = try_or_close_iterator!(
                 vm,
-                &iterated,
+                iterated,
                 get_iterator_flattenable(vm, mapped, PrimitiveHandling::RejectPrimitives)
             );
 
             // vii. Let innerAlive be true.
-            self.inner_iterator.set(Some(inner_iterator));
+            self.inner_iterator
+                .set(Some(IteratorRecord::create(vm, inner_iterator)));
 
             // ix. NOTE: The following step will not change counter once it reaches 2**53𝔽.
             // x. Set counter to counter + 1𝔽.
@@ -1440,7 +1075,7 @@ impl FlatMapIterator {
     pub fn on_abrupt_completion(
         &self,
         vm: &Vm,
-        iterated: Gc<IteratorRecord>,
+        iterated: &IteratorRecordImpl,
         completion: Completion,
     ) -> ThrowCompletionOr<Value> {
         let inner_iterator = self
@@ -1453,11 +1088,11 @@ impl FlatMapIterator {
         //     ii. IfAbruptCloseIterator(backupCompletion, iterated).
         try_or_close_iterator!(
             vm,
-            &iterated,
+            iterated,
             iterator_close(vm, &inner_iterator, completion).into_throw_completion_or()
         );
 
         //     iii. Return ? IteratorClose(iterated, completion).
-        iterator_close(vm, &iterated, completion).into_throw_completion_or()
+        iterator_close(vm, iterated, completion).into_throw_completion_or()
     }
 }

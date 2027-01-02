@@ -12,6 +12,7 @@
 //! has the step, which Rust then calls into C++ for, or has none, for which Rust does nothing. A class takes the steps
 //! of the class it derives from, but for those that it lists here itself.
 
+use super::tree::shadow_including_inclusive_descendants;
 use crate::css::declaration_block::DeclaredProperty;
 
 use smallvec::SmallVec;
@@ -24,6 +25,8 @@ use super::element_kind_facts::HTML_ELEMENT_IS_FORM_ASSOCIATED;
 use super::element_objects::PayloadClass;
 use super::event::EventRef;
 use super::hooks::IsSubtreeRoot;
+use super::insert::Inserter;
+use super::insert::InsertionKind;
 use super::node;
 use super::node_class::NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
 use super::node_class::NODE_CLASS_HAS_ADOPTING_STEPS;
@@ -45,7 +48,6 @@ use super::slots;
 use super::strings::BorrowedString;
 use super::strings::StringField;
 use super::svg_geometry_element;
-use super::tree::shadow_including_inclusive_descendants;
 use super::{content_blocker, element};
 use crate::css::style::bridge::ElementBoxKind;
 use crate::css::style_value_arc::StyleValueArc;
@@ -59,6 +61,7 @@ use crate::html::details;
 use crate::html::dialog;
 use crate::html::embed;
 use crate::html::field_set;
+use crate::html::focus::FocusChange;
 use crate::html::form;
 use crate::html::form_controls;
 use crate::html::form_owner::is_form_associated_element;
@@ -105,6 +108,8 @@ use crate::html::template;
 use crate::html::title;
 use crate::mathml::presentational_hints as mathml;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
+use crate::stage::TreeChange;
 use crate::svg;
 use crate::svg::conditional_processing::conditional_processing_attributes_evaluate_to_true;
 
@@ -120,29 +125,29 @@ pub(crate) type PresentationalHintsStep = fn(Element<'_>, &mut PresentationalHin
 /// had no such attribute, which changes its value where the flag says so.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
 pub(crate) type AttributeChangeStep =
-    fn(&mut MainThread<'_>, NodeRef, &QualifiedNameImpl, Option<BorrowedString>, bool);
+    fn(&mut MayRunScript<'_>, NodeRef, &QualifiedNameImpl, Option<BorrowedString>, bool);
 
 /// The insertion steps of a class, which run after those of every node, every element and every HTML element, with the
 /// inserted node.
 /// https://dom.spec.whatwg.org/#concept-node-insert-ext
-pub(crate) type InsertionStep = fn(&mut MainThread<'_>, NodeRef);
+pub(crate) type InsertionStep = fn(&mut MayRunScript<'_>, NodeRef);
 
 /// The removing steps of a class, which run after those of every node, every element and every HTML element, with the
 /// removed node, isSubtreeRoot, oldAncestor, the parent that the removed subtree left, and the root of oldAncestor.
 /// https://dom.spec.whatwg.org/#concept-node-remove-ext
-pub(crate) type RemovingStep = fn(&mut MainThread<'_>, NodeRef, IsSubtreeRoot, NodeRef, NodeRef);
+pub(crate) type RemovingStep = fn(&mut TreeChange<'_, '_>, NodeRef, IsSubtreeRoot, NodeRef, NodeRef);
 
 /// The moving steps of a class, which run after those of every node, every element and every HTML element, with the
 /// moved node, isSubtreeRoot, and oldAncestor, the parent that the moved subtree left.
 /// https://dom.spec.whatwg.org/#concept-node-move-ext
-pub(crate) type MovingStep = fn(&mut MainThread<'_>, NodeRef, IsSubtreeRoot, NodeRef);
+pub(crate) type MovingStep = fn(&mut TreeChange<'_, '_>, NodeRef, IsSubtreeRoot, NodeRef);
 
 /// The children changed steps of a class, which run after those of every node and every element, with the node whose
 /// children changed, the kind of the change, and the child that was removed and its old previous sibling where the change
 /// removed one child.
 /// https://dom.spec.whatwg.org/#concept-node-children-changed-ext
 pub(crate) type ChildrenChangedStep =
-    fn(&mut MainThread<'_>, NodeRef, ChildrenChangeKind, Option<NodeRef>, Option<NodeRef>);
+    fn(&mut MayRunScript<'_>, NodeRef, ChildrenChangeKind, Option<NodeRef>, Option<NodeRef>);
 
 /// The kind of a change to the children of a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,13 +175,13 @@ pub(crate) struct ActivationEventTarget {
 /// The activation behavior of a class, with the element, the event, and what is known of its target. Every element of
 /// a class that has activation behavior has it, unless the class says which have it, see HasActivationBehaviorStep.
 /// https://dom.spec.whatwg.org/#eventtarget-activation-behavior
-pub(crate) type ActivationBehaviorStep = fn(&mut MainThread<'_>, NodeRef, EventRef, ActivationEventTarget);
+pub(crate) type ActivationBehaviorStep = fn(&mut MayRunScript<'_>, NodeRef, EventRef, ActivationEventTarget);
 /// Whether an element of a class with activation behavior has it.
 pub(crate) type HasActivationBehaviorStep = fn(&MainThread<'_>, NodeRef) -> bool;
 /// The legacy-pre-activation behavior or the legacy-canceled-activation behavior of a class with activation behavior,
 /// with the element.
 /// https://dom.spec.whatwg.org/#eventtarget-legacy-pre-activation-behavior
-pub(crate) type LegacyActivationStep = fn(&mut MainThread<'_>, NodeRef);
+pub(crate) type LegacyActivationStep = fn(&mut MayRunScript<'_>, NodeRef);
 
 /// The creation steps of a class, which run for a new element of the class once Rust made it, before anything else can
 /// reach it.
@@ -186,30 +191,44 @@ pub(crate) type CreationStep = fn(&mut MainThread<'_>, NodeRef);
 /// clone they are part of, and the list of nodes the clone roots, which they leave as they found it unless they fail.
 /// https://dom.spec.whatwg.org/#concept-node-clone-ext
 pub(crate) type CloningStep =
-    fn(&mut MainThread<'_>, &mut Cloning<'_>, NodeRef, NodeRef, bool, &mut RootedNodes<'_>) -> Result<(), CloneError>;
+    fn(&mut MayRunScript<'_>, &mut Cloning<'_>, NodeRef, NodeRef, bool, &mut RootedNodes<'_>) -> Result<(), CloneError>;
 
 /// The adopting steps of a class, which run after those of every node, every element and every HTML element, with the
 /// adopted node and its old document.
 /// https://dom.spec.whatwg.org/#concept-node-adopt-ext
-pub(crate) type AdoptingStep = fn(&mut MainThread<'_>, NodeRef, NodeRef);
+pub(crate) type AdoptingStep = fn(&mut TreeChange<'_, '_>, NodeRef, NodeRef);
 
 /// What an element of a class does once the collector found it dead, before anything is destroyed.
 pub(crate) type Finalizer = fn(NodeRef);
 
 /// The reset algorithm of a class of resettable elements, with the element.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset-control
-pub(crate) type ResetStep = fn(&mut MainThread<'_>, NodeRef);
+pub(crate) type ResetStep = fn(&mut MayRunScript<'_>, NodeRef);
 
 /// The value of an element of a class whose value Rust works out, where it has one, which is also its optional value,
 /// or none, where its value is the empty string and its optional value null.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-optional-value
-pub(crate) type FormValueStep = fn(&mut MainThread<'_>, NodeRef) -> Option<ak::Utf16String>;
+pub(crate) type FormValueStep = fn(&mut MayRunScript<'_>, NodeRef) -> Option<ak::Utf16String>;
 
-/// The bool is whether the element receives the focus.
-pub(crate) type FocusChangeStep = fn(&mut MainThread<'_>, NodeRef, bool);
+pub(crate) type FocusChangeStep = fn(&mut MayRunScript<'_>, NodeRef, FocusChange);
 /// Runs once the computed properties of the element changed.
-pub(crate) type ComputedPropertiesChangeStep = fn(&mut MainThread<'_>, NodeRef);
+pub(crate) type ComputedPropertiesChangeStep = fn(&mut MayRunScript<'_>, NodeRef);
+
+/// What the insertion steps, the post-connection steps and the children changed steps of a class come to where its
+/// elements are part of a page that is loaded from a file, see InsertionKind::LoadedPage.
+#[derive(Clone, Copy)]
+pub(crate) enum ClassStepsInLoadedPage {
+    /// The insertion steps run, as they only work out what follows from where the element is.
+    InsertionSteps,
+    /// This runs in place of the insertion steps, which would also do what the page has seen them do already.
+    Instead(InsertionStep),
+    /// Nothing runs. Whatever the steps led to was over when the page was saved, or comes back with the page.
+    Nothing,
+    /// The elements have something that neither the tree tells nor a file has a place for, whatever steps they have. A
+    /// page with such an element must not be saved.
+    Unsupported,
+}
 
 /// Which principal box an element of a class asks for, before its computed style has a say.
 #[derive(Clone, Copy)]
@@ -221,6 +240,9 @@ pub(crate) enum BoxKindStep {
 }
 
 /// The steps that Rust runs for a class of elements.
+///
+/// Those without a token run no script, and update no style or layout.
+/// Only a ScriptHook can run script, or update style or layout.
 #[derive(Clone, Copy)]
 pub(crate) struct ElementSteps {
     pub(crate) is_presentational_hint: Option<IsPresentationalHintStep>,
@@ -246,6 +268,8 @@ pub(crate) struct ElementSteps {
     pub(crate) post_connection_steps: Option<InsertionStep>,
     /// The children changed steps of a class, which run after those of every element.
     pub(crate) children_changed_steps: Option<ChildrenChangedStep>,
+    /// Every class with insertion steps, post-connection steps or children changed steps has this.
+    pub(crate) in_loaded_page: Option<ClassStepsInLoadedPage>,
     /// The activation behavior of a class.
     pub(crate) activation_behavior: Option<ActivationBehaviorStep>,
     /// Which elements of a class with activation behavior have it, or none where all of them do.
@@ -294,6 +318,7 @@ impl ElementSteps {
         moving_steps: None,
         post_connection_steps: None,
         children_changed_steps: None,
+        in_loaded_page: None,
         activation_behavior: None,
         has_activation_behavior: None,
         legacy_activation_behaviors: None,
@@ -384,6 +409,23 @@ impl ElementSteps {
     const fn with_children_changed_steps(self, children_changed_steps: ChildrenChangedStep) -> Self {
         Self {
             children_changed_steps: Some(children_changed_steps),
+            ..self
+        }
+    }
+
+    fn insertion_steps_in_loaded_page(&self) -> Option<InsertionStep> {
+        match self.in_loaded_page? {
+            ClassStepsInLoadedPage::InsertionSteps => self.insertion_steps,
+            ClassStepsInLoadedPage::Instead(insertion_steps) => Some(insertion_steps),
+            ClassStepsInLoadedPage::Nothing => None,
+            ClassStepsInLoadedPage::Unsupported => unreachable!("loaded_page.rs takes no such element"),
+        }
+    }
+
+    /// These steps, with `in_loaded_page` as what they come to in a loaded page.
+    pub(crate) const fn in_loaded_page(self, in_loaded_page: ClassStepsInLoadedPage) -> Self {
+        Self {
+            in_loaded_page: Some(in_loaded_page),
             ..self
         }
     }
@@ -544,6 +586,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(hyperlink::attribute_change_steps)
             .ignoring_id_and_class()
             .with_insertion_steps(map::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::InsertionSteps)
             .with_removing_steps(map::removing_steps)
             .with_focus_change_steps(map::area_focus_change_steps)
             .with_activation_behavior_where(hyperlink::activation_behavior, hyperlink::has_activation_behavior),
@@ -558,6 +601,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(base::attribute_change_steps)
             .ignoring_id_and_class()
             .with_insertion_steps(base::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Instead(base::insertion_steps_in_loaded_page))
             .with_removing_steps(base::removing_steps)
             .with_moving_steps(base::moving_steps),
     ),
@@ -574,7 +618,8 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(button::attribute_change_steps)
             .ignoring_id_and_class()
             .with_activation_behavior(button::activation_behavior)
-            .with_form_value(button::optional_value),
+            .with_form_value(button::optional_value)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported),
     ),
     (
         NodeClassId::HTMLCanvasElement,
@@ -582,13 +627,15 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_box_kind(BoxKindStep::Is(ElementBoxKind::Canvas))
             .with_creation_steps(html_canvas_element::creation_steps)
             .with_finalizer(html_canvas_element::finalize)
-            .with_attribute_change_steps(html_canvas_element::attribute_change_steps),
+            .with_attribute_change_steps(html_canvas_element::attribute_change_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported),
     ),
     (
         NodeClassId::HTMLDataListElement,
         ElementSteps::NONE
             .with_attribute_change_steps(data_list::attribute_change_steps)
             .with_insertion_steps(data_list::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_removing_steps(data_list::removing_steps)
             .with_children_changed_steps(data_list::children_changed_steps),
     ),
@@ -597,6 +644,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_payload(&details::PAYLOAD)
             .with_insertion_steps(details::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_attribute_change_steps(details::attribute_change_steps)
             .with_children_changed_steps(details::children_changed_steps),
     ),
@@ -605,6 +653,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_payload(&dialog::PAYLOAD)
             .with_insertion_steps(dialog::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_removing_steps(dialog::removing_steps)
             .with_attribute_change_steps(dialog::attribute_change_steps)
             .ignoring_id_and_class(),
@@ -616,6 +665,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(field_set::attribute_change_steps)
             .ignoring_id_and_class()
             .with_insertion_steps(field_set::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_children_changed_steps(field_set::children_changed_steps),
     ),
     (NodeClassId::HTMLFontElement, html::FONT),
@@ -625,6 +675,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&form::PAYLOAD)
             .with_attribute_change_steps(form::attribute_change_steps)
             .with_insertion_steps(form::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::InsertionSteps)
             .with_removing_steps(form::removing_steps),
     ),
     (
@@ -632,13 +683,16 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::box_kind(ElementBoxKind::FrameSet)
             .with_attribute_change_steps(frameset::attribute_change_steps)
             .with_moving_steps(body::moving_steps)
-            .with_children_changed_steps(frameset::children_changed_steps),
+            .with_children_changed_steps(frameset::children_changed_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported),
     ),
     (NodeClassId::HTMLHRElement, html::HR),
     (NodeClassId::HTMLHeadingElement, html::HEADING),
     (
         NodeClassId::HTMLHtmlElement,
-        ElementSteps::NONE.with_children_changed_steps(html_html_element::children_changed_steps),
+        ElementSteps::NONE
+            .with_children_changed_steps(html_html_element::children_changed_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Nothing),
     ),
     (
         NodeClassId::HTMLImageElement,
@@ -647,6 +701,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&image::PAYLOAD)
             .with_creation_steps(html_image_element::creation_steps)
             .with_insertion_steps(html_image_element::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_removing_steps(html_image_element::removing_steps)
             .with_moving_steps(html_image_element::moving_steps)
             .with_attribute_change_steps(image::attribute_change_steps)
@@ -668,6 +723,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::HTMLLegendElement,
         ElementSteps::box_kind(ElementBoxKind::Legend)
             .with_insertion_steps(legend::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::InsertionSteps)
             .with_moving_steps(legend::moving_steps),
     ),
     (
@@ -676,6 +732,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&link::PAYLOAD)
             .with_attribute_change_steps(link::attribute_change_steps)
             .with_insertion_steps(link::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_removing_steps(link::removing_steps)
             .with_moving_steps(link::moving_steps)
             .with_adopting_steps(link::adopting_steps),
@@ -685,6 +742,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_attribute_change_steps(map::attribute_change_steps)
             .with_insertion_steps(map::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::InsertionSteps)
             .with_removing_steps(map::removing_steps),
     ),
     (
@@ -692,6 +750,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         html::MARQUEE
             .with_payload(&marquee::PAYLOAD)
             .with_insertion_steps(marquee::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_removing_steps(marquee::removing_steps)
             .with_attribute_change_steps(marquee::attribute_change_steps),
     ),
@@ -704,6 +763,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_removing_steps(media::removing_steps)
             .with_adopting_steps(media::adopting_steps)
             .with_children_changed_steps(media::children_changed_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_attribute_change_steps(media::attribute_change_steps),
     ),
     (
@@ -716,6 +776,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_removing_steps(media::removing_steps)
             .with_adopting_steps(html_video_element::adopting_steps)
             .with_children_changed_steps(media::children_changed_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_attribute_change_steps(html_video_element::attribute_change_steps),
     ),
     (
@@ -723,6 +784,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_attribute_change_steps(meta::attribute_change_steps)
             .with_insertion_steps(meta::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Instead(meta::insertion_steps_in_loaded_page))
             .with_removing_steps(meta::removing_steps),
     ),
     (
@@ -731,6 +793,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&gauges::METER_PAYLOAD)
             .with_attribute_change_steps(gauges::meter_attribute_change_steps)
             .with_insertion_steps(gauges::meter_insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::InsertionSteps)
             .with_computed_properties_change_steps(gauges::computed_properties_changed),
     ),
     (NodeClassId::HTMLOListElement, html::OLIST),
@@ -746,6 +809,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&option::PAYLOAD)
             .with_attribute_change_steps(option::attribute_change_steps)
             .with_insertion_steps(option::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_removing_steps(option::removing_steps)
             .with_moving_steps(option::moving_steps)
             .with_children_changed_steps(option::children_changed_steps)
@@ -758,7 +822,8 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(output::attribute_change_steps)
             .ignoring_id_and_class()
             .with_reset_algorithm(output::reset_algorithm)
-            .with_clear_algorithm(output::clear_algorithm),
+            .with_clear_algorithm(output::clear_algorithm)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported),
     ),
     (NodeClassId::HTMLParagraphElement, html::DIV_OR_PARAGRAPH),
     (NodeClassId::HTMLPreElement, html::PRE),
@@ -768,6 +833,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&gauges::PROGRESS_PAYLOAD)
             .with_attribute_change_steps(gauges::progress_attribute_change_steps)
             .with_insertion_steps(gauges::progress_insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::InsertionSteps)
             .with_computed_properties_change_steps(gauges::computed_properties_changed),
     ),
     (
@@ -776,6 +842,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&script::PAYLOAD)
             .with_attribute_change_steps(script::attribute_change_steps)
             .with_post_connection_steps(script::post_connection_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Nothing)
             .with_children_changed_steps(script::children_changed_steps)
             .with_adopting_steps(script::adopting_steps)
             .with_cloning_steps(script::cloning_steps),
@@ -787,6 +854,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(select::attribute_change_steps)
             .ignoring_id_and_class()
             .with_insertion_steps(select_rendering::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_removing_steps(select_rendering::removing_steps)
             .with_children_changed_steps(select_rendering::children_changed_steps)
             .with_focus_change_steps(select_rendering::focus_change_steps)
@@ -799,7 +867,8 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::HTMLSelectedContentElement,
         ElementSteps::NONE
             .with_removing_steps(selected_content::removing_steps)
-            .with_post_connection_steps(selected_content::post_connection_steps),
+            .with_post_connection_steps(selected_content::post_connection_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported),
     ),
     (
         NodeClassId::HTMLSlotElement,
@@ -810,9 +879,9 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_attribute_change_steps(source::attribute_change_steps)
             .with_insertion_steps(source::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_removing_steps(source::removing_steps)
-            .with_moving_steps(source::moving_steps)
-            .with_adopting_steps(source::adopting_steps),
+            .with_moving_steps(source::moving_steps),
     ),
     (
         NodeClassId::HTMLStyleElement,
@@ -821,6 +890,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&style_element::PAYLOAD)
             .with_attribute_change_steps(style_element::attribute_change_steps)
             .with_insertion_steps(style_element::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Nothing)
             .with_removing_steps(style_element::removing_steps)
             .with_moving_steps(style_element::moving_steps)
             .with_children_changed_steps(style_element::children_changed_steps)
@@ -842,12 +912,14 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&template::PAYLOAD)
             .with_creation_steps(template::creation_steps)
             .with_cloning_steps(template::cloning_steps)
-            .with_adopting_steps(template::adopting_steps),
+            .with_adopting_steps(template::adopting_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported),
     ),
     (
         NodeClassId::HTMLTitleElement,
         ElementSteps::NONE
             .with_insertion_steps(title::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::InsertionSteps)
             .with_removing_steps(title::removing_steps)
             .with_children_changed_steps(title::children_changed_steps),
     ),
@@ -858,6 +930,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_creation_steps(html_track_element::creation_steps)
             .with_attribute_change_steps(html_track_element::attribute_change_steps)
             .with_insertion_steps(html_track_element::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_removing_steps(html_track_element::removing_steps)
             .with_moving_steps(html_track_element::moving_steps),
     ),
@@ -869,6 +942,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&html_input_element::PAYLOAD)
             .with_creation_steps(html_input_element::creation_steps)
             .with_insertion_steps(html_input_element::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_removing_steps(html_input_element::removing_steps)
             .with_moving_steps(html_input_element::moving_steps)
             .with_focus_change_steps(html_input_element::focus_change_steps)
@@ -899,6 +973,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(html_text_area_element::attribute_change_steps)
             .ignoring_id_and_class()
             .with_insertion_steps(html_text_area_element::insertion_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_children_changed_steps(html_text_area_element::children_changed_steps)
             .with_reset_algorithm(html_text_area_element::reset_algorithm)
             .with_clear_algorithm(html_text_area_element::clear_algorithm)
@@ -919,6 +994,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(embed::attribute_change_steps)
             .ignoring_id_and_class()
             .with_post_connection_steps(embed::post_connection_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_removing_steps(embed::removing_steps)
             .with_adopting_steps(embed::adopting_steps),
     ),
@@ -930,6 +1006,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(frame::attribute_change_steps)
             .ignoring_id_and_class()
             .with_post_connection_steps(frame::post_connection_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_removing_steps(frame::removing_steps),
     ),
     (
@@ -941,6 +1018,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(iframe::attribute_change_steps)
             .ignoring_id_and_class()
             .with_post_connection_steps(iframe::post_connection_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
             .with_removing_steps(iframe::removing_steps),
     ),
     (
@@ -953,7 +1031,8 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(object::attribute_change_steps)
             .ignoring_id_and_class()
             .with_removing_steps(object::removing_steps)
-            .with_adopting_steps(object::adopting_steps),
+            .with_adopting_steps(object::adopting_steps)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported),
     ),
     (NodeClassId::MathMLElement, mathml::MATHML_ELEMENT),
     (
@@ -1103,7 +1182,9 @@ const fn svg_element(box_kind: BoxKindStep) -> ElementSteps {
     ElementSteps {
         is_presentational_hint: Some(svg::svg_element::is_presentational_hint),
         presentational_hints: Some(svg::svg_element::presentational_hints),
-        ..ElementSteps::NONE.with_box_kind(box_kind)
+        ..ElementSteps::NONE
+            .with_box_kind(box_kind)
+            .in_loaded_page(ClassStepsInLoadedPage::Unsupported)
     }
 }
 
@@ -1199,6 +1280,23 @@ pub(super) static CLASS_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
                 | NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS
                 | NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS;
         }
+        let steps_of_joining_a_tree = NODE_CLASS_HAS_INSERTION_STEPS
+            | NODE_CLASS_HAS_POST_CONNECTION_STEPS
+            | NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
+        assert!(
+            bits[index] & steps_of_joining_a_tree == 0 || steps.in_loaded_page.is_some(),
+            "a class with insertion steps, post-connection steps or children changed steps has to say what they come to in \
+             a page that is loaded from a file, see ClassStepsInLoadedPage"
+        );
+        // NB: Without insertion steps, the walk in insert.rs can leave the elements of the class out.
+        assert!(
+            steps.insertion_steps.is_some()
+                || !matches!(
+                    steps.in_loaded_page,
+                    Some(ClassStepsInLoadedPage::InsertionSteps | ClassStepsInLoadedPage::Instead(_))
+                ),
+            "only a class with insertion steps can have some in a loaded page"
+        );
         index += 1;
     }
     bits
@@ -1274,7 +1372,7 @@ pub(crate) fn activation_behavior_of(main_thread: &MainThread<'_>, element: Node
 /// Runs the attribute change steps that Rust has for the class of `element` where they run before the attribute
 /// change steps of every element, see attribute_change_steps_precede_base.
 pub(super) fn run_attribute_change_steps_before_base(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     old_value: Option<BorrowedString>,
@@ -1292,7 +1390,7 @@ pub(super) fn run_attribute_change_steps_before_base(
 }
 
 pub(super) fn run_attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     old_value: Option<BorrowedString>,
@@ -1319,7 +1417,7 @@ pub(super) fn run_attribute_change_steps(
 }
 
 /// Runs the steps that Rust has for the class of `element`, if any, once the computed properties of `element` changed.
-pub(crate) fn run_class_computed_properties_change_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn run_class_computed_properties_change_steps(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     if let Some(computed_properties_change_steps) = element_steps(element.class_id()).computed_properties_change_steps {
         computed_properties_change_steps(main_thread, element);
     }
@@ -1328,18 +1426,18 @@ pub(crate) fn run_class_computed_properties_change_steps(main_thread: &mut MainT
 /// Runs the insertion steps with `node`: those of every node, those of every element, and those of its class.
 ///
 /// Can run script, allocate and change the tree.
-pub(super) fn run_insertion_steps(
-    main_thread: &mut MainThread<'_>,
+pub(super) fn run_insertion_steps<I: Inserter>(
+    main_thread: &mut MayRunScript<'_>,
     node: NodeRef,
     subtree_insertion_root: Option<NodeRef>,
 ) {
-    run_common_insertion_steps(main_thread, node, subtree_insertion_root);
-    run_class_insertion_steps(main_thread, node);
+    run_common_insertion_steps::<I>(main_thread, node, subtree_insertion_root);
+    run_class_insertion_steps::<I>(main_thread, node);
 }
 
 /// Runs the insertion steps with `node`, except for those of its class.
-pub(super) fn run_common_insertion_steps(
-    main_thread: &mut MainThread<'_>,
+pub(super) fn run_common_insertion_steps<I: Inserter>(
+    main_thread: &mut MayRunScript<'_>,
     node: NodeRef,
     subtree_insertion_root: Option<NodeRef>,
 ) {
@@ -1347,7 +1445,7 @@ pub(super) fn run_common_insertion_steps(
     if !node.is_element() {
         return;
     }
-    element::insertion_steps(main_thread, node);
+    element::insertion_steps::<I>(main_thread, node);
     if node.class_id().is_a(NodeClassId::SVGElement) {
         svg::svg_element::insertion_steps(main_thread, node);
     }
@@ -1356,96 +1454,72 @@ pub(super) fn run_common_insertion_steps(
 /// Runs the insertion steps of the class of `node`, if it has any.
 ///
 /// Can run script, allocate and change the tree.
-pub(super) fn run_class_insertion_steps(main_thread: &mut MainThread<'_>, node: NodeRef) {
-    if let Some(insertion_steps) = element_steps(node.class_id()).insertion_steps {
+pub(super) fn run_class_insertion_steps<I: Inserter>(main_thread: &mut MayRunScript<'_>, node: NodeRef) {
+    let steps = element_steps(node.class_id());
+    let insertion_steps = match I::KIND {
+        InsertionKind::Dom | InsertionKind::Parser => steps.insertion_steps,
+        InsertionKind::LoadedPage => steps.insertion_steps_in_loaded_page(),
+    };
+    if let Some(insertion_steps) = insertion_steps {
         insertion_steps(main_thread, node);
     }
 }
 
-/// Runs the removing steps with `node`: those of every node, those of every element, and those of its class.
-///
-/// Can run script, allocate and change the tree.
-pub(super) fn run_removing_steps(
-    main_thread: &mut MainThread<'_>,
-    node: NodeRef,
-    is_subtree_root: IsSubtreeRoot,
-    old_ancestor: NodeRef,
-    old_root: NodeRef,
-) {
-    run_common_removing_steps(main_thread, node, is_subtree_root, old_ancestor, old_root);
-    run_class_removing_steps(main_thread, node, is_subtree_root, old_ancestor, old_root);
+/// See ClassStepsInLoadedPage::Unsupported.
+pub(super) fn is_supported_in_loaded_page(class: NodeClassId) -> bool {
+    !matches!(
+        element_steps(class).in_loaded_page,
+        Some(ClassStepsInLoadedPage::Unsupported)
+    )
 }
 
-/// Runs the removing steps with `node`, except for those of its class.
-pub(super) fn run_common_removing_steps(
-    main_thread: &mut MainThread<'_>,
+/// Runs the removing steps with `node`: those of every node, those of every element, and those of its class. They owe what
+/// can run script.
+pub(super) fn run_removing_steps(
+    tree: &mut TreeChange<'_, '_>,
     node: NodeRef,
     is_subtree_root: IsSubtreeRoot,
     old_ancestor: NodeRef,
     old_root: NodeRef,
 ) {
-    node::removing_steps(main_thread, node, old_ancestor, old_root);
+    node::removing_steps(tree, node, old_ancestor, old_root);
     if !node.is_element() {
         return;
     }
-    element::removing_steps(main_thread, node, is_subtree_root, old_ancestor, old_root);
+    element::removing_steps(tree, node, is_subtree_root, old_ancestor, old_root);
     if node.class_id().is_a(NodeClassId::SVGElement) {
-        svg::svg_element::removing_steps(main_thread, node, is_subtree_root, old_ancestor, old_root);
+        svg::svg_element::removing_steps(tree, node, is_subtree_root, old_ancestor, old_root);
     }
-}
-
-/// Runs the removing steps of the class of `node`, if it has any.
-///
-/// Can run script, allocate and change the tree.
-pub(super) fn run_class_removing_steps(
-    main_thread: &mut MainThread<'_>,
-    node: NodeRef,
-    is_subtree_root: IsSubtreeRoot,
-    old_ancestor: NodeRef,
-    old_root: NodeRef,
-) {
     if let Some(removing_steps) = element_steps(node.class_id()).removing_steps {
-        removing_steps(main_thread, node, is_subtree_root, old_ancestor, old_root);
+        removing_steps(tree, node, is_subtree_root, old_ancestor, old_root);
     }
 }
 
-/// Runs the moving steps with `node`, except for those of its class.
-///
-/// Allocates. Runs no script, and leaves the tree as it is.
-pub(super) fn run_common_moving_steps(
-    main_thread: &mut MainThread<'_>,
+/// Runs the moving steps with `node`: those of every node, those of every element, and those of its class. They owe what
+/// can run script.
+pub(super) fn run_moving_steps(
+    tree: &mut TreeChange<'_, '_>,
     node: NodeRef,
     is_subtree_root: IsSubtreeRoot,
     old_ancestor: NodeRef,
     subtree_root: NodeRef,
 ) {
-    node::moving_steps(main_thread, node);
+    node::moving_steps(tree, node);
     content_blocker::queue_removals_if_observed(node);
     if !node.is_element() {
         return;
     }
-    element::moving_steps(main_thread, node, is_subtree_root, old_ancestor, subtree_root);
+    element::moving_steps(tree, node, is_subtree_root, old_ancestor, subtree_root);
     if node.class_id().is_a(NodeClassId::SVGElement) {
-        svg::svg_element::moving_steps(main_thread, node, is_subtree_root, old_ancestor);
+        svg::svg_element::moving_steps(tree, node, is_subtree_root, old_ancestor);
     }
-}
-
-/// Runs the moving steps of the class of `node`, if it has any.
-///
-/// Allocates. Those of an option can run script and change the tree, see [`WaitingOptions`].
-pub(super) fn run_class_moving_steps(
-    main_thread: &mut MainThread<'_>,
-    node: NodeRef,
-    is_subtree_root: IsSubtreeRoot,
-    old_ancestor: NodeRef,
-) {
     if let Some(moving_steps) = element_steps(node.class_id()).moving_steps {
-        moving_steps(main_thread, node, is_subtree_root, old_ancestor);
+        moving_steps(tree, node, is_subtree_root, old_ancestor);
     }
 }
 
-/// The options that a walk over a subtree came across as it ran the insertion or moving steps. The steps of their
-/// class can take the clone of an option out of a selectedcontent element, which can run script.
+/// The options that a walk over a subtree came across as it ran the insertion steps. The steps of their class
+/// can take the clone of an option out of a selectedcontent element, which can run script.
 ///
 /// AD-HOC: The spec runs them in tree order with all others. Here, they wait until the walk is over, since script can
 ///         change the tree, and the walk would go on from wherever the option is by then.
@@ -1471,9 +1545,9 @@ impl WaitingOptions {
     #[inline(always)]
     pub(super) fn run(
         self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         subtree_root: NodeRef,
-        steps: impl Fn(&mut MainThread<'_>, NodeRef),
+        steps: impl Fn(&mut MayRunScript<'_>, NodeRef),
     ) {
         let Some(first) = self.first else {
             return;
@@ -1499,7 +1573,7 @@ impl WaitingOptions {
 /// https://dom.spec.whatwg.org/#concept-node-post-connection-ext
 ///
 /// Can run script, allocate and change the tree.
-pub(super) fn run_post_connection_steps(main_thread: &mut MainThread<'_>, node: NodeRef) {
+pub(super) fn run_post_connection_steps(main_thread: &mut MayRunScript<'_>, node: NodeRef) {
     if let Some(post_connection_steps) = element_steps(node.class_id()).post_connection_steps {
         post_connection_steps(main_thread, node);
     }
@@ -1510,7 +1584,7 @@ pub(super) fn run_post_connection_steps(main_thread: &mut MainThread<'_>, node: 
 ///
 /// Can run script, allocate and change the tree.
 pub(super) fn run_children_changed_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     node: NodeRef,
     kind: ChildrenChangeKind,
     removed_child: Option<NodeRef>,
@@ -1531,12 +1605,12 @@ pub(super) fn run_children_changed_steps(
 
 /// Runs the adopting steps of the class of `node`, with `old_document`.
 /// https://dom.spec.whatwg.org/#concept-node-adopt-ext
-pub(super) fn run_adopting_steps(main_thread: &mut MainThread<'_>, node: NodeRef, old_document: NodeRef) {
+pub(super) fn run_adopting_steps(tree: &mut TreeChange<'_, '_>, node: NodeRef, old_document: NodeRef) {
     if node.class_id().is_a(NodeClassId::SVGElement) {
-        svg::svg_element::adopting_steps(main_thread, node, old_document);
+        svg::svg_element::adopting_steps(tree, node, old_document);
     }
     if let Some(adopting_steps) = element_steps(node.class_id()).adopting_steps {
-        adopting_steps(main_thread, node, old_document);
+        adopting_steps(tree, node, old_document);
     }
 }
 

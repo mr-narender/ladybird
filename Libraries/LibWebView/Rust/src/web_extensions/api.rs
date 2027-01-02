@@ -148,6 +148,7 @@ pub fn bootstrap(extension: &Extension, base_url: &str, browser: &BrowserInfo, i
         "tabQueryKeys": tabs::QUERY_KEYS,
         "declarativeNetRequest": declarative_net_request::permitted(permissions).then(declarative_net_request::constants),
         "webRequest": permissions.has("webRequest"),
+        "proxy": permissions.has("proxy"),
         "alarms": permissions.has("alarms"),
         "webNavigation": permissions.has("webNavigation"),
         "publicSuffix": permissions.has("publicSuffix"),
@@ -241,6 +242,8 @@ pub struct Context<'a> {
     pub optional_permissions: &'a Permissions,
     /// The optional permissions that the extension was granted, which are among `permissions`.
     pub granted_optional_permissions: &'a Permissions,
+    /// Whether the extension runs in private windows.
+    pub is_private_browsing_allowed: bool,
     /// The languages of the operating system, most preferred first, separated by commas, for a request of the i18n
     /// API. They go to no process before an extension asks, as a page cannot learn them.
     pub system_languages: &'a str,
@@ -408,6 +411,15 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
             Err(error) => Answer::Error(error),
         };
     }
+    if namespace == "proxy" && !browser_settings::is_function(function) {
+        let Some(listeners) = context.web_requests.filter(|_| !context.is_content_script) else {
+            return Answer::Error("The extension does not have the proxy permission".to_owned());
+        };
+        return match listeners.handle_proxy(context.document, function, &arguments) {
+            Ok(()) => Answer::Result("null".to_owned()),
+            Err(error) => Answer::Error(error),
+        };
+    }
     if namespace == "webRequest" {
         let Some(web_requests) = context.web_requests else {
             return Answer::Error("The extension does not have the webRequest permission".to_owned());
@@ -484,6 +496,10 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
     if browser_settings::is_namespace(namespace) {
         if context.is_content_script {
             return Answer::Error(format!("{namespace} is not available to content scripts"));
+        }
+        // INTEROP: The setting also applies to private windows, as in other browsers.
+        if namespace == "proxy" && function == "set" && !context.is_private_browsing_allowed {
+            return Answer::Error("proxy.settings requires private browsing permission.".to_owned());
         }
         return match browser_settings::handle(
             context.extension_id,
@@ -628,6 +644,8 @@ fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
         ) => Some(MAX_ARGUMENTS_LENGTH),
         ("webRequest", "addListener") => Some(MAX_WEB_REQUEST_FILTER_LENGTH),
         ("webRequest", "removeListener") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("proxy", "addListener") => Some(MAX_WEB_REQUEST_FILTER_LENGTH),
+        ("proxy", "removeListener") => Some(SMALL_ARGUMENTS_LENGTH),
         // NB: The filter of a listener may have many URL filters.
         ("webNavigation", "addListener") => Some(MAX_WEB_REQUEST_FILTER_LENGTH),
         ("webNavigation", "removeListener" | "getFrame" | "getAllFrames") => Some(SMALL_ARGUMENTS_LENGTH),
@@ -994,6 +1012,7 @@ mod tests {
             permissions: &NO_PERMISSIONS,
             optional_permissions: &NO_PERMISSIONS,
             granted_optional_permissions: &NO_PERMISSIONS,
+            is_private_browsing_allowed: false,
             system_languages: "",
             uninstall_url: None,
             native_messaging_directories: &[],

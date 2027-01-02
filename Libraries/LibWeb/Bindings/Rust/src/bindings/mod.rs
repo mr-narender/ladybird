@@ -41,7 +41,6 @@ pub(crate) mod iterable;
 pub(crate) mod lent_string;
 pub(crate) mod maplike;
 pub(crate) mod new_global_object;
-pub(crate) mod pending_exception;
 pub(crate) mod platform_object;
 pub(crate) mod promise;
 pub(crate) mod realm_data;
@@ -60,7 +59,7 @@ pub(crate) mod wrapper;
 pub(crate) mod wrapper_world;
 
 use ak::Utf16String;
-use libjs_rust::api::{ErrorKind, Gc, Realm, Throw, ThrowCompletionOr, Value, Vm};
+use libjs_rust::api::{ErrorKind, Gc, Realm, Throw, Value, Vm, log_exception_if_enabled};
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 
 use crate::bindings::world::BrandedCallContext;
@@ -105,7 +104,7 @@ impl<'vm> CallContext<'vm> {
 pub(crate) enum Exception {
     /// A value that JavaScript code threw.
     Thrown(Throw),
-    /// A simple exception with the message, which the bindings create in the current realm.
+    /// A simple exception with the message, which throw() creates in the realm of its context.
     TypeError(Utf16String),
     RangeError(Utf16String),
     /// A DOMException with the name, one of https://webidl.spec.whatwg.org/#dfn-error-names-table, and the message.
@@ -145,14 +144,14 @@ impl Exception {
         CallContext::new(vm, realm).with_brand(|cx| self.throw(cx))
     }
 
-    /// The exception as a completion of the realm of the context. A value that script of another wrapper world threw is
-    /// converted for the world of the realm, as StoredValue::load() converts a value.
+    /// The exception as a completion of the world of the context. A value that script of another wrapper world threw is
+    /// converted for that world, as StoredValue::load() converts a value.
     pub(crate) fn throw(self, cx: &BrandedCallContext<'_>) -> Throw {
         let vm = cx.vm();
         match self {
             Self::Thrown(throw) => Throw::new(world::value_for_world_of_realm(vm, cx.realm(), throw.value())),
-            Self::TypeError(message) => thrown(vm.throw_completion_with_utf16_message(ErrorKind::TypeError, message)),
-            Self::RangeError(message) => thrown(vm.throw_completion_with_utf16_message(ErrorKind::RangeError, message)),
+            Self::TypeError(message) => throw_new_error(cx, ErrorKind::TypeError, message),
+            Self::RangeError(message) => throw_new_error(cx, ErrorKind::RangeError, message),
             Self::Dom(name, message) => Throw::new(Value::from_object(dom_exception::create(
                 cx.realm(),
                 Utf16String::from_utf8(name),
@@ -162,11 +161,10 @@ impl Exception {
     }
 }
 
-fn thrown(completion: ThrowCompletionOr<()>) -> Throw {
-    match completion {
-        Err(throw) => throw,
-        Ok(()) => unreachable!("throwing a completion throws"),
-    }
+fn throw_new_error(cx: &BrandedCallContext<'_>, kind: ErrorKind, message: Utf16String) -> Throw {
+    let error = Value::from_object(kind.create(cx.vm(), cx.realm(), message));
+    log_exception_if_enabled(cx.vm(), error);
+    Throw::new(error)
 }
 
 pub(crate) type WebIdlResult<T> = Result<T, Exception>;

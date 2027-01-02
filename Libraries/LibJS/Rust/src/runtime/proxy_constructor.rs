@@ -4,25 +4,24 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use ak::Utf16FlyString;
-
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::NullableMember;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::common_property_names::NAMES;
-use crate::runtime::completion::{Must, ThrowCompletionOr};
+use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
-use crate::runtime::property_key::PropertyKey;
+use crate::runtime::native_function::{NativeClosure, NativeFunction, define_constructor, raw_native};
 use crate::runtime::proxy_object::ProxyObject;
 use crate::runtime::realm::Realm;
 use crate::runtime::static_properties::{length, method, static_property_table, string};
+use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 // 10.5.14 ProxyCreate ( target, handler ), https://tc39.es/ecma262/#sec-proxycreate
-pub(crate) fn proxy_create(vm: &Vm, target: Value, handler: Value) -> ThrowCompletionOr<Gc<ProxyObject>> {
+fn proxy_create(vm: &Vm, target: Value, handler: Value) -> ThrowCompletionOr<Gc<ProxyObject>> {
     let realm = vm.current_realm().expect("there is a current realm");
 
     // 1. If target is not an Object, throw a TypeError exception.
@@ -91,52 +90,52 @@ impl ProxyConstructor {
         let proxy = proxy_create(vm, target, handler)?;
 
         // 2. Let revokerClosure be a new Abstract Closure with no parameters that captures nothing and performs the following steps when called:
-        let revoker_closure = |_: &Vm, proxy: &Gc<ProxyObject>| -> ThrowCompletionOr<Value> {
-            // a. Let F be the active function object.
-
-            // b. Let p be F.[[RevocableProxy]].
-            // c. If p is null, return undefined.
-            if proxy.is_revoked() {
-                return Ok(Value::UNDEFINED);
-            }
-
-            // d. Set F.[[RevocableProxy]] to null.
-            // e. Assert: p is a Proxy object.
-            // f. Set p.[[ProxyTarget]] to null.
-            // g. Set p.[[ProxyHandler]] to null.
-            proxy.revoke();
-
-            // h. Return undefined.
-            Ok(Value::UNDEFINED)
-        };
-
         // 3. Let revoker be CreateBuiltinFunction(revokerClosure, 0, "", « [[RevocableProxy]] »).
         // 4. Set revoker.[[RevocableProxy]] to p.
-        let revoker = NativeFunction::create(
+        let revoker = NativeFunction::create_anonymous_closure(
             vm,
-            proxy,
-            revoker_closure,
+            Revoker {
+                proxy: NullableMember::new(Some(proxy)),
+            },
             0,
-            &PropertyKey::from(Utf16FlyString::default()),
-            None,
-            None,
-            None,
         );
 
         // 5. Let result be OrdinaryObjectCreate(%Object.prototype%).
-        let result = Object::create(vm, realm, Some(realm.object_prototype()));
+        let result = Object::create_with_premade_shape(vm, realm.intrinsics().proxy_revocable_shape(vm));
 
         // 6. Perform ! CreateDataPropertyOrThrow(result, "proxy", p).
-        result
-            .create_data_property_or_throw(vm, &NAMES.proxy, Value::from_object(proxy))
-            .must();
-
         // 7. Perform ! CreateDataPropertyOrThrow(result, "revoke", revoker).
-        result
-            .create_data_property_or_throw(vm, &NAMES.revoke, Value::from_object(revoker))
-            .must();
+        result.initialize_direct_values(&[Value::from_object(proxy), Value::from_object(revoker)]);
 
         // 8. Return result.
         Ok(Value::from_object(result))
+    }
+}
+
+/// Proxy.revocable: revokerClosure
+#[derive(Trace, Snapshot)]
+pub(crate) struct Revoker {
+    #[snapshot("[[RevocableProxy]]")]
+    proxy: NullableMember<ProxyObject>,
+}
+
+impl NativeClosure for Revoker {
+    fn call(&self, _: &Vm) -> ThrowCompletionOr<Value> {
+        // a. Let F be the active function object.
+
+        // b. Let p be F.[[RevocableProxy]].
+        // c. If p is null, return undefined.
+        // d. Set F.[[RevocableProxy]] to null.
+        let Some(proxy) = self.proxy.take() else {
+            return Ok(Value::UNDEFINED);
+        };
+
+        // e. Assert: p is a Proxy object.
+        // f. Set p.[[ProxyTarget]] to null.
+        // g. Set p.[[ProxyHandler]] to null.
+        proxy.revoke();
+
+        // h. Return undefined.
+        Ok(Value::UNDEFINED)
     }
 }

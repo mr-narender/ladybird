@@ -403,7 +403,7 @@ impl Pointers {
         let moves_along_an_axis = input.delta_x as f32 != 0.0 || input.delta_y as f32 != 0.0;
         let position = CssPixelPoint::from(input.position);
         let hit_and_latch = || {
-            let hit = HitTarget::find(vm, document, position, None)?;
+            let hit = HitTarget::find(vm, document, position)?;
             if moves_along_an_axis && hit.node.is_some() {
                 latch.set(vm, document, gesture_id, hit);
             }
@@ -450,7 +450,7 @@ impl Pointers {
                     };
                     child.handle_wheel(vm, &context, &input, operation.as_deref_mut(), outcome)
                 }
-                None => content.leave_to_another_process(container, position.into(), outcome),
+                None => content.leave_to_another_process(vm, container, position.into(), outcome),
             };
             trace.record(InputRoutingDecision::HandedToNestedNavigable, target.node);
             if result != EventResult::Dropped {
@@ -639,7 +639,7 @@ impl Pointers {
         if let Some((container, position)) = hit.content(vm, document, position) {
             let content = ContentPointers::of(container);
             let Some(child) = content.local() else {
-                return content.leave_to_another_process(container, position.into(), Some(outcome));
+                return content.leave_to_another_process(vm, container, position.into(), Some(outcome));
             };
             let input = WheelInput {
                 position: position.into(),

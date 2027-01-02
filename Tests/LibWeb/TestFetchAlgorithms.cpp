@@ -66,7 +66,6 @@
 #include <LibWeb/Streams/ReadableStreamDefaultReader.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
-#include <LibWeb/WebIDL/DOMException.h>
 
 using Web::Fetch::Engine::FetchBodyDeliveryGate;
 using Web::Fetch::Engine::FetchByteChannel;
@@ -572,7 +571,7 @@ static FetchAlgorithms::RequestBodyReader create_request_body_reader(Web::HTML::
     auto stream = Web::Streams::ReadableStream::create(settings);
     stream->set_up_with_byte_reading_support(pull);
     set_up_stream(stream);
-    auto reader = MUST(stream->get_a_reader());
+    auto reader = GC::Ref { *stream->get_a_reader() };
     return { Web::Fetch::Infrastructure::Body::create(stream), reader };
 }
 
@@ -696,7 +695,7 @@ TEST_CASE(a_request_body_without_a_source_is_read_from_its_stream_until_its_end)
     auto record = make_ref_counted<UploadCalls>();
     auto input = upload_algorithms(heap, record);
     input.request_body_reader = create_request_body_reader(*harness.settings, [](auto& stream) {
-        MUST(stream.enqueue_bytes("hello"sv.bytes()));
+        stream.enqueue_bytes("hello"sv.bytes());
         stream.close();
     });
     auto request = harness.create_request();
@@ -726,7 +725,7 @@ TEST_CASE(an_error_from_a_request_body_stream_aborts_or_terminates_the_fetch)
         FetchEventSink { controller }.handle_event(ReadRequestBodyStream {});
         return controller;
     };
-    auto aborted = fetch_with_a_body_stream_errored_with([](auto& stream) { stream.error(Web::WebIDL::AbortError::create("The body was aborted"_utf16)); });
+    auto aborted = fetch_with_a_body_stream_errored_with([](auto& stream) { stream.error_with_abort_error("The body was aborted"_utf16); });
     auto terminated = fetch_with_a_body_stream_errored_with([](auto& stream) { stream.error_with_type_error("The body failed"_utf16); });
 
     harness.run_tasks_until(GC::create_function(heap, GC::captures(aborted, terminated), [](auto& aborted, auto& terminated) {
@@ -784,8 +783,8 @@ TEST_CASE(the_stream_of_a_request_body_sent_from_its_source_is_read_to_its_end_a
     auto fetch_with_a_body_stream = [&](NonnullRefPtr<UploadCalls> const& record) {
         auto input = upload_algorithms(heap, record);
         input.request_body_reader = create_request_body_reader(*harness.settings, [](auto& stream) {
-            MUST(stream.enqueue_bytes("hel"sv.bytes()));
-            MUST(stream.enqueue_bytes("lo"sv.bytes()));
+            stream.enqueue_bytes("hel"sv.bytes());
+            stream.enqueue_bytes("lo"sv.bytes());
             stream.close();
         });
         auto request = harness.create_request();
@@ -861,7 +860,7 @@ TEST_CASE(a_request_body_sent_without_a_network_request_has_its_stream_read_to_i
         record->calls.append(response->is_network_error() ? "network error" : "response");
     });
     input.request_body_reader = create_request_body_reader(*harness.settings, [](auto& stream) {
-        MUST(stream.enqueue_bytes("hello"sv.bytes()));
+        stream.enqueue_bytes("hello"sv.bytes());
         stream.close();
     });
     auto stream = input.request_body_reader->body->stream();
@@ -3186,12 +3185,14 @@ static GC::Ref<Web::DOM::Document> create_document_of_page(Web::Page& page)
     return *traversable->active_document();
 }
 
-// One of each network activity, of the RequestServer request with the id.
-static Vector<TransportActivity> each_network_activity(u64 request_id)
+// One of each network activity. Requests of several RequestServers can have the same request ID.
+static Vector<TransportActivity> each_network_activity(u64 transport_id)
 {
+    Web::Fetch::Engine::RequestId const request_id { 1 };
     Vector<TransportActivity> activities;
     activities.append({
-        .request_id = Web::Fetch::Engine::RequestId { request_id },
+        .request_id = request_id,
+        .transport_id = Web::Fetch::Engine::TransportId { transport_id },
         .activity = TransportActivity::RequestStarted {
             .url = URL::Parser::basic_parse("https://example.com/upload"sv).release_value(),
             .method = "POST",
@@ -3204,7 +3205,8 @@ static Vector<TransportActivity> each_network_activity(u64 request_id)
         },
     });
     activities.append({
-        .request_id = Web::Fetch::Engine::RequestId { request_id },
+        .request_id = request_id,
+        .transport_id = Web::Fetch::Engine::TransportId { transport_id },
         .activity = TransportActivity::ResponseHeaders {
             .status_code = 200,
             .reason_phrase = "OK"_string,
@@ -3213,11 +3215,13 @@ static Vector<TransportActivity> each_network_activity(u64 request_id)
         },
     });
     activities.append({
-        .request_id = Web::Fetch::Engine::RequestId { request_id },
+        .request_id = request_id,
+        .transport_id = Web::Fetch::Engine::TransportId { transport_id },
         .activity = TransportActivity::ResponseBodyBytes { Core::ImmutableBytes::adopt(MUST(ByteBuffer::copy("world"sv.bytes()))) },
     });
     activities.append({
-        .request_id = Web::Fetch::Engine::RequestId { request_id },
+        .request_id = request_id,
+        .transport_id = Web::Fetch::Engine::TransportId { transport_id },
         .activity = TransportActivity::RequestFinished {
             .total_size = 5,
             .timing_info = { .encoded_body_size = 5 },

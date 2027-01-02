@@ -6,8 +6,8 @@
 
 use core::cell::RefCell;
 
-use ak::Utf16String;
 use libgc_api::Trace;
+use libsnapshot_rust::{Loader, Snapshot};
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -18,18 +18,18 @@ use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::realm::Realm;
 use crate::unicode::intl as unicode;
-use crate::utf16::Utf16View;
 
 /// 19.5 Segments Objects, https://tc39.es/ecma402/#sec-segments-objects
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Intl.Segments", after = Segments::set_loaded_text)]
 pub struct Segments {
     base: Object,
     #[gc(untraced)]
+    #[snapshot("[[SegmentsSegmenter]]")]
     segments_segmenter: RefCell<Option<unicode::Segmenter>>, // [[SegmentsSegmenter]]
-    segments_string_value: RecordedCell<Gc<PrimitiveString>>, // [[SegmentsStringValue]]
-    #[gc(untraced)]
-    segments_string: Utf16String,          // [[SegmentsString]]
+    #[snapshot("[[SegmentsString]]")]
+    segments_string: RecordedCell<Gc<PrimitiveString>>, // [[SegmentsString]]
 }
 
 define_cell!(
@@ -56,6 +56,12 @@ impl ExternalMemorySize for Segments {
 }
 
 impl Segments {
+    fn set_loaded_text(&self, _: &mut Loader<'_>) {
+        if let Some(segmenter) = self.segments_segmenter.borrow_mut().as_mut() {
+            segmenter.set_segmented_text(self.segments_string.get().resolved_utf16_string_view());
+        }
+    }
+
     // 19.5.1 CreateSegmentsObject ( segmenter, string ), https://tc39.es/ecma402/#sec-createsegmentsobject
     /// `segmenter` is a copy of the ICU segmenter of the Intl.Segmenter, which the Segments object owns.
     pub fn create(
@@ -69,8 +75,7 @@ impl Segments {
         // 3. Set segments.[[SegmentsSegmenter]] to segmenter.
         // 4. Set segments.[[SegmentsString]] to string.
         // 5. Return segments.
-        let segments_string = string.utf16_string();
-        segmenter.set_segmented_text(Utf16View::of_string(&segments_string));
+        segmenter.set_segmented_text(string.resolved_utf16_string_view());
         vm.heap().did_allocate_external_memory(segmenter.memory_size());
         realm.create_object(vm, |_| Segments {
             base: Object::new_with_prototype(
@@ -81,8 +86,7 @@ impl Segments {
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
             segments_segmenter: RefCell::new(Some(segmenter)),
-            segments_string_value: RecordedCell::new(string),
-            segments_string,
+            segments_string: RecordedCell::new(string),
         })
     }
 
@@ -99,11 +103,7 @@ impl Segments {
             .clone_segmenter()
     }
 
-    pub fn segments_primitive_string(&self) -> Gc<PrimitiveString> {
-        self.segments_string_value.get()
-    }
-
-    pub fn segments_string(&self) -> Utf16String {
-        self.segments_string.clone()
+    pub fn segments_string(&self) -> Gc<PrimitiveString> {
+        self.segments_string.get()
     }
 }

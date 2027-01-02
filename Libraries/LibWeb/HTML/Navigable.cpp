@@ -17,7 +17,6 @@
 #include <LibWeb/HTML/SourceSnapshotParams.h>
 #include <LibWeb/HTML/TokenizedFeatures.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/WebIDL/DOMException.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/WebViewHints.h>
@@ -96,38 +95,6 @@ PermissionsPolicy::PermissionsPolicy Navigable::create_a_permissions_policy_from
     return PermissionsPolicy::create_a_permissions_policy_for_a_navigable_from_response(container, origin, response_header_list);
 }
 
-bool Navigable::is_ancestor_of(Navigable const& other) const
-{
-    return DOM::RustFFI::rust_html_navigable_is_ancestor_of(const_cast<Navigable*>(this), const_cast<Navigable*>(&other));
-}
-
-// The currently focused area of the walk from this navigable down, as far as this page holds it. Other processes can
-// host the documents on the way to the tab's focused navigable. The walk then resumes at the nearest navigable above the
-// focused navigable that this page hosts, or ends at the nearest container this page holds.
-GC::Ptr<DOM::Node> Navigable::currently_focused_area_shown_by_focused_navigable()
-{
-    if (!page().client().has_focus())
-        return nullptr;
-    return focused_area_shown_by_focused_navigable_regardless_of_system_focus();
-}
-
-GC::Ptr<DOM::Node> Navigable::focused_area_shown_by_focused_navigable_regardless_of_system_focus()
-{
-    auto focused_navigable = page().focused_navigable();
-    if (!focused_navigable || (focused_navigable.ptr() != this && !is_ancestor_of(*focused_navigable)))
-        return nullptr;
-
-    for (auto navigable = focused_navigable; navigable; navigable = navigable->parent()) {
-        if (auto* local_navigable = as_if<LocalNavigable>(*navigable))
-            return local_navigable->focused_area_regardless_of_system_focus();
-        if (navigable.ptr() == this)
-            return nullptr;
-        if (auto container = navigable->container())
-            return container;
-    }
-    return nullptr;
-}
-
 void append_navigable(void* navigables, Navigable* navigable)
 {
     static_cast<Vector<GC::Root<Navigable>>*>(navigables)->append(*navigable);
@@ -180,7 +147,7 @@ GC::Ref<Navigable> Navigable::top_level_traversable()
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-WebIDL::ExceptionOr<void> Navigable::navigate(NavigateParams params)
+bool Navigable::navigate(NavigateParams params)
 {
     auto url = params.url.to_rust();
     DOM::RustFFI::NavigateParams rust_params {
@@ -197,9 +164,7 @@ WebIDL::ExceptionOr<void> Navigable::navigate(NavigateParams params)
         .has_response = params.response != nullptr,
         .has_form_data_entry_list = params.form_data_entry_list.has_value(),
     };
-    if (!DOM::RustFFI::rust_html_navigate(this, &url, params.source_document.ptr(), &rust_params))
-        return WebIDL::SecurityError::create("Source document's node navigable is not allowed to navigate"_utf16);
-    return {};
+    return DOM::RustFFI::rust_html_navigate(this, &url, params.source_document.ptr(), &rust_params);
 }
 
 static DOM::RustFFI::SourceSnapshotParams source_snapshot_params_to_rust(SourceSnapshotParams const& params)
@@ -400,11 +365,6 @@ void web_html_remote_navigable_active_document_origin(HTML::Navigable* navigable
 {
     if (auto origin = as<HTML::RemoteNavigable>(*navigable).active_document_origin(); origin.has_value())
         URL::RustIntegration::lend_origin_to_ffi(*origin, [&](auto const& ffi_origin) { receive(context, &ffi_origin); });
-}
-
-Node* web_html_navigable_currently_focused_area_shown_by_focused_navigable(HTML::Navigable* navigable)
-{
-    return navigable->currently_focused_area_shown_by_focused_navigable().ptr();
 }
 
 HTML::SandboxingFlagSet web_html_remote_navigable_active_document_sandboxing_flag_set(HTML::Navigable* navigable)

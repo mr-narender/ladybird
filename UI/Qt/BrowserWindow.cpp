@@ -12,6 +12,7 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/Platform.h>
 #include <AK/StdLibExtras.h>
+#include <AK/TemporaryChange.h>
 #include <AK/TypeCasts.h>
 #include <AK/Vector.h>
 #include <LibCore/BrowserVersion.h>
@@ -581,7 +582,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     });
 
     if (hub_view_id.has_value()) {
-        create_new_tab(Web::HTML::ActivateTab::Yes, hub_view_id);
+        create_new_tab(Web::HTML::ActivateTab::Yes, TabLocation::end(), *hub_view_id);
     } else {
         for (size_t i = 0; i < initial_urls.size(); ++i)
             create_new_tab((i == 0) ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, TabLocation::end());
@@ -795,16 +796,18 @@ enum class TabLayoutChoice : u8 {
     AlongTheTop,
     DownTheLeftSide,
     DownTheRightSide,
-    InTheSidebar,
+    InTheLeftSidebar,
+    InTheRightSidebar,
 };
 
 static TabLayoutChoice tab_layout_choice(WebView::TabSettings const& tab_settings)
 {
     if (!tab_settings.vertical_tabs_enabled)
         return TabLayoutChoice::AlongTheTop;
+    auto on_right = tab_settings.vertical_tabs_position == WebView::VerticalTabsPosition::Right;
     if (tab_settings.everything_in_sidebar)
-        return TabLayoutChoice::InTheSidebar;
-    return tab_settings.vertical_tabs_position == WebView::VerticalTabsPosition::Right ? TabLayoutChoice::DownTheRightSide : TabLayoutChoice::DownTheLeftSide;
+        return on_right ? TabLayoutChoice::InTheRightSidebar : TabLayoutChoice::InTheLeftSidebar;
+    return on_right ? TabLayoutChoice::DownTheRightSide : TabLayoutChoice::DownTheLeftSide;
 }
 
 void BrowserWindow::initialize_window_context_menu()
@@ -840,10 +843,10 @@ void BrowserWindow::initialize_window_context_menu()
         QObject::connect(action, &QAction::triggered, this, [choice] {
             auto tab_settings = Application::settings().tab_settings();
             tab_settings.vertical_tabs_enabled = choice != TabLayoutChoice::AlongTheTop;
-            tab_settings.everything_in_sidebar = choice == TabLayoutChoice::InTheSidebar;
-            if (choice == TabLayoutChoice::DownTheLeftSide)
+            tab_settings.everything_in_sidebar = first_is_one_of(choice, TabLayoutChoice::InTheLeftSidebar, TabLayoutChoice::InTheRightSidebar);
+            if (first_is_one_of(choice, TabLayoutChoice::DownTheLeftSide, TabLayoutChoice::InTheLeftSidebar))
                 tab_settings.vertical_tabs_position = WebView::VerticalTabsPosition::Left;
-            else if (choice == TabLayoutChoice::DownTheRightSide)
+            else if (first_is_one_of(choice, TabLayoutChoice::DownTheRightSide, TabLayoutChoice::InTheRightSidebar))
                 tab_settings.vertical_tabs_position = WebView::VerticalTabsPosition::Right;
             Application::settings().set_tab_settings(tab_settings);
         });
@@ -851,7 +854,8 @@ void BrowserWindow::initialize_window_context_menu()
     add_tab_layout("Along the &Top", TabLayoutChoice::AlongTheTop);
     add_tab_layout("Down the &Left Side", TabLayoutChoice::DownTheLeftSide);
     add_tab_layout("Down the &Right Side", TabLayoutChoice::DownTheRightSide);
-    add_tab_layout("In the &Sidebar", TabLayoutChoice::InTheSidebar);
+    add_tab_layout("In the Left &Sidebar", TabLayoutChoice::InTheLeftSidebar);
+    add_tab_layout("In the Right S&idebar", TabLayoutChoice::InTheRightSidebar);
 }
 
 void BrowserWindow::show_window_context_menu(QPoint global_position)
@@ -871,9 +875,7 @@ void BrowserWindow::update_tabs_display()
 
     // Each window's sidebar stays open or collapsed as the user left it there. The setting is the state a new window
     // starts in, and every window takes it again when the layout changes, since that can open the sidebar to show it.
-    // NB: With everything in the sidebar, the sidebar is on the left, beside the traffic lights.
-    auto position = settings.everything_in_sidebar ? WebView::VerticalTabsPosition::Left : settings.vertical_tabs_position;
-    SidebarLayout layout { settings.vertical_tabs_enabled, settings.everything_in_sidebar, position };
+    SidebarLayout layout { settings.vertical_tabs_enabled, settings.everything_in_sidebar, settings.vertical_tabs_position };
     if (m_sidebar_layout != layout) {
         m_sidebar_layout = layout;
         m_sidebar_expanded = settings.vertical_tabs_expanded;
@@ -884,7 +886,7 @@ void BrowserWindow::update_tabs_display()
     m_tabs_container->set_vertical_tabs_enabled(settings.vertical_tabs_enabled);
     m_tabs_container->set_vertical_tabs_expanded(m_sidebar_expanded);
     m_tabs_container->set_vertical_tabs_expand_on_hover(settings.vertical_tabs_expand_on_hover);
-    m_tabs_container->set_vertical_tabs_position(position);
+    m_tabs_container->set_vertical_tabs_position(settings.vertical_tabs_position);
     m_tabs_container->set_everything_in_sidebar(settings.everything_in_sidebar);
     m_tabs_container->tab_bar()->set_horizontal_tab_min_width_preset(settings.horizontal_tab_min_width_preset);
 }
@@ -958,10 +960,11 @@ void BrowserWindow::duplicate_tab(Tab& source_tab, Web::HTML::ActivateTab activa
     auto fallback_url = source_tab.url();
 
     if (history.has_value() && history_step.has_value()) {
-        auto step_index = history->used_steps.find_first_index(*history_step);
-        if (!step_index.has_value())
+        // NB: The snapshot has no steps of frames. At one of them, the tab displays the last entry before it.
+        auto step_of_tab = history->used_steps.last_matching([&](auto step) { return step <= *history_step; });
+        if (!step_of_tab.has_value())
             return;
-        history->current_used_step_index = *step_index;
+        history->current_used_step_index = history->used_steps.find_first_index(*step_of_tab).value();
 
         auto top_level_entry = history->entries.last_matching([&](auto const& entry) { return entry.step <= *history_step; });
         if (top_level_entry.has_value())
@@ -1074,25 +1077,10 @@ Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int 
     return *tab;
 }
 
-Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, Optional<u64> hub_view_id)
+Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation location, u64 hub_view_id)
 {
     cancel_window_close_preflight();
-    if (!hub_view_id.has_value())
-        return create_new_tab(activate_tab, TabLocation::end());
-
-    auto* tab = new Tab(this, hub_view_id);
-
-    // FIXME: Merge with other overload
-    if (m_current_tab == nullptr) {
-        set_current_tab(tab);
-    }
-
-    m_tabs_container->add_tab(tab, "New Tab");
-    if (activate_tab == Web::HTML::ActivateTab::Yes)
-        m_tabs_container->set_current_tab(tab);
-
-    initialize_tab(tab);
-    return *tab;
+    return insert_new_tab(*new Tab(this, hub_view_id), activate_tab, location, {});
 }
 
 FullscreenMode& BrowserWindow::fullscreen_mode()
@@ -1241,6 +1229,11 @@ Tab& BrowserWindow::insert_new_tab(Tab& new_tab, Web::HTML::ActivateTab activate
     auto batch = batch_reports_to_hub();
     auto* tab = &new_tab;
 
+    // NB: Any other location only says where the tab goes. Closing the tab returns to the one the user was on.
+    auto* opener = location.kind() == TabLocation::Kind::AfterOpener && location.tab() ? location.tab() : m_current_tab;
+    if (activate_tab == Web::HTML::ActivateTab::Yes || location.kind() == TabLocation::Kind::AfterOpener)
+        tab->set_opener(opener);
+
     if (m_current_tab == nullptr) {
         set_current_tab(tab);
     }
@@ -1249,11 +1242,13 @@ Tab& BrowserWindow::insert_new_tab(Tab& new_tab, Web::HTML::ActivateTab activate
     switch (location.kind()) {
     case TabLocation::Kind::End:
         break;
-    case TabLocation::Kind::AfterCurrentTab:
-        insertion_index = constrain_insertion_index(m_tabs_container->current_index() + 1, false);
-        // Tabs opened in the background line up after the current tab in the order they were opened.
-        if (activate_tab == Web::HTML::ActivateTab::No) {
-            while (insertion_index < m_tabs_container->count() && m_background_tabs_from_current_tab.contains([&](auto const& background_tab) { return background_tab == m_tabs_container->tab(insertion_index); }))
+    case TabLocation::Kind::AfterOpener:
+        insertion_index = constrain_insertion_index(tab_index(opener) + 1, false);
+        // Tabs opened in the background line up after their opener in the order they were opened.
+        if (activate_tab == Web::HTML::ActivateTab::No && opener) {
+            auto background_tab_batch = opener->batch_for_opened_tabs();
+            tab->set_background_tab_batch(background_tab_batch);
+            while (insertion_index < tab_count() && tab_at(insertion_index)->background_tab_batch() == background_tab_batch)
                 ++insertion_index;
         }
         break;
@@ -1272,8 +1267,6 @@ Tab& BrowserWindow::insert_new_tab(Tab& new_tab, Web::HTML::ActivateTab activate
 
     if (activate_tab == Web::HTML::ActivateTab::Yes)
         m_tabs_container->set_current_tab(tab);
-    else if (location.kind() == TabLocation::Kind::AfterCurrentTab)
-        m_background_tabs_from_current_tab.append(tab);
 
     initialize_tab(tab, AK::move(reopened));
 
@@ -1357,7 +1350,7 @@ void BrowserWindow::initialize_tab_view(Tab* tab)
                 raise_window_after_fullscreen_exit(popup_window, *this);
 #endif
         } else {
-            create_new_tab(activate_tab, hub_view_id);
+            create_new_tab(activate_tab, TabLocation::after_opener(tab), hub_view_id);
         }
     };
 }
@@ -1518,10 +1511,14 @@ void BrowserWindow::set_current_tab(Tab* tab)
         m_current_tab->close_popovers();
         m_current_tab->view().set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
         m_current_tab->view().set_current_tab_of_window(false);
+        // Once the user moves on to an unrelated tab, closing this one no longer goes back to its opener.
+        if (tab && !m_is_selecting_tab_for_close_check)
+            m_current_tab->forget_opener_if_unrelated_to(*tab);
     }
 
     m_current_tab = tab;
-    m_background_tabs_from_current_tab.clear();
+    if (tab && !m_is_selecting_tab_for_close_check)
+        tab->start_batch_for_opened_tabs();
     m_tabs_container->show_page_of(tab);
     update_extension_side_panel_header();
 
@@ -1538,6 +1535,13 @@ void BrowserWindow::set_current_tab(Tab* tab)
     reposition_page_cards();
     Application::the().report_active_view();
     report_window_to_hub();
+}
+
+// Selects a tab on behalf of a close check, which doesn't count as the user moving on from the current one.
+void BrowserWindow::select_tab_for_close_check(Tab& tab)
+{
+    TemporaryChange selecting { m_is_selecting_tab_for_close_check, true };
+    m_tabs_container->set_current_tab(&tab);
 }
 
 void BrowserWindow::show_page_card(PageCardSlot slot, QString const& title, QString const& text, Vector<PageCard::Button> buttons)
@@ -1646,6 +1650,33 @@ void BrowserWindow::restore_extension_values(SavedSessionValues& values)
     values.restore(hub_window_key());
 }
 
+static Tab* tab_to_select_when_closing(BrowserWindow& window, int index)
+{
+    auto* tab = window.tab_at(index);
+    // A review goes back to the page it reports, whatever else was opened from it or chosen by an extension.
+    if (tab->is_in_report_review() && window.tab_index(tab->opener()) >= 0)
+        return tab->opener();
+
+    // An extension's choice takes precedence as long as the tab is still in this window.
+    if (auto successor = tab->view().tab_successor(); successor.has_value()) {
+        for (int i = 0; i < window.tab_count(); ++i) {
+            if (auto* next = window.tab_at(i); next && next->last_view_id() == successor)
+                return next;
+        }
+    }
+
+    // Keep reading links in order, those opened from this tab first, then go back to the tab they were opened from.
+    if (index + 1 < window.tab_count()) {
+        auto* next = window.tab_at(index + 1);
+        if (auto batch = next->background_tab_batch(); batch.has_value()) {
+            auto is_next_in_batch = batch == tab->background_tab_batch() && next->opener() == tab->opener();
+            if (next->opener() == tab || is_next_in_batch)
+                return next;
+        }
+    }
+    return tab->opener();
+}
+
 bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for_reopening, CloseForExtension for_extension)
 {
     // The window's download prompt runs an event loop. Removing its last tab here
@@ -1679,18 +1710,21 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
         extension_values = keep_tab_values(*tab);
     {
         auto batch = batch_reports_to_hub();
-        // An extension can name the tab to select on close. It may have moved or closed since
-        // the Hub last told us, so only select it if it is still in this window.
-        if (tab == m_current_tab && tab->is_loaded() && tab->view().tab_successor().has_value()) {
-            auto successor = *tab->view().tab_successor();
-            for (int i = 0; i < m_tabs_container->count(); ++i) {
-                if (auto* next = tab_at(i); next && next->last_view_id() == successor) {
-                    m_tabs_container->set_current_index(i);
-                    break;
-                }
-            }
+        // NB: Selecting another tab can make this one forget its opener.
+        auto* opener = tab->opener();
+        if (tab == m_current_tab) {
+            if (auto* next = tab_to_select_when_closing(*this, index))
+                m_tabs_container->set_current_tab(next);
         }
         m_tabs_container->remove_tab(index);
+        // The links opened from this tab take its place among those it was opened with.
+        for (int i = 0; i < tab_count(); ++i) {
+            if (auto* link = tab_at(i); link->opener() == tab && link->background_tab_batch().has_value()) {
+                link->set_opener(opener);
+                if (tab->background_tab_batch().has_value())
+                    link->set_background_tab_batch(tab->background_tab_batch());
+            }
+        }
     }
     if (auto session_tab_id = tab->session_tab_id(); session_tab_id.has_value()) {
         SessionStore::TabClosed closed {
@@ -1756,15 +1790,15 @@ void BrowserWindow::discard_tab(Tab& tab, u64 generation)
     };
     auto* discarded_tab = new Tab(this, AK::move(deferred_tab));
     discarded_tab->set_needs_attention(tab.needs_attention());
-    // NB: The tab that stands in for the discarded one takes its place among the tabs that the window and other tabs
-    //     refer to, such as the background tabs opened from the current tab, which new ones open after.
-    for (auto& background_tab : m_background_tabs_from_current_tab) {
-        if (background_tab == &tab)
-            background_tab = discarded_tab;
-    }
-    for (int i = 0; i < m_tabs_container->count(); ++i) {
-        if (auto* other_tab = m_tabs_container->tab(i))
-            other_tab->did_replace_tab(tab, *discarded_tab);
+    discarded_tab->set_opener(tab.opener());
+    discarded_tab->set_background_tab_batch(tab.background_tab_batch());
+    // NB: A tab opened from this one may be in another window.
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        auto* window = as_if<BrowserWindow>(widget);
+        if (!window)
+            continue;
+        for (int i = 0; i < window->tab_count(); ++i)
+            window->tab_at(i)->did_replace_tab(tab, *discarded_tab);
     }
 
     uninitialize_tab(&tab);
@@ -2050,7 +2084,7 @@ private:
             }
 
             // Only a visible page can ask to stay.
-            tab_widget.set_current_tab(tab);
+            window.select_tab_for_close_check(*tab);
             operation->m_should_restore_selection = true;
 
             tab->request_close([window = QPointer { &window }, operation = AK::move(operation)](Tab& tab, Tab::CloseDecision decision) mutable {
@@ -2088,7 +2122,7 @@ private:
     void restore_selection(BrowserWindow& window)
     {
         if (m_should_restore_selection && m_destination_tab && window.tab_index(m_destination_tab) >= 0)
-            window.tab_widget().set_current_tab(m_destination_tab);
+            window.select_tab_for_close_check(*m_destination_tab);
     }
 
     Vector<QPointer<Tab>> m_remaining_tabs;
@@ -2414,14 +2448,7 @@ void BrowserWindow::toggle_window_maximized()
 
 bool BrowserWindow::start_window_move()
 {
-    auto* handle = windowHandle();
-    if (!handle)
-        return false;
-#if defined(AK_OS_MACOS)
-    if (start_appkit_window_drag(*this))
-        return true;
-#endif
-    return handle->startSystemMove();
+    return m_tabs_container->start_window_move();
 }
 
 void BrowserWindow::set_always_on_top(bool always_on_top)
@@ -2764,9 +2791,8 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
         if (auto edges = resize_edges_for_position(position); edges & (Qt::LeftEdge | Qt::RightEdge)) {
             // NB: Even if the resize does not start, a press here must not reach the button and close the window.
             if (is_press) {
-                auto* handle = windowHandle();
-                if (handle && event->type() == QEvent::MouseButtonPress && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton)
-                    handle->startSystemResize(edges);
+                if (event->type() == QEvent::MouseButtonPress && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton)
+                    m_tabs_container->start_window_resize(edges);
                 return true;
             }
             is_button = false;
@@ -2790,11 +2816,8 @@ bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
 
     auto edges = uses_client_side_decorations() ? resize_edges_for_position(position) : Qt::Edges {};
     if (event->type() == QEvent::MouseButtonPress && !isMaximized() && !isFullScreen()) {
-        if (edges != Qt::Edges {}) {
-            auto* handle = windowHandle();
-            if (handle && handle->startSystemResize(edges))
-                return true;
-        }
+        if (edges != Qt::Edges {} && m_tabs_container->start_window_resize(edges))
+            return true;
     }
 
     if (is_empty_window_drag_region(*widget, mouse_event->position().toPoint()) && !isFullScreen()) {
@@ -3355,7 +3378,7 @@ void BrowserWindow::request_close_preflight(Function<void(bool approved)> on_com
 
             // A page only prompts while it's shown, so only tabs whose pages listen for beforeunload are switched to.
             if (tab->is_loaded() && tab->view().needs_beforeunload_check())
-                activate_tab(index);
+                select_tab_for_close_check(*tab);
             tab->request_window_close_preflight([window = QPointer { this }, on_complete = AK::move(on_complete)](bool approved) {
                 if (window)
                     on_complete(approved);
@@ -3373,21 +3396,15 @@ void BrowserWindow::request_close_preflight(Function<void(bool approved)> on_com
                 return;
             weak_this->m_window_close_approved = true;
             auto on_complete = AK::move(weak_this->m_window_close_preflight_on_complete);
-            if (auto* original_tab = weak_this->m_window_close_original_active_tab.data()) {
-                auto index = weak_this->tab_index(original_tab);
-                if (index >= 0)
-                    weak_this->activate_tab(index);
-            }
+            if (auto* original_tab = weak_this->m_window_close_original_active_tab.data())
+                weak_this->select_tab_for_close_check(*original_tab);
             on_complete(true);
         },
         [weak_this] {
             if (!weak_this)
                 return;
-            if (auto* original_tab = weak_this->m_window_close_original_active_tab.data()) {
-                auto index = weak_this->tab_index(original_tab);
-                if (index >= 0)
-                    weak_this->activate_tab(index);
-            }
+            if (auto* original_tab = weak_this->m_window_close_original_active_tab.data())
+                weak_this->select_tab_for_close_check(*original_tab);
             weak_this->m_window_close_active_tab_index.clear();
             weak_this->m_window_close_original_active_tab = nullptr;
             weak_this->for_each_tab([](auto& tab) {
@@ -3408,11 +3425,8 @@ void BrowserWindow::cancel_window_close_preflight()
     if (!m_window_close_approved)
         return;
 
-    if (auto* original_tab = m_window_close_original_active_tab.data()) {
-        auto index = tab_index(original_tab);
-        if (index >= 0)
-            activate_tab(index);
-    }
+    if (auto* original_tab = m_window_close_original_active_tab.data())
+        select_tab_for_close_check(*original_tab);
     m_window_close_approved = false;
     m_window_close_active_tab_index.clear();
     m_window_close_original_active_tab = nullptr;
@@ -3424,8 +3438,7 @@ void BrowserWindow::cancel_window_close_preflight()
 void BrowserWindow::on_tab_navigated_by_user(Tab& tab)
 {
     // The user is moving on from the page that the background tabs were opened from.
-    if (&tab == m_current_tab)
-        m_background_tabs_from_current_tab.clear();
+    tab.start_batch_for_opened_tabs();
 }
 
 }

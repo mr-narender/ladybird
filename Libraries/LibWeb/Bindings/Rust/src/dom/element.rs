@@ -559,14 +559,14 @@ pub(crate) fn set_attribute_node(
     // The setAttributeNode(attr) and setAttributeNodeNS(attr) methods steps are to return the result of setting an
     // attribute given attr and this.
     attribute_map(this, cx);
-    let mut exception = HookException::new();
+    let mut exception = HookException::None;
     match dom_bindings::set_attribute_node(cx, this.cell(), attr.cell(), &mut exception) {
         Ok(old_attr) => Ok(old_attr.map(node_of)),
         Err(SetAnAttributeResult::InUseAttribute) => Err(Exception::dom(
             "InUseAttributeError",
             "Attribute must not already be in use",
         )),
-        Err(SetAnAttributeResult::Thrown) => Err(hook_exception(cx.vm(), &mut exception)),
+        Err(SetAnAttributeResult::Thrown) => Err(hook_exception(exception)),
         Err(SetAnAttributeResult::Done) => unreachable!("setting an attribute that ends returns the old attribute"),
     }
 }
@@ -1322,7 +1322,7 @@ fn node_is_a(node: &DomNode, cx: impl OnMainThread, class: NodeClassId) -> bool 
 }
 
 /// The outerHTML setter steps that follow the get trusted type compliant input algorithm.
-fn set_outer_html_to_compliant_input(
+pub(crate) fn set_outer_html_to_compliant_input(
     this: &DomNode,
     cx: impl OnMainThread,
     compliant_string: &Utf16String,
@@ -1501,18 +1501,4 @@ pub(crate) fn is_html_element_of_html_document(element: &DomNode, cx: impl OnMai
     !is_in_xml_document(element)
         && Utf16View::of_fly_string(&local_name) == "html"
         && namespace.is_some_and(|namespace| Utf16View::of_fly_string(&namespace) == HTML_NAMESPACE)
-}
-
-/// Sets the outerHTML of the element for C++, which has no Trusted Types step: false if the steps threw.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_dom_element_set_outer_html(element: &NodeCell, html: usize) -> bool {
-    // SAFETY: C++ gives its reference to the string.
-    let html = unsafe { Utf16String::from_raw_owned(html) };
-    // SAFETY: Guaranteed by the caller.
-    let cx = unsafe { OnMainThreadByContract::new() };
-    set_outer_html_to_compliant_input(&node_of(element), cx, &html, None).is_ok()
 }

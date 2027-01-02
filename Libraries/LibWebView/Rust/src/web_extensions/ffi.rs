@@ -37,6 +37,7 @@ use super::parse_url;
 use super::permission_text;
 use super::permissions;
 use super::popup;
+use super::proxy::{self, Fallback};
 use super::registered_content_scripts::{self, ExtensionFileSource, RegisteredContentScripts, UserScript};
 use super::registry::{
     self, ContentScriptFile, Extension, ExtensionRegistry, InstallError, InstalledChange, ProfileOwnership,
@@ -50,9 +51,11 @@ use super::toolbar;
 use super::ui_text::{MAX_NAME_LENGTH, MAX_TEXT_LENGTH, sanitize_ui_text};
 use super::web_accessible_resources::Requester;
 use super::web_navigation::{self, Frame, NavigationInfo, WebNavigationListeners};
-use super::web_request::{self, DocumentKey, RequestInfo, RequestPlace, WebRequestListeners};
+use super::web_request::{self, DocumentKey, PrimedListeners, RequestInfo, RequestPlace, WebRequestListeners};
 use super::window_model::{self, Bounds, Event, Report, WindowModel, WindowState};
 use super::windows;
+
+use libhttp_rust::proxy::{Proxy, ProxyType};
 
 type OnString = unsafe extern "C" fn(ctx: *mut c_void, string: FfiBytes);
 
@@ -256,7 +259,7 @@ pub extern "C" fn web_extensions_registry_new_tab_page(registry: &ExtensionRegis
     abort_on_panic(|| FfiBytes::from_slice(registry.new_tab_page().unwrap_or_default().as_bytes()))
 }
 
-fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut FfiExtension {
+fn ffi_extension_of(registry: &mut ExtensionRegistry, extension: Extension) -> *mut FfiExtension {
     let background_page_url_path = extension.background_page_url_path();
     let base_url = extension.base_url();
     let sidebar_icon_url_path =
@@ -330,6 +333,7 @@ fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut 
         uninstall_url: None,
     };
     permissions_did_change(registry, &mut extension);
+    registry.restore_browser_settings(&extension.extension);
     Box::into_raw(Box::new(extension))
 }
 
@@ -369,7 +373,7 @@ fn permissions_did_change(registry: &ExtensionRegistry, ffi_extension: &mut FfiE
     }
     let has_web_request = match &mut ffi_extension.web_requests {
         Some(listeners) => listeners.permissions_did_change(&extension.manifest),
-        None => permissions.has("webRequest"),
+        None => permissions.has("webRequest") || permissions.has("proxy"),
     };
     update(&mut ffi_extension.web_requests, has_web_request, || {
         WebRequestListeners::new(&extension.manifest, extension.flavor, &extension.uuid)
@@ -2382,6 +2386,48 @@ pub extern "C" fn web_extensions_network_prediction_enabled() -> bool {
     abort_on_panic(browser_settings::network_prediction_enabled)
 }
 
+/// Whether WebRTC may connect without a proxy, see browser_settings::webrtc_may_bypass_proxies().
+#[unsafe(no_mangle)]
+pub extern "C" fn web_extensions_webrtc_may_bypass_proxies() -> bool {
+    abort_on_panic(browser_settings::webrtc_may_bypass_proxies)
+}
+
+/// Calls `on_proxy` with the proxy for http URLs and the one for https URLs, and `on_excluded_host` with each entry that
+/// goes without one, of the configuration that an extension set. Returns false if none did, see
+/// browser_settings::proxy_configuration().
+///
+/// # Safety
+/// The callbacks must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_proxy_configuration(
+    ctx: *mut c_void,
+    on_proxy: unsafe extern "C" fn(ctx: *mut c_void, is_for_https: bool, proxy: &FfiProxyInfo),
+    on_excluded_host: OnString,
+) -> bool {
+    abort_on_panic(|| {
+        let Some(configuration) = browser_settings::proxy_configuration() else {
+            return false;
+        };
+        for (is_for_https, proxy) in [(false, &configuration.http_proxy), (true, &configuration.https_proxy)] {
+            if let Some(proxy) = proxy {
+                // SAFETY: The caller passes a callback for `ctx`.
+                unsafe { on_proxy(ctx, is_for_https, &ffi_proxy_info(proxy, None, None)) };
+            }
+        }
+        for entry in &configuration.no_proxy {
+            report(ctx, on_excluded_host, &String::from_utf8_lossy(entry));
+        }
+        true
+    })
+}
+
+/// Keeps the values that the loaded extensions gave settings of the browser for their next start. Returns false if they
+/// could not be written.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_extensions_registry_keep_browser_settings(registry: &mut ExtensionRegistry) -> bool {
+    abort_on_panic(|| registry.keep_browser_settings().is_ok())
+}
+
 /// The settings of the browser that the privacy and browserSettings APIs tell, see browser_settings::UserSettings.
 #[repr(C)]
 pub struct FfiUserSettings {
@@ -2458,6 +2504,7 @@ pub unsafe extern "C" fn web_extensions_extension_handle_api_request(
             permissions: &extension.extension.manifest.permissions,
             optional_permissions: &extension.extension.manifest.optional_permissions,
             granted_optional_permissions: &extension.extension.granted_optional_permissions,
+            is_private_browsing_allowed: extension.extension.private_browsing_allowed,
             system_languages: &system_languages,
             uninstall_url: Some(&mut extension.uninstall_url),
             native_messaging_directories: &native_messaging_directories,
@@ -3014,30 +3061,34 @@ pub unsafe extern "C" fn web_extensions_extension_keeps_state_of_documents(exten
 pub unsafe extern "C" fn web_extensions_registry_prime_web_request_listeners(
     registry: &ExtensionRegistry,
     extension: &mut FfiExtension,
+    which: PrimedListeners,
 ) {
     abort_on_panic(|| {
         let Some(web_requests) = extension.web_requests.as_mut() else {
             return;
         };
         if let Some(recorded) = registry.blocking_listeners(&extension.extension.id) {
-            web_requests.prime(&recorded);
+            web_requests.prime(&recorded, which);
         }
     });
 }
 
-/// Returns whether listeners of the last session held requests.
+/// Returns whether recorded listeners held requests. Those that choose proxies stay if the background page failed to
+/// start.
 ///
 /// # Safety
 /// `extension` must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_extensions_extension_clear_primed_web_request_listeners(
     extension: &mut FfiExtension,
+    keep_those_of_proxies: bool,
 ) -> bool {
     abort_on_panic(|| {
-        extension
-            .web_requests
-            .as_mut()
-            .is_some_and(WebRequestListeners::clear_primed)
+        extension.web_requests.as_mut().is_some_and(if keep_those_of_proxies {
+            WebRequestListeners::clear_primed_except_proxies
+        } else {
+            WebRequestListeners::clear_primed
+        })
     })
 }
 
@@ -3121,6 +3172,17 @@ pub unsafe extern "C" fn web_extensions_extension_web_request_holds_at_start(
             )
         };
         web_requests.holds_at_start(&event, &url, &resource_type, incognito)
+    })
+}
+
+/// Whether a listener of the last session that chooses proxies still holds requests.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_extensions_extension_awaits_proxy_listeners(extension: &FfiExtension) -> bool {
+    abort_on_panic(|| {
+        extension
+            .web_requests
+            .as_ref()
+            .is_some_and(WebRequestListeners::awaits_proxies)
     })
 }
 
@@ -3239,6 +3301,133 @@ pub unsafe extern "C" fn web_extensions_extension_web_request_body_url_patterns(
         };
         for pattern in web_requests.request_body_url_patterns() {
             report(ctx, on_pattern, &pattern);
+        }
+    });
+}
+
+/// # Safety
+/// `extension` must be live, and `on_pattern` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_proxy_url_patterns(
+    extension: &FfiExtension,
+    ctx: *mut c_void,
+    on_pattern: OnString,
+) {
+    abort_on_panic(|| {
+        for pattern in extension
+            .web_requests
+            .iter()
+            .flat_map(WebRequestListeners::proxy_url_patterns)
+        {
+            report(ctx, on_pattern, &pattern);
+        }
+    });
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum FfiProxyType {
+    Http,
+    Https,
+    Socks4,
+    Socks4a,
+    Socks5,
+    Socks5Hostname,
+}
+
+/// A proxy that an extension chose.
+#[repr(C)]
+pub struct FfiProxyInfo {
+    pub proxy_type: FfiProxyType,
+    pub host: FfiBytes,
+    pub port: u16,
+    pub userinfo: FfiBytes,
+    pub has_authorization_header: bool,
+    pub authorization_header: FfiBytes,
+    pub has_connection_isolation_key: bool,
+    pub connection_isolation_key: FfiBytes,
+}
+
+/// The proxy, which lends its bytes.
+fn ffi_proxy_info(
+    proxy: &Proxy,
+    authorization_header: Option<&str>,
+    connection_isolation_key: Option<&str>,
+) -> FfiProxyInfo {
+    let bytes_of = |string: Option<&str>| FfiBytes::from_slice(string.unwrap_or_default().as_bytes());
+    FfiProxyInfo {
+        proxy_type: match proxy.kind {
+            ProxyType::Http => FfiProxyType::Http,
+            ProxyType::Https => FfiProxyType::Https,
+            ProxyType::Socks4 => FfiProxyType::Socks4,
+            ProxyType::Socks4a => FfiProxyType::Socks4a,
+            ProxyType::Socks5 => FfiProxyType::Socks5,
+            ProxyType::Socks5Hostname => FfiProxyType::Socks5Hostname,
+        },
+        host: FfiBytes::from_slice(&proxy.host),
+        port: proxy.port,
+        userinfo: FfiBytes::from_slice(&proxy.userinfo),
+        has_authorization_header: authorization_header.is_some(),
+        authorization_header: bytes_of(authorization_header),
+        has_connection_isolation_key: connection_isolation_key.is_some(),
+        connection_isolation_key: bytes_of(connection_isolation_key),
+    }
+}
+
+/// What follows the proxies of an answer, see proxy::Fallback.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum FfiProxyFallback {
+    DefaultProxy,
+    DefaultProxyOrDirect,
+    Direct,
+}
+
+/// Reads the JSON of the list of what the listeners of proxy.onRequest of a page answered with. For each answer, calls
+/// `on_proxy` with each proxy in order and then `on_answer`, or `on_error` if the answer is not valid. See
+/// proxy::parse_answer().
+///
+/// # Safety
+/// `json` must lend its bytes for the call, and the callbacks must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_parse_proxy_answers(
+    json: FfiBytes,
+    ctx: *mut c_void,
+    on_proxy: unsafe extern "C" fn(ctx: *mut c_void, proxy: &FfiProxyInfo),
+    on_answer: unsafe extern "C" fn(ctx: *mut c_void, fallback: FfiProxyFallback),
+    on_error: OnString,
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let json = unsafe { json.to_string_lossy() };
+        let Ok(answers) = serde_json::from_str::<Vec<Value>>(&json) else {
+            report(ctx, on_error, "ProxyInfoData: The answer is not valid");
+            return;
+        };
+        for answer in &answers {
+            let answer = match proxy::parse_answer(answer) {
+                Ok(answer) => answer,
+                Err(error) => {
+                    report(ctx, on_error, &error);
+                    continue;
+                }
+            };
+            for info in &answer.proxies {
+                let proxy = ffi_proxy_info(
+                    &info.proxy,
+                    info.authorization_header.as_deref(),
+                    info.connection_isolation_key.as_deref(),
+                );
+                // SAFETY: The caller passes a callback for `ctx`.
+                unsafe { on_proxy(ctx, &proxy) };
+            }
+            let fallback = match answer.fallback {
+                Fallback::DefaultProxy => FfiProxyFallback::DefaultProxy,
+                Fallback::DefaultProxyOrDirect => FfiProxyFallback::DefaultProxyOrDirect,
+                Fallback::Direct => FfiProxyFallback::Direct,
+            };
+            // SAFETY: The caller passes a callback for `ctx`.
+            unsafe { on_answer(ctx, fallback) };
         }
     });
 }

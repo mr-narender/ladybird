@@ -7,12 +7,9 @@
 //! The CSS calculation tree.
 //!
 //! https://www.w3.org/TR/css-values-4/#calculation-tree
-//!
-//! This is the beginning of the calc-tree port: the Rust data model that will
-//! be built alongside the C++ CalculationNode tree, mirroring its node kinds.
-//! Nothing constructs these yet; the FFI construction surface follows with
-//! the C++ staging.
 
+use crate::css::css_enums::channel_keyword;
+use crate::css::serialize::{SerializationMode, TextSink, serialize_numeric_value, serialize_style_value};
 use crate::css::style_value::{
     AnchorPayload, AnchorSizePayload, CalculatedPayload, RandomValueSharingPayload, StyleValueBox,
 };
@@ -29,12 +26,10 @@ pub fn time_to_milliseconds(value: f64, unit: u8) -> f64 {
 }
 
 /// The numeric leaf of a calculation: a raw value in one of the numeric
-/// dimensions, mirroring CalculationResult::Value. Units cross as the same
-/// opaque codes the style value data uses.
+/// dimensions, with the unit codes that the style value data uses.
 #[derive(Clone, Copy, PartialEq)]
 pub enum CalcNumericValue {
-    /// The number type mirrors the C++ Number::Type discriminants
-    /// (number, integer with explicit sign, integer), pinned C++-side.
+    /// The number type is 0 for a number, 1 for an integer with an explicit sign, and 2 for an integer.
     Number {
         value: f64,
         number_type: u8,
@@ -73,12 +68,12 @@ pub const BASE_TYPE_PERCENT: usize = 6;
 
 /// https://drafts.css-houdini.org/css-typed-om-1/#numeric-typing
 /// The type of a calculation: an optional exponent per base type plus the
-/// percent hint, mirroring the C++ NumericType. Absent and zero exponents are
+/// percent hint. Absent and zero exponents are
 /// distinct, exactly as in the typed-om algebra.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct CalcNumericType {
     /// Exponents indexed by base type: length, angle, time, frequency,
-    /// resolution, flex, percent, in the C++ BaseType order.
+    /// resolution, flex, percent.
     pub exponents: [Option<i32>; BASE_TYPE_COUNT],
     /// The percent hint: an index into the base types, when set.
     pub percent_hint: Option<u8>,
@@ -415,8 +410,7 @@ impl<'a> LengthResolution<'a> {
 impl CalcNumericValue {
     /// The value in its dimension's canonical unit: degrees, fr, hertz,
     /// unrounded pixels, dots per pixel, or seconds. Lengths resolve through
-    /// the length resolution context; a relative length without one is NaN,
-    /// as in the C++ CalculationResult::from_value.
+    /// the length resolution context; a relative length without one is NaN.
     pub fn to_canonical_number(self, length_resolution: LengthResolution) -> f64 {
         match self {
             CalcNumericValue::Number { value, .. } => value,
@@ -448,9 +442,7 @@ impl CalcNumericValue {
     }
 }
 
-/// The FFI mirror of a numeric type, for the parity test on the C++ side.
-/// NB: The array dimension is the base type count, spelled literally so the
-///     generated header does not depend on the crate-private constant.
+/// A numeric type, packed for the payload of a calculated style value.
 #[derive(Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct FfiNumericType {
@@ -670,8 +662,7 @@ impl CalcNode {
     }
 
     /// https://www.w3.org/TR/css-values-4/#determine-the-type-of-a-calculation
-    /// The type of the calculation, mirroring the types the C++ nodes compute
-    /// at creation. `percentage_leaf_type` is the type a percentage leaf takes
+    /// The type of the calculation. `percentage_leaf_type` is the type a percentage leaf takes
     /// in the surrounding context.
     pub fn numeric_type(&self, percentage_leaf_type: &CalcNumericType) -> Option<CalcNumericType> {
         let single = |base: usize| Some(CalcNumericType::of_base_type(base));
@@ -835,7 +826,6 @@ impl CalcNode {
 }
 
 #[cfg(test)]
-#[allow(clippy::arc_with_non_send_sync)]
 mod tests {
     use super::*;
 
@@ -1264,17 +1254,10 @@ impl Drop for CalcNodeHandle {
     }
 }
 
-// NB: Calculation trees hold retained C++ style value references, which are
-//     main-thread-only until the shells become atomically refcounted, the same
-//     contract the style group payload callbacks follow; the trees are only
-//     built and dropped on the main thread today.
-#[allow(clippy::arc_with_non_send_sync)]
 fn handle(node: CalcNode) -> *const CalcNode {
     Arc::into_raw(Arc::new(node))
 }
 
-// NB: Same main-thread-only contract as `handle` above.
-#[allow(clippy::arc_with_non_send_sync)]
 fn shared(node: CalcNode) -> Arc<CalcNode> {
     Arc::new(node)
 }
@@ -1436,9 +1419,8 @@ impl CalcNode {
     }
 
     /// Collapses a function node whose children have already simplified to
-    /// canonical numeric leaves, mirroring the run_operation_if_possible
-    /// implementations. Returns None when the node cannot collapse (also for
-    /// random(), which stays with the C++ per-element state).
+    /// canonical numeric leaves. Returns None when the node cannot collapse (also for
+    /// random(), whose value belongs to an element).
     pub(crate) fn run_operation(&self, context: &CalcEvaluationContext) -> Option<CalcResult> {
         let leaf_type = context.percentage_leaf_type;
         // https://drafts.csswg.org/css-values-4/#calc-ieee
@@ -1498,7 +1480,7 @@ impl CalcNode {
                     },
                 };
                 // The first consistency must hold; the second stays part of the
-                // result, exactly as in the C++ implementation.
+                // result.
                 let first = min_result.numeric_type?.added_to(&center_result.numeric_type?)?;
                 let numeric_type = first.added_to(&max_result.numeric_type?);
                 let value = if min_result.value.is_nan() || center_result.value.is_nan() || max_result.value.is_nan() {
@@ -2071,7 +2053,7 @@ fn same_unit(a: CalcNumericValue, b: CalcNumericValue) -> bool {
 }
 
 impl CalcNumericValue {
-    fn raw(self) -> f64 {
+    pub fn raw(self) -> f64 {
         match self {
             CalcNumericValue::Number { value, .. } | CalcNumericValue::Percentage(value) => value,
             CalcNumericValue::Angle { value, .. }
@@ -2156,7 +2138,7 @@ impl CalcNumericValue {
 
 impl CalcNode {
     /// https://drafts.csswg.org/css-values-4/#calc-simplification
-    /// Simplifies a calculation tree, mirroring the C++ driver: leaves resolve
+    /// Simplifies a calculation tree: leaves resolve
     /// to canonical units and against the percentage basis, operator nodes
     /// simplify their children and collapse where possible, and sums and
     /// products flatten and fold.
@@ -2692,8 +2674,7 @@ impl CalcNode {
     }
 }
 
-/// The C++ ValueType discriminants the range lookup needs, pinned by
-/// static_asserts on the C++ side.
+/// The value types that the range lookup needs.
 mod value_type {
     pub const ANGLE: u8 = 2;
     pub const FLEX: u8 = 15;
@@ -2725,36 +2706,24 @@ pub fn length_percentage_calculated_style_value(
 }
 
 /// Wraps a computed anchor() or anchor-size() value into the calculated style
-/// value the layout engine resolves, matching what the C++ bridge built
-/// through CalculatedStyleValue::create with CalculationContext::for_property
+/// value the layout engine resolves
 /// for the top/right/bottom/left properties: the anchor value as a
 /// non-math-function leaf of the length numeric type, percentages resolving as
 /// length, and no integer rounding. Those properties accept the full float
 /// range for both length and percentage, which equals the clamp fallback for
 /// an absent accepted-range entry, so the wrapper carries an empty range list.
-///
-/// # Safety
-/// `anchor` must point at live anchor() or anchor-size() style value data.
-// NB: Same main-thread-only contract as `handle` above.
-#[allow(clippy::arc_with_non_send_sync)]
-pub unsafe fn create_anchor_function_calculated(
-    anchor: *const crate::css::style_value::StyleValueData,
-) -> StyleValueArc {
-    use crate::css::style_value::StyleValueData;
-
+pub fn create_anchor_function_calculated(anchor: RetainedStyleValueData) -> StyleValueArc {
     assert!(
         matches!(
-            unsafe { &*anchor },
+            anchor.data(),
             StyleValueData::Anchor { .. } | StyleValueData::AnchorSize { .. }
         ),
         "anchor function handle holds a non-anchor style value"
     );
-    unsafe { StyleValueArc::increment_strong_count(anchor) };
-    let anchor_value = unsafe { RetainedStyleValueData::from_retained_pointer(anchor) };
     let length_type = CalcNumericType::of_base_type(BASE_TYPE_LENGTH);
     StyleValueArc::new(length_percentage_calculated_style_value(
         shared(CalcNode::NonMathFunction {
-            value: anchor_value,
+            value: anchor,
             numeric_type: length_type,
         }),
         FfiNumericType::from_calc(Some(length_type)),
@@ -3129,7 +3098,7 @@ pub fn collapse_calculated_without_context(
 }
 
 /// Resolves a calculated value that must produce a number, with no external
-/// context; the equivalent of the C++ resolve_number with an empty context.
+/// context.
 pub fn resolve_calculated_number_without_context(calculated: &crate::css::style_value::StyleValueData) -> Option<f64> {
     let (value, numeric_type, resolve_as) = resolve_calculated_without_context(calculated, None)?;
     numeric_type.matches_number(resolve_as).then_some(value)
@@ -3191,8 +3160,7 @@ pub fn resolve_calculated_canonically(
 }
 
 /// Resolves a calculated value that must produce a percentage, with no
-/// external context; the equivalent of the C++ resolve_percentage with an
-/// empty context.
+/// external context.
 pub fn resolve_calculated_percentage_without_context(
     calculated: &crate::css::style_value::StyleValueData,
 ) -> Option<f64> {
@@ -3201,7 +3169,7 @@ pub fn resolve_calculated_percentage_without_context(
 }
 
 /// Resolves a calculated value that must produce an angle, with no external
-/// context; the equivalent of the C++ resolve_angle with an empty context.
+/// context.
 pub fn resolve_calculated_angle_without_context(calculated: &crate::css::style_value::StyleValueData) -> Option<f64> {
     let (value, numeric_type, resolve_as) = resolve_calculated_without_context(calculated, None)?;
     numeric_type.matches_dimension(1, resolve_as).then_some(value)
@@ -3267,8 +3235,7 @@ pub(crate) fn resolve_calculated_angle_with_channels(
 }
 
 /// Resolves a calculated value that must produce a number and rounds it to the
-/// nearest integer (toward +inf on a .5 fraction), with no external context;
-/// the equivalent of the C++ resolve_integer with an empty context.
+/// nearest integer (toward +inf on a .5 fraction), with no external context.
 pub fn resolve_calculated_integer_without_context(calculated: &crate::css::style_value::StyleValueData) -> Option<i32> {
     let (value, numeric_type, resolve_as) = resolve_calculated_without_context(calculated, None)?;
     numeric_type
@@ -3309,8 +3276,7 @@ pub(crate) fn resolve_calculated_resolution_with_context(
 }
 
 /// Resolves a calculated value that must produce a flex value, with no
-/// external context; the equivalent of the C++ resolve_flex with an empty
-/// context. Returns the value in fr.
+/// external context. Returns the value in fr.
 pub fn resolve_calculated_flex_without_context(calculated: &crate::css::style_value::StyleValueData) -> Option<f64> {
     let (value, numeric_type, resolve_as) = resolve_calculated_without_context(calculated, None)?;
     // Flex is base type index 5 in the base type order.
@@ -3318,8 +3284,7 @@ pub fn resolve_calculated_flex_without_context(calculated: &crate::css::style_va
 }
 
 /// Resolves a calculated value that must produce a length, with a percentage
-/// basis length; the equivalent of the C++ resolve_length with a percentage
-/// basis and an otherwise empty context. Returns pixels.
+/// basis length. Returns pixels.
 pub fn resolve_calculated_length_without_context(
     calculated: &crate::css::style_value::StyleValueData,
     percentage_basis_px: f64,
@@ -3333,7 +3298,7 @@ pub fn resolve_calculated_length_without_context(
 }
 
 /// Resolves a calculated value that must produce a raw length without applying top-level
-/// censoring or range clamping; the equivalent of C++ `resolve_raw_length` with an empty context.
+/// censoring or range clamping.
 pub(crate) fn resolve_calculated_raw_length_without_context(
     calculated: &crate::css::style_value::StyleValueData,
 ) -> Option<f64> {
@@ -3403,8 +3368,7 @@ pub enum ResolvedLineHeightCalc {
 }
 
 /// Resolves a line-height calculation against the computed font size: lengths
-/// and percentages resolve to pixels, numbers stay multipliers, as in the C++
-/// compute_line_height calc handling.
+/// and percentages resolve to pixels, numbers stay multipliers.
 pub fn resolve_calculated_line_height_without_context(
     calculated: &crate::css::style_value::StyleValueData,
     computed_font_size_px: f64,
@@ -3471,33 +3435,9 @@ pub fn resolve_calculated(
     )
 }
 
-pub struct CalcSerializationPiece {
-    /// 0 = literal, 1 = numeric leaf, 2 = style value, 3 = channel keyword,
-    /// 4 = literal conditioned on the preceding piece producing output.
-    pub kind: u8,
-    pub numeric_kind: u8,
-    pub unit_or_channel: u8,
-    pub value: f64,
-    pub bytes: *const u8,
-    pub length: usize,
-    pub style_value: *const std::ffi::c_void,
-}
-
 impl CalcNumericValue {
-    fn leaf_parts(self) -> (u8, f64, u8) {
-        match self {
-            CalcNumericValue::Number { value, number_type } => (0, value, number_type),
-            CalcNumericValue::Angle { value, unit } => (1, value, unit),
-            CalcNumericValue::Flex { value, unit } => (2, value, unit),
-            CalcNumericValue::Frequency { value, unit } => (3, value, unit),
-            CalcNumericValue::Length { value, unit } => (4, value, unit),
-            CalcNumericValue::Percentage(value) => (5, value, 0),
-            CalcNumericValue::Resolution { value, unit } => (6, value, unit),
-            CalcNumericValue::Time { value, unit } => (7, value, unit),
-        }
-    }
-
-    fn unit_name(self) -> &'static str {
+    /// The name of the unit, which is empty for a number.
+    pub fn unit_name(self) -> &'static str {
         match self {
             CalcNumericValue::Number { .. } => "",
             CalcNumericValue::Percentage(..) => "%",
@@ -3512,63 +3452,23 @@ impl CalcNumericValue {
 }
 
 struct CalcSerializer<'a> {
-    pieces: Vec<CalcSerializationPiece>,
-    resolved_mode: bool,
+    sink: &'a mut TextSink,
+    mode: SerializationMode,
     resolve_numbers_as_integers: bool,
     accepted_ranges: &'a [crate::css::style_value::RetainedNumericRangeByType],
 }
 
 impl CalcSerializer<'_> {
-    fn piece(kind: u8) -> CalcSerializationPiece {
-        CalcSerializationPiece {
-            kind,
-            numeric_kind: 0,
-            unit_or_channel: 0,
-            value: 0.0,
-            bytes: std::ptr::null(),
-            length: 0,
-            style_value: std::ptr::null(),
-        }
-    }
-
     fn literal(&mut self, text: &'static str) {
-        self.pieces.push(CalcSerializationPiece {
-            bytes: text.as_ptr(),
-            length: text.len(),
-            ..Self::piece(0)
-        });
-    }
-
-    fn conditional_literal(&mut self, text: &'static str) {
-        self.pieces.push(CalcSerializationPiece {
-            bytes: text.as_ptr(),
-            length: text.len(),
-            ..Self::piece(4)
-        });
+        self.sink.push_ascii(text);
     }
 
     fn leaf(&mut self, value: CalcNumericValue) {
-        let (kind, raw, unit) = value.leaf_parts();
-        self.pieces.push(CalcSerializationPiece {
-            numeric_kind: kind,
-            unit_or_channel: unit,
-            value: raw,
-            ..Self::piece(1)
-        });
+        serialize_numeric_value(self.sink, value, self.mode);
     }
 
     fn style_value(&mut self, value: &RetainedStyleValueData) {
-        self.pieces.push(CalcSerializationPiece {
-            style_value: value.data() as *const _ as *const _,
-            ..Self::piece(2)
-        });
-    }
-
-    fn channel(&mut self, channel: u8) {
-        self.pieces.push(CalcSerializationPiece {
-            unit_or_channel: channel,
-            ..Self::piece(3)
-        });
+        serialize_style_value(self.sink, value.data(), self.mode);
     }
 
     fn function_name(node: &CalcNode) -> &'static str {
@@ -3654,7 +3554,7 @@ impl CalcSerializer<'_> {
         //    value or later, then clamp the value to the range allowed for its context (if
         //    necessary), then serialize the value as normal and return the result.
         if let CalcNode::Numeric(value) = &**node {
-            if self.resolved_mode {
+            if self.mode.is_resolved() {
                 self.leaf(self.clamp_and_censor(*value));
                 return;
             }
@@ -3700,8 +3600,11 @@ impl CalcSerializer<'_> {
         } = &**node
         {
             self.literal("random(");
+            let length = self.sink.len();
             self.style_value(sharing);
-            self.conditional_literal(", ");
+            if self.sink.len() != length {
+                self.literal(", ");
+            }
             self.serialize_tree(min, true);
             self.literal(", ");
             self.serialize_tree(max, true);
@@ -3860,7 +3763,7 @@ impl CalcSerializer<'_> {
             CalcNode::NonMathFunction { value, .. } => self.style_value(value),
             // AD-HOC: ChannelKeyword nodes, used for relative-color syntax, serialize directly as
             //         the keyword name.
-            CalcNode::ChannelKeyword(channel) => self.channel(*channel),
+            CalcNode::ChannelKeyword(channel) => self.literal(channel_keyword::NAMES[usize::from(*channel)]),
             CalcNode::SizeKeyword => self.literal("size"),
             // 4. If root is a Negate node, let s be a string initially containing "(-1 * ".
             CalcNode::Negate(child) => {
@@ -4210,7 +4113,6 @@ pub fn absolutize_anchor_function(
 /// resolve from the immutable context, and fixed random sharing resolves without external state.
 /// Relative-color channel keywords remain unresolved, and element-cached random sharing resolves
 /// from the supplied snapshots. Other unavailable external state declines.
-#[allow(clippy::arc_with_non_send_sync)]
 pub fn absolutize_calculation_value(
     value: &crate::css::style_value::StyleValueData,
     length_context: &crate::css::style_compute::FfiLengthResolutionContext,
@@ -4408,7 +4310,6 @@ fn computed_calculation_from_simplified(
 /// of them has no fallback value.
 /// https://drafts.csswg.org/css-anchor-position-1/#anchor-size-resolution
 /// If no fallback value is specified, it makes the declaration referencing it invalid at computed-value time.
-#[allow(clippy::arc_with_non_send_sync)]
 pub(crate) fn substitute_unresolvable_anchor_functions(
     value: &crate::css::style_value::StyleValueData,
 ) -> Option<Option<RetainedStyleValueData>> {
@@ -4481,6 +4382,22 @@ pub fn style_value_contains_anchor_function(value: &crate::css::style_value::Sty
     }
 }
 
+/// See [`CalcNode::references_default_anchor`].
+pub fn style_value_references_default_anchor(value: &crate::css::style_value::StyleValueData) -> bool {
+    use crate::css::style_value::StyleValueData;
+    if let StyleValueData::Calculated(calculated) = value {
+        return calculated.rust_calculation.node().references_default_anchor();
+    }
+    value
+        .anchor_name_and_fallback()
+        .is_some_and(|(names_anchor, _, fallback)| {
+            !names_anchor
+                || fallback
+                    .optional_data()
+                    .is_some_and(style_value_references_default_anchor)
+        })
+}
+
 /// The value of a computed `<length-percentage>` whose anchor() and anchor-size() functions are unresolvable: one
 /// strong reference to it with the functions replaced by their fallback values, or null when it holds no anchor
 /// functions or when one of them has no fallback value, which `is_invalid` tells apart.
@@ -4496,7 +4413,6 @@ pub fn style_value_with_unresolvable_anchor_functions(
 }
 
 /// A calculation leaf for a length-percentage style value, or None for other kinds.
-#[allow(clippy::arc_with_non_send_sync)]
 fn length_percentage_calc_node(value: &crate::css::style_value::StyleValueData) -> Option<Arc<CalcNode>> {
     use crate::css::style_value::StyleValueData;
     match value {
@@ -4516,7 +4432,6 @@ fn length_percentage_calc_node(value: &crate::css::style_value::StyleValueData) 
 /// Builds the unsimplified 100%-minus-values calculation the basic-shape lowering uses,
 /// wrapped as a length-percentage calculated value; the caller absolutizes (and thereby
 /// simplifies) it. None when a value kind cannot become a calculation leaf.
-#[allow(clippy::arc_with_non_send_sync)]
 pub fn one_hundred_percent_minus_value(
     values: &[&crate::css::style_value::StyleValueData],
 ) -> Option<crate::css::style_value::StyleValueData> {
@@ -4532,10 +4447,8 @@ pub fn one_hundred_percent_minus_value(
     ))
 }
 
-/// Builds the flipped right/bottom position edge offset: 100% minus the offset, simplified
-/// with percentages resolving as lengths, always wrapped as a calculation like the C++
-/// keyword resolution. None when the offset kind cannot become a calculation leaf.
-#[allow(clippy::arc_with_non_send_sync)]
+/// Builds the flipped right/bottom position edge offset: 100% minus the offset, simplified with percentages resolving
+/// as lengths, always wrapped as a calculation. None when the offset kind cannot become a calculation leaf.
 pub fn flipped_edge_offset(
     offset: &crate::css::style_value::StyleValueData,
 ) -> Option<crate::css::style_value::StyleValueData> {
@@ -4555,186 +4468,30 @@ pub fn flipped_edge_offset(
     ))
 }
 
-/// Serializes a Calculated style value into an ordered piece batch: as a math function, or as a bare calculation
-/// without a calc() around it, as calc-size() serializes its arguments.
-pub(crate) fn serialize_calculation_pieces(
-    calculated: &crate::css::style_value::StyleValueData,
-    resolved_mode: bool,
+/// Serializes a calculation as a math function, or as a bare calculation without a calc() around it, as calc-size()
+/// serializes its arguments.
+/// https://drafts.csswg.org/css-values-4/#serialize-a-math-function
+pub(crate) fn serialize_calculation(
+    sink: &mut TextSink,
+    calculation: &CalculatedPayload,
+    mode: SerializationMode,
     bare: bool,
-) -> Vec<CalcSerializationPiece> {
-    let crate::css::style_value::StyleValueData::Calculated(calculated) = calculated else {
-        unreachable!("calc serialization requires calculated value data");
-    };
-    let root = calculated.rust_calculation.node_arc();
+) {
+    let root = calculation.rust_calculation.node_arc();
     let mut serializer = CalcSerializer {
-        pieces: Vec::new(),
-        resolved_mode,
-        resolve_numbers_as_integers: calculated.resolve_numbers_as_integers,
-        accepted_ranges: calculated.accepted_ranges.as_slice(),
+        sink,
+        mode,
+        resolve_numbers_as_integers: calculation.resolve_numbers_as_integers,
+        accepted_ranges: calculation.accepted_ranges.as_slice(),
     };
     if bare {
         serializer.serialize_tree(&root, false);
     } else {
         serializer.serialize_math_function(&root);
     }
-    serializer.pieces
 }
 
 impl CalcNode {
-    /// Structural equality over two calculation trees, mirroring the C++ node
-    /// equals implementations: kinds, leaf values and child structures must match.
-    pub(crate) fn structurally_equals(&self, other: &CalcNode) -> bool {
-        let children_equal = |a: &[Arc<CalcNode>], b: &[Arc<CalcNode>]| {
-            a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.structurally_equals(b))
-        };
-        match (self, other) {
-            (CalcNode::Numeric(a), CalcNode::Numeric(b)) => a == b,
-            (CalcNode::ChannelKeyword(a), CalcNode::ChannelKeyword(b)) => a == b,
-            (CalcNode::SizeKeyword, CalcNode::SizeKeyword) => true,
-            (CalcNode::Sum(a), CalcNode::Sum(b))
-            | (CalcNode::Product(a), CalcNode::Product(b))
-            | (CalcNode::Min(a), CalcNode::Min(b))
-            | (CalcNode::Max(a), CalcNode::Max(b))
-            | (CalcNode::Hypot(a), CalcNode::Hypot(b)) => children_equal(a, b),
-            (CalcNode::Negate(a), CalcNode::Negate(b))
-            | (CalcNode::Invert(a), CalcNode::Invert(b))
-            | (CalcNode::Abs(a), CalcNode::Abs(b))
-            | (CalcNode::Sign(a), CalcNode::Sign(b))
-            | (CalcNode::Sin(a), CalcNode::Sin(b))
-            | (CalcNode::Cos(a), CalcNode::Cos(b))
-            | (CalcNode::Tan(a), CalcNode::Tan(b))
-            | (CalcNode::Asin(a), CalcNode::Asin(b))
-            | (CalcNode::Acos(a), CalcNode::Acos(b))
-            | (CalcNode::Atan(a), CalcNode::Atan(b))
-            | (CalcNode::Sqrt(a), CalcNode::Sqrt(b))
-            | (CalcNode::Exp(a), CalcNode::Exp(b)) => a.structurally_equals(b),
-            (
-                CalcNode::Clamp {
-                    min: a_min,
-                    center: a_center,
-                    max: a_max,
-                },
-                CalcNode::Clamp {
-                    min: b_min,
-                    center: b_center,
-                    max: b_max,
-                },
-            ) => {
-                let bounds_equal = |a: &Option<Arc<CalcNode>>, b: &Option<Arc<CalcNode>>| match (a, b) {
-                    (Some(a), Some(b)) => a.structurally_equals(b),
-                    (None, None) => true,
-                    _ => false,
-                };
-                bounds_equal(a_min, b_min) && a_center.structurally_equals(b_center) && bounds_equal(a_max, b_max)
-            }
-            (
-                CalcNode::Progress {
-                    no_clamp: a_no_clamp,
-                    progress: a_progress,
-                    from: a_from,
-                    to: a_to,
-                },
-                CalcNode::Progress {
-                    no_clamp: b_no_clamp,
-                    progress: b_progress,
-                    from: b_from,
-                    to: b_to,
-                },
-            ) => {
-                a_no_clamp == b_no_clamp
-                    && a_progress.structurally_equals(b_progress)
-                    && a_from.structurally_equals(b_from)
-                    && a_to.structurally_equals(b_to)
-            }
-            (CalcNode::Atan2 { y: a_y, x: a_x }, CalcNode::Atan2 { y: b_y, x: b_x }) => {
-                a_y.structurally_equals(b_y) && a_x.structurally_equals(b_x)
-            }
-            (
-                CalcNode::Pow {
-                    base: a_base,
-                    exponent: a_exponent,
-                },
-                CalcNode::Pow {
-                    base: b_base,
-                    exponent: b_exponent,
-                },
-            ) => a_base.structurally_equals(b_base) && a_exponent.structurally_equals(b_exponent),
-            (
-                CalcNode::Log {
-                    value: a_value,
-                    base: a_base,
-                },
-                CalcNode::Log {
-                    value: b_value,
-                    base: b_base,
-                },
-            ) => a_value.structurally_equals(b_value) && a_base.structurally_equals(b_base),
-            (
-                CalcNode::Round {
-                    strategy: a_strategy,
-                    value: a_value,
-                    interval: a_interval,
-                },
-                CalcNode::Round {
-                    strategy: b_strategy,
-                    value: b_value,
-                    interval: b_interval,
-                },
-            ) => {
-                a_strategy == b_strategy
-                    && a_value.structurally_equals(b_value)
-                    && a_interval.structurally_equals(b_interval)
-            }
-            (
-                CalcNode::Mod {
-                    value: a_value,
-                    modulus: a_modulus,
-                },
-                CalcNode::Mod {
-                    value: b_value,
-                    modulus: b_modulus,
-                },
-            ) => a_value.structurally_equals(b_value) && a_modulus.structurally_equals(b_modulus),
-            (
-                CalcNode::Rem {
-                    value: a_value,
-                    divisor: a_divisor,
-                },
-                CalcNode::Rem {
-                    value: b_value,
-                    divisor: b_divisor,
-                },
-            ) => a_value.structurally_equals(b_value) && a_divisor.structurally_equals(b_divisor),
-            (
-                CalcNode::Random {
-                    min: a_min,
-                    max: a_max,
-                    step: a_step,
-                    sharing: a_sharing,
-                },
-                CalcNode::Random {
-                    min: b_min,
-                    max: b_max,
-                    step: b_step,
-                    sharing: b_sharing,
-                },
-            ) => {
-                a_min.structurally_equals(b_min)
-                    && a_max.structurally_equals(b_max)
-                    && match (a_step, b_step) {
-                        (None, None) => true,
-                        (Some(a), Some(b)) => a.structurally_equals(b),
-                        _ => false,
-                    }
-                    && a_sharing == b_sharing
-            }
-            (CalcNode::NonMathFunction { value: a_value, .. }, CalcNode::NonMathFunction { value: b_value, .. }) => {
-                a_value == b_value
-            }
-            _ => false,
-        }
-    }
-
     pub fn contains_anchor_function(&self) -> bool {
         if let CalcNode::NonMathFunction { value, .. } = self
             && matches!(
@@ -4750,157 +4507,24 @@ impl CalcNode {
         self.for_each_child(&mut |child| contains_anchor |= child.contains_anchor_function());
         contains_anchor
     }
-}
 
-/// Structural equality of two calculated style values' trees.
-pub fn calculated_values_equal(
-    first: &crate::css::style_value::StyleValueData,
-    second: &crate::css::style_value::StyleValueData,
-) -> bool {
-    use crate::css::style_value::StyleValueData;
-    let tree_of = |data: &StyleValueData| {
-        let StyleValueData::Calculated(calculated_payload) = data else {
-            unreachable!("calculated_values_equal requires calculated value data");
-        };
-        let CalculatedPayload { rust_calculation, .. } = &**calculated_payload;
-        rust_calculation.node_arc()
-    };
-    let first_tree = tree_of(first);
-    let second_tree = tree_of(second);
-    first_tree.structurally_equals(&second_tree)
-}
-
-/// The node kind codes exposed to C++ in a stable documented order.
-fn node_kind_code(node: &CalcNode) -> u8 {
-    match node {
-        CalcNode::Numeric(..) => 0,
-        CalcNode::ChannelKeyword(..) => 1,
-        CalcNode::Sum(..) => 2,
-        CalcNode::Product(..) => 3,
-        CalcNode::Negate(..) => 4,
-        CalcNode::Invert(..) => 5,
-        CalcNode::Min(..) => 6,
-        CalcNode::Max(..) => 7,
-        CalcNode::Clamp { .. } => 8,
-        CalcNode::Progress { .. } => 9,
-        CalcNode::Abs(..) => 10,
-        CalcNode::Sign(..) => 11,
-        CalcNode::Sin(..) => 12,
-        CalcNode::Cos(..) => 13,
-        CalcNode::Tan(..) => 14,
-        CalcNode::Asin(..) => 15,
-        CalcNode::Acos(..) => 16,
-        CalcNode::Atan(..) => 17,
-        CalcNode::Atan2 { .. } => 18,
-        CalcNode::Pow { .. } => 19,
-        CalcNode::Sqrt(..) => 20,
-        CalcNode::Hypot(..) => 21,
-        CalcNode::Log { .. } => 22,
-        CalcNode::Exp(..) => 23,
-        CalcNode::Round { .. } => 24,
-        CalcNode::Mod { .. } => 25,
-        CalcNode::Rem { .. } => 26,
-        CalcNode::Random { .. } => 27,
-        CalcNode::NonMathFunction { .. } => 28,
-        CalcNode::SizeKeyword => 29,
-    }
-}
-
-#[repr(C)]
-pub struct CalcReificationNode {
-    pub kind: u8,
-    pub numeric_kind: u8,
-    pub unit: u8,
-    pub value: f64,
-    pub numeric_type: FfiNumericType,
-    pub child_start: usize,
-    pub child_count: usize,
-}
-
-fn append_reification_node(
-    node: &CalcNode,
-    percentage_leaf_type: &CalcNumericType,
-    nodes: &mut Vec<CalcReificationNode>,
-    children: &mut Vec<usize>,
-) -> Option<usize> {
-    if !matches!(
-        node,
-        CalcNode::Numeric(..)
-            | CalcNode::Sum(..)
-            | CalcNode::Product(..)
-            | CalcNode::Negate(..)
-            | CalcNode::Invert(..)
-            | CalcNode::Min(..)
-            | CalcNode::Max(..)
-            | CalcNode::Clamp {
-                min: Some(_),
-                max: Some(_),
-                ..
-            }
-    ) {
-        return None;
-    }
-
-    let mut child_indices = Vec::new();
-    let mut failed = false;
-    node.for_each_child(&mut |child| {
-        if let Some(index) = append_reification_node(child, percentage_leaf_type, nodes, children) {
-            child_indices.push(index);
-        } else {
-            failed = true;
+    /// Whether an anchor() or anchor-size() function in the calculation, or in the fallback value of one, names no
+    /// anchor and so refers to the default anchor box.
+    pub fn references_default_anchor(&self) -> bool {
+        if let CalcNode::NonMathFunction { value, .. } = self {
+            return style_value_references_default_anchor(value.data());
         }
-    });
-    if failed {
-        return None;
+        let mut references = false;
+        self.for_each_child(&mut |child| references |= child.references_default_anchor());
+        references
     }
-
-    let child_start = children.len();
-    children.extend(child_indices);
-    let (numeric_kind, value, unit) = match node {
-        CalcNode::Numeric(value) => value.leaf_parts(),
-        _ => (0, 0.0, 0),
-    };
-    let index = nodes.len();
-    nodes.push(CalcReificationNode {
-        kind: node_kind_code(node),
-        numeric_kind,
-        unit,
-        value,
-        numeric_type: FfiNumericType::from_calc(node.numeric_type(percentage_leaf_type)),
-        child_start,
-        child_count: children.len() - child_start,
-    });
-    Some(index)
 }
 
-/// https://drafts.css-houdini.org/css-typed-om-1/#reify-a-math-expression
-/// Describes a calculation tree in postorder, for the objects of the Typed OM. Unsupported math functions result in
-/// nothing.
-pub(crate) fn reification_nodes(
-    calculated: &crate::css::style_value::StyleValueData,
-) -> Option<(Vec<CalcReificationNode>, Vec<usize>)> {
-    let crate::css::style_value::StyleValueData::Calculated(calculated_payload) = calculated else {
-        unreachable!("reification_nodes requires calculated value data");
-    };
-    let CalculatedPayload {
-        rust_calculation,
-        has_percentages_resolve_as,
-        resolve_as_is_number,
-        resolve_as_base,
-        ..
-    } = &**calculated_payload;
-    let percentage_leaf_type = percentage_leaf_type_for(resolve_as_from_fields(
-        *has_percentages_resolve_as,
-        *resolve_as_is_number,
-        *resolve_as_base,
-    ));
-    let mut nodes = Vec::new();
-    let mut children = Vec::new();
-    append_reification_node(
-        rust_calculation.node(),
-        &percentage_leaf_type,
-        &mut nodes,
-        &mut children,
-    )?;
-    Some((nodes, children))
+/// The type that a percentage leaf takes in the calculation.
+pub(crate) fn percentage_leaf_type_of(calculation: &CalculatedPayload) -> CalcNumericType {
+    percentage_leaf_type_for(resolve_as_from_fields(
+        calculation.has_percentages_resolve_as,
+        calculation.resolve_as_is_number,
+        calculation.resolve_as_base,
+    ))
 }

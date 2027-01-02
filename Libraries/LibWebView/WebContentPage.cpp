@@ -68,6 +68,7 @@
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/NavigationRequest.h>
 #include <LibWebView/NotificationManager.h>
+#include <LibWebView/PageKeeper.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/Passkeys.h>
 #include <LibWebView/PermissionManager.h>
@@ -321,6 +322,9 @@ bool WebContentPage::displays_tab() const
 
 String WebContentPage::dump_process_tree() const
 {
+    if (!is_open())
+        return "No WebContent process\n"_string;
+
     StringBuilder builder;
     Vector<WebContentClient const*> processes;
 
@@ -570,15 +574,6 @@ void WebContentPage::begin_top_level_load(URL::URL const& url)
     }
 }
 
-void WebContentPage::request_close()
-{
-    // The frontend may destroy the view immediately after this for pages that cannot prompt during beforeunload.
-    // Keep owning the WebContent close until the page reports that its top-level traversable has been closed.
-    m_detached_close_pending = true;
-    client().did_change_activity();
-    async_request_close();
-}
-
 void WebContentPage::discard()
 {
     async_discard_embedded_page();
@@ -779,6 +774,7 @@ void WebContentPage::close(WebContentProcessLost process_lost)
     ExtensionWebRequests::page_did_close(*this);
     ExtensionWebNavigation::page_did_close(*this);
     Passkeys::page_did_close(*this);
+    end_web_locks();
     m_is_open = false;
     m_page_requests.cancel_all();
     // NB: The process can outlive the page, for the shared workers it runs, or for other pages.
@@ -877,6 +873,11 @@ void WebContentPage::did_request_navigation_of_navigable(Web::HTML::CrossProcess
     auto source_of_this_navigation = source_of_navigation(*source, *source_page, *fetch_client);
     if (!source_of_this_navigation.has_value())
         return;
+    if (target->is_top_level_traversable()) {
+        auto view = static_cast<CanonicalTraversable&>(*target).view();
+        if (view.has_value() && !view->prepare_for_navigation_by_another_page(navigation, *source_of_this_navigation))
+            return;
+    }
     target->begin_navigation(move(navigation), source_of_this_navigation.release_value());
 }
 
@@ -1110,6 +1111,18 @@ void WebContentPage::did_find_in_page(size_t current_match_index, Optional<size_
         if (view().on_find_in_page)
             view().on_find_in_page(current_match_index, total_match_count);
     }
+}
+
+void WebContentPage::could_not_load_saved_page(String why)
+{
+    if (!displays_tab())
+        return;
+    auto const& document = traversable().active_document();
+    if (!document.is_of_saved_page())
+        return;
+    dbgln("The page {} is loaded anew, as it could not be brought back: {}", document.creation_url(), why);
+    view().page_keeper().could_not_load_page(why);
+    client().will_end_without_its_saved_page();
 }
 
 void WebContentPage::did_request_certificate_warning(Web::HTML::CrossProcessId document_state_id)
@@ -1752,7 +1765,7 @@ void WebContentPage::did_request_extension_resource(URL::URL url, ByteString met
     //     one the Hub knows. A process can name any document that it hosts, which site isolation keeps to documents of
     //     one site, so it can claim to be another document of that site, but never one of another site.
     ExtensionResourceRequester requester;
-    ExtensionWebRequest web_request { .id = 0, .url = url, .method = move(method), .resource_type = move(web_request_type), .document_url = {}, .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = ExtensionTabs::tab_of_page(*this), .redirect_url = {}, .error = {}, .frame_id = 0, .parent_frame_id = -1, .is_of_background_page = false };
+    ExtensionWebRequest web_request { .id = 0, .url = url, .method = move(method), .resource_type = move(web_request_type), .document_url = {}, .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = ExtensionTabs::tab_of_page(*this), .redirect_url = {}, .error = {}, .frame_id = 0, .parent_frame_id = -1, .background_page_extension_uuid = {} };
     if (client_document_id.has_value()) {
         if (auto document = hosted_document_with_id(*client_document_id)) {
             requester.origin = document->origin();
@@ -2038,14 +2051,14 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
     }
 
     auto answer = extension->handle_api_request(document_id, Extension::APIRequester::ExtensionPage, namespace_name, function_name, arguments_json);
-    if (namespace_name.is_one_of("webRequest"sv, "contentScripts"sv, "userScripts"sv, "declarativeNetRequest"sv))
+    if (namespace_name.is_one_of("webRequest"sv, "proxy"sv, "contentScripts"sv, "userScripts"sv, "declarativeNetRequest"sv))
         ExtensionWebRequests::listeners_may_have_changed();
-    if (auto* background_page = extension->background_page(); background_page && namespace_name == "webRequest"sv)
+    if (auto* background_page = extension->background_page(); background_page && namespace_name.is_one_of("webRequest"sv, "proxy"sv))
         background_page->web_request_listeners_did_change(document_id);
     if (namespace_name == "alarms"sv)
         extension->schedule_alarms();
     // NB: The extensions hear of a change of a setting before the call that made it resolves.
-    if (namespace_name.starts_with_bytes("privacy."sv))
+    if (namespace_name.starts_with_bytes("privacy."sv) || namespace_name == "proxy"sv)
         Application::the().extension_settings_may_have_changed();
     switch (answer.kind) {
     case ExtensionAPIAnswer::Kind::Result:
@@ -3869,7 +3882,7 @@ void WebContentPage::begin_navigation_unload_check(CanonicalNavigable& target_na
             return;
         }
     }
-    target_navigable.top_level_traversable().check_if_unloading_is_canceled(target_navigable, move(on_complete), navigation_id);
+    (void)target_navigable.top_level_traversable().check_if_unloading_is_canceled(target_navigable, move(on_complete), navigation_id);
 }
 
 Optional<WebContentPage::SourceOfNavigation> WebContentPage::source_of_navigation(CanonicalNavigable const& navigable, WebContentPage& page, Web::HTML::SerializedEnvironmentSettingsObject const& fetch_client)
@@ -5149,10 +5162,11 @@ Messages::WebContentClient::StartWorkerAgentResponse WebContentPage::start_worke
 
 void WebContentPage::register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
 {
-    auto outside_settings = hosted_environment(request.outside_settings.id);
-    if (!outside_settings.has_value())
+    auto document = document_with_hosted_environment(request.outside_settings.id);
+    if (!document.has_value())
         return;
-    WorkerAgentManager::the().register_dedicated_worker(client(), client().request_server_site_bindings(), *outside_settings, move(request), move(end));
+    auto const& outside_settings = document->relevant_global_object().relevant_settings_object();
+    WorkerAgentManager::the().register_dedicated_worker(client(), client().request_server_site_bindings(), document.ptr(), outside_settings, move(request), move(end));
 }
 
 Messages::WebContentClient::DidRequestMediaDeviceSaltResponse WebContentPage::did_request_media_device_salt(Web::HTML::EnvironmentId environment_id)
@@ -5194,6 +5208,16 @@ void WebContentPage::did_post_broadcast_channel_message(Web::HTML::PostedBroadca
 {
     if (auto settings = hosted_environment(message.environment_id); settings.has_value())
         WorkerAgentManager::the().post_broadcast_channel_message(move(message), *settings, client(), client().is_private());
+}
+
+void WebContentPage::did_issue_web_lock_command(Web::WebLocks::LockCommand command)
+{
+    WebLockRegistry::the().handle_command(*this, &client().session(), hosted_environment(command.environment_id).ptr(), command);
+}
+
+void WebContentPage::send_web_lock_notice(Web::WebLocks::LockNotice notice)
+{
+    client().async_web_lock_notice(move(notice));
 }
 
 void WebContentPage::did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest request, IPC::Reply<Web::ServiceWorker::ServiceWorkerJobResult> reply)
@@ -5446,17 +5470,25 @@ Messages::WebContentTestClient::DidRequestTabAudibilityTransitionsForTestingResp
     return view.has_value() ? view->playing_audio_indicator_transitions() : Vector<bool> {};
 }
 
-void WebContentPage::did_request_close_tab_for_testing()
+void WebContentPage::did_request_close_tab_for_testing(bool prompt_to_unload)
 {
-    if (displays_tab())
-        view().close_tab_for_testing();
+    auto view = traversable().view();
+    if (!view.has_value())
+        return;
+    if (prompt_to_unload)
+        view->request_close();
+    else if (displays_tab())
+        view->close_tab_for_testing();
 }
 
 void WebContentPage::did_request_crash_of_remote_frame_processes_for_testing()
 {
-    traversable().for_each_in_subtree([](CanonicalNavigable& child_frame) {
-        if (child_frame.has_remote_host())
-            child_frame.remote_host().async_debug_request("crash-current-page"sv, ""sv);
+    traversable().for_each_in_inclusive_subtree([](CanonicalNavigable& navigable) {
+        if (navigable.has_remote_host())
+            navigable.remote_host().async_debug_request("crash-current-page"sv, ""sv);
+        navigable.for_each_pending_host([](WebContentPage& host) {
+            host.async_debug_request("crash-current-page"sv, ""sv);
+        });
         return IterationDecision::Continue;
     });
 }
@@ -5602,24 +5634,10 @@ static Optional<HTTP::Cookie::PartitionContext> cookie_partition_context_for(Web
     };
 }
 
-void WebContentPage::did_set_cookie(Optional<Web::HTML::EnvironmentId> environment_id, URL::URL url, HTTP::Cookie::ParsedCookie cookie, HTTP::Cookie::Source source)
+void WebContentPage::did_set_cookie(Web::HTML::EnvironmentId environment_id, URL::URL url, HTTP::Cookie::ParsedCookie cookie)
 {
-    // NB: Only WebDriver sets cookies like HTTP does, for the top-level documents it drives.
-    if (source == HTTP::Cookie::Source::Http) {
-        if (auto access = client().http_cookie_access_for(url); access != WebContentClient::HTTPCookieAccess::Allowed) {
-            if (access == WebContentClient::HTTPCookieAccess::Refused)
-                client().did_misbehave("did_set_cookie"sv, "HTTP cookie source"sv);
-            return;
-        }
-        client().session().cookie_jar->set_cookie(url, cookie, source, {}, HTTP::Cookie::SameSiteContext::same_site());
-        return;
-    }
-
-    auto partition_context = cookie_partition_context_for(*this, environment_id, url);
-    if (!partition_context.has_value())
-        return;
-
-    client().session().cookie_jar->set_cookie(url, cookie, source, partition_context, HTTP::Cookie::non_http_same_site_context(*partition_context));
+    if (auto partition_context = cookie_partition_context_for(*this, environment_id, url); partition_context.has_value())
+        client().session().cookie_jar->set_cookie(url, cookie, HTTP::Cookie::Source::NonHttp, partition_context, HTTP::Cookie::non_http_same_site_context(*partition_context));
 }
 
 Messages::WebContentClient::DidRequestAllCookiesCookiestoreResponse WebContentPage::did_request_all_cookies_cookiestore(Web::HTML::EnvironmentId const& environment_id, URL::URL url)
@@ -5644,7 +5662,7 @@ Messages::WebContentClient::DidRequestCookieResponse WebContentPage::did_request
     }
 
     HTTP::Cookie::VersionedCookie cookie;
-    cookie.cookie = client().session().cookie_jar->get_cookie(url, source, partition_context, same_site_context);
+    cookie.cookie = client().session().cookie_jar->get_cookie(url, source, partition_context, same_site_context, &cookie.earliest_expiry);
     if (source != HTTP::Cookie::Source::Http)
         cookie.cookie_version = view().document_cookie_version(url);
     return cookie;

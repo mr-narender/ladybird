@@ -644,13 +644,8 @@ impl ChildImpact {
                 .ungrouped_inherited()
                 .iter()
                 .any(|&property| {
-                    match (
-                        computed::ViewLonghands::of_record(new).handle(property),
-                        computed::ViewLonghands::of_record(old).handle(property),
-                    ) {
-                        (Some(new), Some(old)) => !crate::css::style_value::retained_style_values_equal(new, old),
-                        (new, old) => new.is_some() != old.is_some(),
-                    }
+                    computed::ViewLonghands::of_record(new).handle(property)
+                        != computed::ViewLonghands::of_record(old).handle(property)
                 })
         };
         if new.payloads.current_color() != old.payloads.current_color()
@@ -1345,7 +1340,7 @@ fn derived_record_key_salt(payloads: &crate::css::computed_values::StyleGroups) 
     // NB: The image is hashed by its address, as hashing its value would read all of a `data:` URL for every record.
     //     Equal images at different addresses only cost their records a slot each.
     if view.list_style_image_is_set() {
-        let image = view.inherited_list().list_style_image.data();
+        let image = view.inherited_list().list_style_image.optional_data();
         image.map(std::ptr::from_ref).hash(&mut hasher);
     }
     hasher.finish()
@@ -2081,6 +2076,8 @@ impl RecordCells {
 ///
 /// An element whose animations the host composes over the record it holds hands its children the
 /// composition: they inherit the animated values.
+///
+/// Only a ScriptHook can run script, or update style or layout.
 #[derive(Clone, Copy)]
 pub(super) struct Records<'a> {
     state: &'a RetainedState,

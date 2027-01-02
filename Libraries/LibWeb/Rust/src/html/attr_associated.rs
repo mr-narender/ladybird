@@ -17,7 +17,9 @@ use core::cell::OnceCell;
 use core::cell::RefCell;
 use core::ptr::NonNull;
 
+use crate::dom::page_snapshot::is_none;
 use libgc_api::WeakImpl;
+use libsnapshot_rust::SnapshotInParts;
 use libwebcommon_rust::infra::strings::split_on_ascii_whitespace;
 
 use crate::dom::attributes::remove_an_attribute_by_namespace_and_local_name;
@@ -33,6 +35,7 @@ use crate::dom::strings::BorrowedString;
 use crate::html::document_accessibility;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// What an IDL attribute that reflects a content attribute is an attribute of.
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflected-target
@@ -156,6 +159,12 @@ pub(crate) struct ExplicitlySetAttrElements {
     command_for: WeakElement,
 }
 
+impl libsnapshot_rust::field::AtRest for ExplicitlySetAttrElements {
+    fn is_at_rest(&self) -> bool {
+        is_none(&self.popover_target.0) && is_none(&self.command_for.0)
+    }
+}
+
 /// The explicitly set attr-elements that a reflected target keeps for the attributes of ARIAMixin.
 #[derive(Default)]
 struct ExplicitlySetAriaAttrElements {
@@ -180,8 +189,10 @@ struct AriaReferences {
 /// them.
 // NB: Few elements have an ARIA element reference or an ElementInternals that a script gave semantics, and many have rarer
 //     extras, so the references are a block of their own.
-#[derive(Default)]
-pub(crate) struct AriaReferencesField(OnceCell<Box<AriaReferences>>);
+#[derive(Default, SnapshotInParts)]
+pub(crate) struct AriaReferencesField(
+    #[snapshot(refused = "an ARIA attribute that is set to an element")] OnceCell<Box<AriaReferences>>,
+);
 
 impl AriaReferencesField {
     fn get(&self, target: ReflectedTarget) -> Option<&ExplicitlySetAriaAttrElements> {
@@ -318,7 +329,7 @@ fn get_the_content_attribute(
 /// Runs `target`'s set the content attribute with the empty string.
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#set-the-content-attribute
 fn set_the_content_attribute_to_the_empty_string(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     target: ReflectedTarget,
     name: ak::Utf16FlyString,
@@ -335,7 +346,7 @@ fn set_the_content_attribute_to_the_empty_string(
 /// Runs `target`'s delete the content attribute.
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#delete-the-content-attribute
 fn delete_the_content_attribute(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     target: ReflectedTarget,
     name: ak::Utf16FlyString,
@@ -458,7 +469,7 @@ pub(crate) fn get_the_attr_associated_elements(
 /// `value`.
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
 pub(crate) fn set_the_attr_associated_element(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     target: ReflectedTarget,
     attribute: ReflectedElementAttribute,
@@ -493,7 +504,7 @@ pub(crate) fn set_the_attr_associated_element(
 /// `attribute`, given `value`.
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
 pub(crate) fn set_the_attr_associated_elements(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     target: ReflectedTarget,
     attribute: ReflectedElementsAttribute,

@@ -37,12 +37,13 @@ pub(in crate::codegen) struct DeferredPropertyTest {
 }
 
 /// A name in a VM-wide keyed cache, either a string or symbol value in a register or the tagged
-/// word of a property key known when compiling.
+/// word of a property key in a register or known when compiling.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::codegen) enum KeyName {
     Value(Gpr),
     /// Like `Value`, for a value that is known to be a string.
     String(Gpr),
+    Word(Gpr),
     Identity(u64),
 }
 
@@ -54,6 +55,34 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         match self.graph.known_tag(self.graph.node(node).inputs[index]) {
             Some(value::STRING_TAG) => KeyName::String(key),
             _ => KeyName::Value(key),
+        }
+    }
+
+    fn emit_key_name(&mut self, key_name: KeyName, name: Gpr, miss: Label) {
+        let scratch = self.pinned.scratch;
+        let layout = self.runtime.layout;
+        // Compare the tagged word of the PropertyKey. No entry has the storage word of a string that
+        // is not a fly string. A symbol key is the address of the symbol with its low bits tagged.
+        match key_name {
+            KeyName::Value(key) | KeyName::String(key) => {
+                self.emit_unbox_cell(name, key);
+                let have_name = self.masm.new_label();
+                if matches!(key_name, KeyName::Value(_)) {
+                    let string = self.masm.new_label();
+                    self.branch_on_tag(Condition::Equal, key, value::STRING_TAG, scratch, string);
+                    self.branch_on_tag(Condition::NotEqual, key, value::SYMBOL_TAG, scratch, miss);
+                    self.masm
+                        .or64_imm(name, name, libjs_abi::PROPERTY_KEY_SYMBOL_FLAG as u64);
+                    self.masm.jump(have_name);
+                    self.masm.bind(string);
+                }
+                self.branch_if_string_is_deferred(name, miss);
+                self.masm
+                    .load64(name, &Address::new(name, layout.primitive_string_storage as i32));
+                self.masm.bind(have_name);
+            }
+            KeyName::Word(word) => self.masm.move64(name, word),
+            KeyName::Identity(identity) => self.masm.move_imm64(name, identity),
         }
     }
 
@@ -78,35 +107,15 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.jump(miss);
             return false;
         }
-        // Compare the tagged word of the PropertyKey. No entry has the storage word of a string that
-        // is not a fly string. A symbol key is the address of the symbol with its low bits tagged.
         let name = entry;
-        match key_name {
-            KeyName::Value(key) | KeyName::String(key) => {
-                self.emit_unbox_cell(name, key);
-                let have_name = self.masm.new_label();
-                if matches!(key_name, KeyName::Value(_)) {
-                    let string = self.masm.new_label();
-                    self.branch_on_tag(Condition::Equal, key, value::STRING_TAG, scratch, string);
-                    self.branch_on_tag(Condition::NotEqual, key, value::SYMBOL_TAG, scratch, miss);
-                    self.masm
-                        .or64_imm(name, name, libjs_abi::PROPERTY_KEY_SYMBOL_FLAG as u64);
-                    self.masm.jump(have_name);
-                    self.masm.bind(string);
-                }
-                self.branch_if_string_is_deferred(name, miss);
-                self.masm
-                    .load64(name, &Address::new(name, layout.primitive_string_storage as i32));
-                self.masm.bind(have_name);
-                self.masm.shr64_imm(scratch, name, 32);
-                self.masm.add32(scratch, scratch, name);
-                self.masm.xor32(scratch, scratch, shape);
-            }
-            KeyName::Identity(identity) => {
-                self.masm
-                    .xor32_imm(scratch, shape, keyed_property_cache::fold_name(identity));
-                self.masm.move_imm64(name, identity);
-            }
+        self.emit_key_name(key_name, name, miss);
+        if let KeyName::Identity(identity) = key_name {
+            self.masm
+                .xor32_imm(scratch, shape, keyed_property_cache::fold_name(identity));
+        } else {
+            self.masm.shr64_imm(scratch, name, 32);
+            self.masm.add32(scratch, scratch, name);
+            self.masm.xor32(scratch, scratch, shape);
         }
         self.emit_keyed_cache_entry_address(scratch, entries);
 
@@ -440,9 +449,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // A known int32 key cannot name a property in the keyed cache.
         let key = self.graph.node(node).inputs[1];
         let key_tag = self.graph.known_tag(key);
-        if key_tag.is_none_or(|tag| tag == value::INT32_TAG) {
+        let check_index = short_name == 0 && matches!(key_tag, None | Some(value::INT32_TAG | value::STRING_TAG));
+        if check_index {
             self.emit_has_element(node, &registers, test != PropertyTest::Any, probe, done);
-            if key_tag.is_some() {
+            if key_tag == Some(value::INT32_TAG) {
                 self.bind_probe_failure(output, value::EMPTY, failure, done);
                 return;
             }
@@ -462,6 +472,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         }
         let name = if short_name != 0 {
             KeyName::Identity(short_name)
+        } else if check_index {
+            KeyName::Word(registers.entry)
         } else {
             self.key_name(node, 1)
         };
@@ -506,31 +518,58 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.bind_probe_failure(output, value::EMPTY, failure, done);
     }
 
-    /// Test a nonnegative int32 key against dense storage, where all present
-    /// entries are enumerable. Missing elements and holes answer an own
-    /// property test, but require a prototype lookup for `in`. Continue for
-    /// non-integer keys, clobbering the shape and scratch registers.
+    /// Put the element index in `index`, zero-extended to 64 bits.
+    /// For other names, jump to `not_index` with the tagged property key word in `index` for the cache lookup.
+    fn emit_element_index(&mut self, node: NodeId, index: Gpr, not_index: Label, probe: Label) {
+        let name = self.key_name(node, 1);
+        let scratch = self.pinned.scratch;
+        let have_index = self.masm.new_label();
+        if let KeyName::Value(key) = name {
+            self.masm.move32(index, key);
+            self.branch_on_tag(Condition::Equal, key, value::INT32_TAG, scratch, have_index);
+        }
+
+        self.emit_key_name(name, index, probe);
+        // NB: For inline ASCII strings, the low byte encodes the tag and length.
+        //     If the length is one, the next byte holds the entire string.
+        let layout = self.runtime.layout;
+        let one_character = i32::from(layout.utf16_short_string_flag) | (1 << layout.utf16_short_string_length_shift);
+        self.masm.and32_imm(scratch, index, 0xff);
+        self.masm
+            .branch32_imm(Condition::NotEqual, scratch, one_character, not_index);
+        self.masm.shr32_imm(scratch, index, 8);
+        self.masm.sub32_imm(scratch, scratch, i32::from(b'0'));
+        self.masm.branch32_imm(Condition::Above, scratch, 9, not_index);
+        self.masm.move32(index, scratch);
+        self.masm.bind(have_index);
+    }
+
+    /// Test a nonnegative int32 or single-digit string key against dense
+    /// storage, where all present entries are enumerable. Missing elements
+    /// and holes answer an own property test, but require a prototype lookup
+    /// for `in`. Other names fall through with the key in the entry register.
     fn emit_has_element(&mut self, node: NodeId, registers: &CacheRegisters, own: bool, probe: Label, done: Label) {
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let (address, elements) = (registers.object, registers.shape);
-        let key = self.input(node, 1);
         let index = self
             .graph
             .constant_value(self.graph.node(node).inputs[1])
             .and_then(value::as_int32);
         let not_index = self.masm.new_label();
-        match index {
+        let key = match index {
             Some(i) if i < 0 => {
                 self.masm.jump(probe);
                 return;
             }
-            Some(_) => {}
+            Some(_) => self.input(node, 1),
             None => {
-                self.branch_on_tag(Condition::NotEqual, key, value::INT32_TAG, scratch, not_index);
+                let key = registers.entry;
+                self.emit_element_index(node, key, not_index, probe);
                 self.masm.branch_test32(Condition::NonZero, key, 0x8000_0000, probe);
+                key
             }
-        }
+        };
         let exotic = self.masm.new_label();
         self.branch_on_object_flags(
             Condition::NonZero,
@@ -542,7 +581,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             scratch,
             &Address::new(address, layout.object_indexed_storage_kind as i32),
         );
-        let absent = if own { self.masm.new_label() } else { probe };
+        let absent = self.masm.new_label();
         self.masm.branch32_imm(
             Condition::Equal,
             scratch,
@@ -588,6 +627,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .branch64_imm(Condition::Equal, scratch, value::EMPTY as i64, absent);
         self.masm.bind(present);
         self.emit_probe_answer(node, true, done);
+        if !own {
+            self.masm.bind(absent);
+            self.emit_branch_on_no_inherited_elements(address, elements, probe, true);
+            self.emit_probe_answer(node, false, done);
+        }
         // A typed array with cached data is attached and in bounds.
         // Its indexable length is capped at 2^31, enough for any
         // nonnegative int32 index.

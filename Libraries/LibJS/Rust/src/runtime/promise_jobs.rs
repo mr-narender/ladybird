@@ -19,19 +19,30 @@ use crate::runtime::completion::{Completion, CompletionType, ThrowCompletionOr};
 use crate::runtime::error::InternalError;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::job_callback::JobCallback;
-use crate::runtime::promise::Promise;
-use crate::runtime::promise_capability::PromiseCapability;
-use crate::runtime::promise_reaction::PromiseReactionType;
+use crate::runtime::promise::{FastPathCaller, Promise, PromiseState, as_promise, is_plain_promise};
+use crate::runtime::promise_combinator::PromiseCombinator;
+use crate::runtime::promise_prototype::PromisePrototype;
+use crate::runtime::promise_reaction::{PromiseReactionType, ReactionCapability};
 use crate::runtime::realm::Realm;
 
 /// A Job that HostEnqueuePromiseJob enqueues, https://tc39.es/ecma262/#sec-jobs
 #[derive(Clone, Copy, Trace)]
 pub enum PromiseJob {
     Reaction {
-        capability: Option<Gc<PromiseCapability>>,
+        capability: Option<ReactionCapability>,
         handler: Option<Gc<JobCallback>>,
         reaction_type: PromiseReactionType,
         argument: Value,
+    },
+    Combinator {
+        state: Gc<PromiseCombinator>,
+        index: u32,
+        reaction_type: PromiseReactionType,
+        argument: Value,
+    },
+    Fulfill {
+        promise: Gc<Promise>,
+        value: Value,
     },
     ResolveThenable {
         promise_to_resolve: Gc<Promise>,
@@ -62,7 +73,17 @@ impl PromiseJob {
                 reaction_type,
                 argument,
             } => run_reaction_job(vm, capability, handler, reaction_type, argument),
+            PromiseJob::Combinator {
+                state,
+                index,
+                reaction_type,
+                argument,
+            } => state.run_job(vm, index, reaction_type, argument),
             // a. Return ? PerformPromiseResolveThenable(promiseToResolve, thenable, then).
+            PromiseJob::Fulfill { promise, value } => {
+                promise.fulfill(vm, value);
+                Ok(Value::UNDEFINED)
+            }
             PromiseJob::ResolveThenable {
                 promise_to_resolve,
                 thenable,
@@ -105,7 +126,7 @@ pub struct PromiseJobAndRealm {
 // 27.2.2.1 NewPromiseReactionJob ( reaction, argument ), https://tc39.es/ecma262/#sec-newpromisereactionjob
 fn run_reaction_job(
     vm: &Vm,
-    promise_capability: Option<Gc<PromiseCapability>>,
+    promise_capability: Option<ReactionCapability>,
     handler: Option<Gc<JobCallback>>,
     reaction_type: PromiseReactionType,
     argument: Value,
@@ -166,7 +187,7 @@ fn run_reaction_job(
 // 27.2.2.1 NewPromiseReactionJob ( reaction, argument ), https://tc39.es/ecma262/#sec-newpromisereactionjob
 pub fn create_promise_reaction_job(
     vm: &Vm,
-    capability: Option<Gc<PromiseCapability>>,
+    capability: Option<ReactionCapability>,
     handler: Option<Gc<JobCallback>>,
     reaction_type: PromiseReactionType,
     argument: Value,
@@ -259,6 +280,27 @@ pub fn perform_promise_resolve_thenable(
     thenable: Value,
     then: ThenAction,
 ) -> ThrowCompletionOr<Value> {
+    // OPTIMIZATION: The original then on an intrinsic promise fulfilled with a primitive
+    //               would only enqueue a call to resolve. No code can see its result or the
+    //               resolving functions. Check species here, since it can change after the
+    //               lookup of then, and leave the fulfillment in its own job.
+    if let Some(source) = as_promise(thenable)
+        && source.state() == PromiseState::Fulfilled
+        && !source.result().is_object()
+        && let ThenAction::JobCallback(callback) = then
+        && PromisePrototype::is_original_then_function(vm, Value::from_object(callback.callback()))
+        && let Some(realm) = callback.callback().realm()
+        && is_plain_promise(vm, realm, &source, FastPathCaller::Builtin)
+    {
+        source.set_is_handled();
+        let job = PromiseJob::Fulfill {
+            promise: promise_to_resolve,
+            value: source.result(),
+        };
+        vm.host_enqueue_promise_job()(vm, job, Some(realm));
+        return Ok(Value::UNDEFINED);
+    }
+
     // 1. Let resolvingFunctions be CreateResolvingFunctions(promiseToResolve).
     let resolving_functions = promise_to_resolve.create_resolving_functions(vm);
 

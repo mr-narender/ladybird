@@ -26,6 +26,7 @@ pub type OptionalOriginField = OptionalSharedField<Origin>;
 pub type RequestReferrerField = SharedField<RequestReferrer>;
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     fn web_html_serialized_policy_container_delete(policy_container: NonNull<c_void>);
     /// Returns a copy that the caller owns.
     fn web_html_serialized_policy_container_clone(policy_container: NonNull<c_void>) -> NonNull<c_void>;
@@ -180,6 +181,10 @@ impl Drop for DocumentState {
 }
 
 impl DocumentState {
+    pub fn cross_process_id(&self) -> CrossProcessId {
+        self.cross_process_id
+    }
+
     pub fn create(cross_process_id: CrossProcessId) -> Rc<Self> {
         Rc::new(Self {
             document_id: OptionalUniqueNodeIdField::none(),

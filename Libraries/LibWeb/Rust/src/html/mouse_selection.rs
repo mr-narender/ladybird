@@ -20,11 +20,12 @@ use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels, FfiCssPixel
 use crate::css::style::bridge::ElementBoxKind;
 use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
 use crate::css::style::tree::StyleNodeID;
-use crate::dom::bindings::{OnMainThread, main_thread_and_node};
+use crate::dom::bindings::main_thread_and_node;
+use crate::dom::bindings::{OnMainThread, may_run_script_and_node};
 use crate::dom::box_description::{describe_box, describe_node};
 use crate::dom::cssom_view::{
-    ClientRect, document_element, forced_read, range_get_bounding_client_rect, range_get_client_rects,
-    viewport_and_page_facts, viewport_rect,
+    ClientRect, document_element, forced_read, page_scales, range_get_bounding_client_rect, range_get_client_rects,
+    viewport_rect,
 };
 use crate::dom::dispatch::{EVENT_INIT_BUBBLES, EVENT_INIT_CANCELABLE, fire_an_event, retarget_node};
 use crate::dom::document::{self, UpdateLayoutReason, update_layout_that_sizes_viewport_of};
@@ -72,6 +73,7 @@ use crate::selection::user_selection::{
     MouseSelectionGranularity, extend_by_granularity, is_unselectable_overlay, line_bounds_in_text, set_user_selection,
 };
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// How a selection follows the mouse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,7 +303,7 @@ pub(super) struct Hit {
 }
 
 pub(super) struct MouseSelector<'a, 'm> {
-    pub(super) main_thread: &'a mut MainThread<'m>,
+    pub(super) main_thread: &'a mut MayRunScript<'m>,
     state: &'a MouseSelection,
     document: NodeRef,
     /// What the press was on, if a listener of its events put something else under the pointer.
@@ -310,7 +312,7 @@ pub(super) struct MouseSelector<'a, 'm> {
 }
 
 impl<'a, 'm> MouseSelector<'a, 'm> {
-    pub(super) fn new(main_thread: &'a mut MainThread<'m>, state: &'a MouseSelection, document: NodeRef) -> Self {
+    pub(super) fn new(main_thread: &'a mut MayRunScript<'m>, state: &'a MouseSelection, document: NodeRef) -> Self {
         Self {
             main_thread,
             state,
@@ -342,7 +344,7 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
     }
 
     /// The hit test query of the document, after it published its image map areas and prepared its paint properties.
-    fn hit_test_query(&mut self, visual_animation_sample_time_ns: Option<i64>) -> Option<FfiHitTestQuery> {
+    fn hit_test_query(&mut self) -> Option<FfiHitTestQuery> {
         if !self.document.cpp_flags().is_rendered() {
             return None;
         }
@@ -355,12 +357,10 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         let root_element = document_element(document)
             .and_then(|element| element.read(self.main_thread).core().style_node_id())
             .map_or(0, StyleNodeID::raw);
-        let facts = viewport_and_page_facts(document);
+        let scales = page_scales(document);
         Some(FfiHitTestQuery {
-            device_pixels_per_css_pixel: facts.device_pixels_per_css_pixel,
-            chrome_metrics: chrome_metrics(facts.zoom_level),
-            has_visual_animation_sample_time: visual_animation_sample_time_ns.is_some(),
-            visual_animation_sample_time_ns: visual_animation_sample_time_ns.unwrap_or(0),
+            device_pixels_per_css_pixel: scales.device_pixels_per_css_pixel,
+            chrome_metrics: chrome_metrics(scales.zoom_level),
             root_element,
             targets_only_root_element: rendering_is_suppressed_for_view_transitions(document),
         })
@@ -380,15 +380,9 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         Some((self.resolve(boundary.node)?, boundary.offset))
     }
 
-    /// See [`Self::hit_test_at_time`].
-    pub(super) fn hit_test(&mut self, point: CssPixelPoint) -> Option<Hit> {
-        self.hit_test_at_time(point, None)
-    }
-
-    /// The topmost hit at `point`, with the animations that the compositor runs as they were at the time, if one is given.
     /// https://w3c.github.io/pointerevents/#hit-test
-    fn hit_test_at_time(&mut self, point: CssPixelPoint, visual_animation_sample_time_ns: Option<i64>) -> Option<Hit> {
-        let query = self.hit_test_query(visual_animation_sample_time_ns)?;
+    pub(super) fn hit_test(&mut self, point: CssPixelPoint) -> Option<Hit> {
+        let query = self.hit_test_query()?;
         let host = self.host()?;
         let read = host.begun_read_of_script_call(forced_read());
         let hit = topmost_point_hit(host, read, &query, point.into())?;
@@ -428,7 +422,7 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         if rendering_is_suppressed_for_view_transitions(self.document) {
             return None;
         }
-        let query = self.hit_test_query(None)?;
+        let query = self.hit_test_query()?;
         let scope = match scope {
             Some(scope) => self.bound_row(scope).unwrap_or(NodeSlotId::INVALID),
             None => NodeSlotId::INVALID,
@@ -1850,7 +1844,7 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         walk: HitWalk,
         mut visit: impl FnMut(&mut Self, &DocumentHost, &FfiPointHit) -> ControlFlow<()>,
     ) {
-        let Some(query) = self.hit_test_query(None) else {
+        let Some(query) = self.hit_test_query() else {
             return;
         };
         let document = self.document;
@@ -2042,26 +2036,20 @@ fn chrome_metrics(zoom_level: f64) -> FfiChromeMetrics {
     }
 }
 
-/// See [`MouseSelector::hit_test_at_time`].
-pub(super) fn hit_test(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    point: CssPixelPoint,
-    visual_animation_sample_time_ns: Option<i64>,
-) -> Option<Hit> {
-    MouseSelector::new(main_thread, &MouseSelection::idle(), document)
-        .hit_test_at_time(point, visual_animation_sample_time_ns)
+/// See [`MouseSelector::hit_test`].
+pub(super) fn hit_test(main_thread: &mut MayRunScript<'_>, document: NodeRef, point: CssPixelPoint) -> Option<Hit> {
+    MouseSelector::new(main_thread, &MouseSelection::idle(), document).hit_test(point)
 }
 
 /// Focuses what a press at `point` in the visual viewport of `document` lands on, as a press of the mouse does.
-pub(super) fn focus_for_press(main_thread: &mut MainThread<'_>, document: NodeRef, point: CssPixelPoint) {
+pub(super) fn focus_for_press(main_thread: &mut MayRunScript<'_>, document: NodeRef, point: CssPixelPoint) {
     MouseSelector::new(main_thread, &MouseSelection::idle(), document).focus_for_press(point);
 }
 
 /// What a press at `point` in the visual viewport of `document` is on, for [`MouseSelectionStep::Press`] to use after the
 /// events of the press were dispatched.
 pub fn pressed_position(cx: impl OnMainThread, document: &NodeCell, point: CssPixelPoint) -> Option<PressedPosition> {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     MouseSelector::new(&mut main_thread, &MouseSelection::idle(), document).pressed_position(point)
 }
 
@@ -2074,7 +2062,7 @@ pub fn mouse_selection_step(
     step: MouseSelectionStep,
     input: &MouseSelectionInput<'_>,
 ) -> MouseSelectionOutcome {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     let mut selector = MouseSelector::new(&mut main_thread, state, document);
     let answer = match step {
         MouseSelectionStep::Press => selector.press(input),
@@ -2117,7 +2105,7 @@ pub unsafe fn document_caret_position_from_point<'a>(
     y: f64,
     shadow_roots: &[&NodeCell],
 ) -> Option<(&'a NodeCell, u32, Option<ClientRect>)> {
-    let (mut main_thread, document_ref) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let (mut main_thread, document_ref) = crate::dom::bindings::may_run_script_and_node(cx, document);
     let state = MouseSelection::idle();
     let mut selector = MouseSelector::new(&mut main_thread, &state, document_ref);
     let (node, offset, client_rect) = selector.caret_position_for_script(x, y, shadow_roots)?;
@@ -2138,7 +2126,7 @@ pub unsafe fn document_caret_range_from_point(
     x: f64,
     y: f64,
 ) -> Option<(&NodeCell, u32)> {
-    let (mut main_thread, document_ref) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let (mut main_thread, document_ref) = crate::dom::bindings::may_run_script_and_node(cx, document);
     let state = MouseSelection::idle();
     let mut selector = MouseSelector::new(&mut main_thread, &state, document_ref);
     let (node, offset, _) = selector.caret_position_for_script(x, y, &[])?;
@@ -2161,7 +2149,7 @@ pub unsafe fn element_from_point(
     x: f64,
     y: f64,
 ) -> Option<&NodeCell> {
-    let (mut main_thread, context) = crate::dom::bindings::main_thread_and_node(cx, context);
+    let (mut main_thread, context) = crate::dom::bindings::may_run_script_and_node(cx, context);
     let state = MouseSelection::idle();
     let document = context.document();
     let mut selector = MouseSelector::new(&mut main_thread, &state, document);
@@ -2201,7 +2189,7 @@ pub fn point_is_in_viewport_outside_other_shadow_trees(
     y: f64,
     is_allowed_shadow_root: impl Fn(&NodeCell) -> bool,
 ) -> bool {
-    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let (mut main_thread, document) = crate::dom::bindings::may_run_script_and_node(cx, document);
     let state = MouseSelection::idle();
     let mut selector = MouseSelector::new(&mut main_thread, &state, document);
 
@@ -2239,7 +2227,7 @@ pub fn elements_from_point(
     y: f64,
     mut append: impl FnMut(&NodeCell),
 ) {
-    let (mut main_thread, context) = crate::dom::bindings::main_thread_and_node(cx, context);
+    let (mut main_thread, context) = crate::dom::bindings::may_run_script_and_node(cx, context);
     let state = MouseSelection::idle();
     let document = context.document();
     let mut selector = MouseSelector::new(&mut main_thread, &state, document);

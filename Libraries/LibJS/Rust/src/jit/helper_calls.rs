@@ -18,7 +18,7 @@ use libjs_jit::snapshot::{HelperCall, HelperOperand, HelperResult, Intrinsic};
 use libjs_jit::snapshot::{RegExpFlag, TemporalField};
 use libjs_runtime_macros::{jit_abi, jit_function_address, jit_function_signature};
 
-use crate::bytecode::property_access::keyed_cache_property_value;
+use crate::bytecode::property_access::keyed_property_slot;
 use crate::gc::class::{Extends, GcCell};
 use crate::interpreter::vm::Vm;
 use crate::layout::accessor::AccessorPart;
@@ -40,7 +40,6 @@ use crate::runtime::big_int::{BigInt, SignedBigInteger, number_to_bigint};
 use crate::runtime::big_int_algorithms;
 use crate::runtime::big_int_constructor::BigIntConstructor;
 use crate::runtime::boolean_constructor::BooleanConstructor;
-use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::data_view::DataView;
 use crate::runtime::data_view_prototype::{
@@ -54,7 +53,6 @@ use crate::runtime::function_object::FunctionObject;
 use crate::runtime::function_prototype::FunctionPrototype;
 use crate::runtime::function_prototype::source_text_of_function;
 use crate::runtime::global_object::GlobalObject;
-use crate::runtime::iterator::create_iterator_result_of_step;
 use crate::runtime::keyed_collections::canonicalize_keyed_collection_key;
 use crate::runtime::map::Map;
 use crate::runtime::map_constructor::MapConstructor;
@@ -70,7 +68,8 @@ use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{FastPathCaller, as_promise, try_promise_resolve};
 use crate::runtime::promise_prototype::{try_catch, try_finally, try_then};
 use crate::runtime::property_key::PropertyKey;
-use crate::runtime::proxy_constructor::{ProxyConstructor, proxy_create};
+use crate::runtime::proxy_constructor::ProxyConstructor;
+use crate::runtime::proxy_object::ProxyObject;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
 use crate::runtime::regexp_constructor::RegExpConstructor;
@@ -522,14 +521,12 @@ jit_intrinsics! {
         DataViewPrototypeSetFloat16: helper(data_view_set_float16);
         DataViewPrototypeSetBigInt64: helper(data_view_set_big_int64);
         DataViewPrototypeSetBigUint64: helper(data_view_set_big_uint64);
-        MapIteratorPrototypeNext: builtin(MapIteratorPrototypeNext) helper(map_iterator_next);
-        SetIteratorPrototypeNext: builtin(SetIteratorPrototypeNext) helper(set_iterator_next);
-        StringIteratorPrototypeNext: builtin(StringIteratorPrototypeNext) helper(string_iterator_next);
         RegExpStringIteratorPrototypeNext: native(regexp_string_iterator_prototype::NEXT_FUNCTION)
             helper(regexp_string_iterator_next);
-        MapIteratorStep: helper(map_iterator_step);
-        SetIteratorStep: helper(set_iterator_step);
-        StringIteratorStep: helper(string_iterator_step);
+        ArrayIteratorStep: builtin(ArrayIteratorPrototypeNext) helper(array_iterator_step);
+        MapIteratorStep: builtin(MapIteratorPrototypeNext) helper(map_iterator_step);
+        SetIteratorStep: builtin(SetIteratorPrototypeNext) helper(set_iterator_step);
+        StringIteratorStep: builtin(StringIteratorPrototypeNext) helper(string_iterator_step);
         StringIteratorFirst: helper(string_iterator_first);
         GetStringIterator: native(string_prototype::SYMBOL_ITERATOR_FUNCTION) helper(get_string_iterator);
         GetMapIterator: helper(get_map_iterator);
@@ -996,23 +993,10 @@ fn reflect_get_of_object(vm: &Vm, target: Gc<Object>, key: Value) -> u64 {
     }
     // NB: ToPropertyKey of a string or symbol makes no cell and runs no code.
     let key = key.to_property_key(vm).must();
-    // NB: A string that is an array index names an element, like the int32 of the index.
-    if key.is_number() {
-        return target
-            .try_get_indexed_property(key.as_number())
-            .unwrap_or(Value::EMPTY)
-            .0;
-    }
-    // NB: The "length" of an array is its own data property, which no shape holds.
-    if key == NAMES.length
-        && let Some(array) = target.downcast::<Array>()
-    {
-        return Value::from_f64(f64::from(array.indexed_array_like_size())).0;
-    }
-    match keyed_cache_property_value(vm, target, &key) {
-        Some((value, _)) if !value.is_accessor() => value.0,
-        _ => Value::EMPTY.0,
-    }
+    keyed_property_slot(vm, target, &key)
+        .filter(|value| !value.is_accessor())
+        .unwrap_or(Value::EMPTY)
+        .0
 }
 
 /// Error.isError(argument).
@@ -1229,7 +1213,9 @@ extern "C" fn new_proxy(vm: &Vm, _constructor: u64, target: u64, handler: u64) -
     if !target.is_object() || !handler.is_object() {
         return ValueResult::DECLINED;
     }
-    ValueResult(Value::from_object(proxy_create(vm, target, handler).must().upcast::<Object>()).0)
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    let proxy = ProxyObject::create(vm, realm, target.as_object(), handler.as_object());
+    ValueResult(Value::from_object(proxy).0)
 }
 
 /// `new Date()` and `new Date(number)` of the Date constructor `constructor`, which runs in its realm and is its own
@@ -2365,35 +2351,19 @@ extern "C" fn typed_array_values(vm: &Vm, typed_array: u64) -> ValueResult {
     ValueResult(typed_array_iterator(vm, typed_array, PropertyKind::Value))
 }
 
-/// `map_iterator.next()`, or the empty value if the `this` value is no Map iterator.
+/// The value of the next step of an Array iterator if the step cannot call any JavaScript.
 #[jit_abi]
-extern "C" fn map_iterator_next(vm: &Vm, iterator: u64) -> ValueResult {
-    let Some(iterator) = this_object::<MapIterator>(iterator) else {
-        return ValueResult::DECLINED;
-    };
-    ValueResult(create_iterator_result_of_step(vm, iterator.step(vm)).0)
-}
-
-/// `set_iterator.next()`, or the empty value if the `this` value is no Set iterator.
-#[jit_abi]
-extern "C" fn set_iterator_next(vm: &Vm, iterator: u64) -> ValueResult {
-    let Some(iterator) = this_object::<SetIterator>(iterator) else {
-        return ValueResult::DECLINED;
-    };
-    ValueResult(create_iterator_result_of_step(vm, iterator.step(vm)).0)
-}
-
-/// `string_iterator.next()`, or the empty value if the `this` value is no String iterator.
-#[jit_abi]
-extern "C" fn string_iterator_next(vm: &Vm, iterator: u64) -> ValueResult {
-    let Some(iterator) = this_object::<StringIterator>(iterator) else {
-        return ValueResult::DECLINED;
-    };
-    ValueResult(create_iterator_result_of_step(vm, iterator.step(vm)).0)
+extern "C" fn array_iterator_step(vm: &Vm, iterator: u64) -> ValueResult {
+    ValueResult(
+        this_object::<ArrayIterator>(iterator)
+            .and_then(|iterator| iterator.try_step(vm))
+            .unwrap_or(Value::EMPTY)
+            .0,
+    )
 }
 
 /// The value of the next step of a Map iterator, whose builtin next method the runtime does not call to take it (see
-/// `iterator_step_impl()`), or the empty value if the `this` value is no Map iterator, having done nothing, or if the
+/// `iterator_step_value()`), or the empty value if the `this` value is no Map iterator, having done nothing, or if the
 /// iterator has no entry left, having made it done, which next() does too: the slow path then takes the step, or
 /// finishes the iteration.
 #[jit_abi]

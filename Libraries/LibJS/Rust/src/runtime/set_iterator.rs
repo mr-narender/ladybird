@@ -4,74 +4,49 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::Cell;
-
 use libgc_api::Trace;
+use libsnapshot_rust::{Loader, Refusal, Snapshot};
 
-use crate::bytecode::executable::StaticPropertyLookupCacheSite;
-use crate::bytecode::property_access::get_own_property_without_side_effects;
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::NullableMember;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::array::Array;
 use crate::runtime::common_property_names::NAMES;
-use crate::runtime::function_object::FunctionObject;
-use crate::runtime::iterator::BuiltinIteratorNext;
-use crate::runtime::object::{
-    MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyKind, define_object_class,
-};
+use crate::runtime::map::Position;
+use crate::runtime::object::{IterationKind, MayInterfereWithIndexedPropertyAccess, PropertyKind};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints::{inherits_without_own_properties, sets_are_iterated_with_builtin_iterators};
-use crate::runtime::set::{ConstIterator, Set};
-use crate::runtime::set_prototype::SetPrototype;
-
-/// Returns true if iterating a Set with iterator_method cannot be observed: iterator_method is this realm's original
-/// Set.prototype.values, and %SetIteratorPrototype%.next is still the original data property. Walking the Set's
-/// storage with a live set::ConstIterator then produces the same values as the iterator protocol.
-pub fn set_iteration_is_unobservable(vm: &Vm, realm: Gc<Realm>, iterator_method: Gc<FunctionObject>) -> bool {
-    let set_prototype = realm
-        .intrinsics()
-        .set_prototype(vm)
-        .downcast::<SetPrototype>()
-        .expect("%Set.prototype% is a SetPrototype");
-    if iterator_method != set_prototype.values_function(vm) {
-        return false;
-    }
-
-    // NB: Inspect the intrinsic prototype's own property without invoking it. An accessor or a replacement method
-    //     is observable, so it makes the caller take the generic path.
-    let next_method = get_own_property_without_side_effects(
-        vm,
-        &realm.intrinsics().set_iterator_prototype(),
-        &NAMES.next,
-        vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::SetIterationIsUnobservableNextMethod),
-    );
-    next_method.is_function() && {
-        let next_function = next_method.as_function();
-        next_function.as_native_function().is_some() && next_function.is_set_prototype_next_builtin()
-    }
-}
+use crate::runtime::set::Set;
+use crate::snapshot::expect;
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "SetIterator", after = SetIterator::check_loaded)]
 pub struct SetIterator {
     base: Object,
-    set: Gc<Set>,
-    done: Cell<bool>,
+    #[snapshot("[[IteratedSet]]")]
+    set: NullableMember<Set>,
     #[gc(untraced)]
-    iteration_kind: PropertyKind,
-    iterator: ConstIterator,
+    #[snapshot("[[SetIterationKind]]")]
+    iteration_kind: IterationKind,
+    #[snapshot("[[SetNextIndex]]")]
+    position: Position,
 }
 
-define_object_class!(SetIterator, extends: [Object], methods: {
-    as_builtin_iterator_if_next_is_not_redefined: SetIterator::as_builtin_iterator_if_next_is_not_redefined,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_cell!(SetIterator, Object, extends: [Object]);
 
 impl SetIterator {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        expect(
+            self.iteration_kind.0 != PropertyKind::Key,
+            "a Set iterator goes through keys",
+        )
+    }
+
     /// Whether GetIterator on the set gets the values iterator of this realm
     /// and its builtin next method without calling any user code.
     fn uses_builtin_values(vm: &Vm, realm: Gc<Realm>, set: Gc<Set>) -> bool {
@@ -96,15 +71,19 @@ impl SetIterator {
             return collect(set, PropertyKind::Value, 0);
         }
         let iterator = Self::get_iterator_without_running_code(vm, realm, Value::from_object(object))?;
-        if iterator.done.get() {
-            return None;
-        }
+        iterator.try_consume_remaining(collect)
+    }
+
+    pub(super) fn try_consume_remaining<R>(
+        &self,
+        collect: impl FnOnce(Gc<Set>, PropertyKind, u64) -> Option<R>,
+    ) -> Option<R> {
         let result = collect(
-            iterator.set,
-            iterator.iteration_kind,
-            iterator.iterator.next_insertion_id(),
+            self.set.get()?,
+            self.iteration_kind.0,
+            self.position.next_insertion_id(),
         )?;
-        iterator.done.set(true);
+        self.set.set(None);
         Some(result)
     }
 
@@ -139,46 +118,22 @@ impl SetIterator {
                 Some(realm.intrinsics().set_iterator_prototype()),
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
-            set,
-            done: Cell::new(false),
-            iteration_kind,
-            iterator: set.begin(),
+            set: NullableMember::new(Some(set)),
+            iteration_kind: IterationKind(iteration_kind),
+            position: Position::default(),
         })
-    }
-
-    fn as_builtin_iterator_if_next_is_not_redefined(_: &Object, next_method: Value) -> Option<BuiltinIteratorNext> {
-        if next_method.is_function() {
-            let next_function = next_method.as_function();
-            if next_function.as_native_function().is_some() && next_function.is_set_prototype_next_builtin() {
-                return Some(|object, vm| {
-                    let iterator = object
-                        .as_gc()
-                        .downcast::<SetIterator>()
-                        .expect("the builtin step of a SetIterator steps a SetIterator");
-                    Ok(iterator.step(vm).into())
-                });
-            }
-        }
-        None
     }
 
     /// The value of the next step, or None where the iterator is done or has no value left, which makes it done. JIT
     /// code steps iterators with this too.
     #[inline(always)]
     pub fn step(&self, vm: &Vm) -> Option<Value> {
-        if self.done.get() {
+        let Some(value) = self.set.get()?.next_value(&self.position) else {
+            self.set.set(None);
             return None;
-        }
-        if self.iterator.is_end() {
-            self.done.set(true);
-            return None;
-        }
-
-        assert!(self.iteration_kind != PropertyKind::Key);
-
-        let value = self.iterator.current();
-        self.iterator.advance();
-        if self.iteration_kind == PropertyKind::Value {
+        };
+        assert!(self.iteration_kind.0 != PropertyKind::Key);
+        if self.iteration_kind.0 == PropertyKind::Value {
             return Some(value);
         }
 

@@ -7,6 +7,7 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <LibMediaCodecs/Limits.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/CookieJar.h>
 #include <LibWebView/DisplayCaptureManager.h>
 #include <LibWebView/GamepadManager.h>
@@ -44,9 +45,9 @@ WebContentTestClientPageStub* WebContentTestClient::page_stub(Web::PageId const&
     return m_client.page(page_id);
 }
 
-void WebContentTestClient::did_expire_cookies_with_time_offset(AK::Duration offset)
+void WebContentTestClient::did_expire_cookies_with_time_offset(String host, AK::Duration offset)
 {
-    m_client.session().cookie_jar->expire_cookies_with_time_offset(offset);
+    m_client.session().cookie_jar->expire_cookies_with_time_offset(host, offset);
 }
 
 Messages::WebContentTestClient::SetPermissionForTestingResponse WebContentTestClient::set_permission_for_testing(Web::PageId page_id, Web::HTML::CrossProcessId document_id, String name, String state)
@@ -239,9 +240,9 @@ void WebContentTestClient::did_request_clear_storage_for_testing(Web::PageId pag
         page->clear_storage_for_testing(storage_endpoint, environment_id);
 }
 
-void WebContentTestClient::did_store_hsts_policy_for_testing(String domain, HTTP::HSTS::ParsedHSTSPolicy policy)
+void WebContentTestClient::did_store_hsts_policy_for_testing(String domain, AK::Duration max_age, bool include_sub_domains)
 {
-    m_client.session().hsts_store->store_policy(domain, policy);
+    m_client.session().hsts_store->store_policy(domain, { max_age, include_sub_domains });
 }
 
 Messages::WebContentTestClient::DidRequestEchoServerHostnameResponse WebContentTestClient::did_request_echo_server_hostname(Web::PageId page_id)
@@ -326,6 +327,18 @@ void WebContentTestClient::retire_picture_in_picture_window_for_testing(Web::Pag
 {
     if (auto* page = m_client.page(page_id))
         page->retire_picture_in_picture_window_for_testing();
+}
+
+void WebContentTestClient::set_blocks_pop_ups_for_testing(Web::PageId page_id, bool blocks)
+{
+    auto* page = m_client.page(page_id);
+    if (!page)
+        return;
+    auto options = Application::the().page_options();
+    options.blocks_pop_ups = blocks;
+    page->traversable().for_each_hosting_page([&](WebContentPage& hosting_page) {
+        hosting_page.async_set_page_options(options);
+    });
 }
 
 Messages::WebContentTestClient::DidRequestTabAudibilityTransitionsForTestingResponse WebContentTestClient::did_request_tab_audibility_transitions_for_testing(Web::PageId page_id)

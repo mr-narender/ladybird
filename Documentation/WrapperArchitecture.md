@@ -226,6 +226,11 @@ compiler check this with the types of
   implementation that takes no script values takes it as
   `&BrandedCallContext<'_>`. So do the methods of the traits of the bindings,
   such as `ToJs` and `Maplike`.
+  If a realm is current while the steps of a context run, it is of the world of
+  the context, as the engine creates most of what it throws in the current
+  realm: `with_call_context()` enters the realm of the context if the current
+  realm is of another world. The `call()`, `get_method()` and iterator
+  operations of a context run script with branded values.
 - `Value<'w>` is a script value of the world of that call, and `Promise<'w>` a
   Promise object of it. Both are `Copy` and as large as the raw value they wrap.
   They cannot outlive the call or pass to another call, as no other code can name
@@ -238,6 +243,9 @@ compiler check this with the types of
   promise of the call's realm that mirrors the stored promise. An object that
   cannot be cloned loads as null in another world, as a function stored as
   `CustomEvent.detail` does: an object may not stay an object.
+- `StoredIterator` keeps an Iterator Record in an object. It has no `load()`, as
+  nothing converts an iterator for another world: using it in a call of another
+  world fails an assertion at run time.
 
 The generated bindings declare the members of an interface that take or return
 `any`, `object` or a promise type with these types: the getter of a stored value
@@ -352,21 +360,16 @@ In each case, keep the value as a `StoredValue` or a `StoredPromise`, and
 
 ## Window and Location cross-origin descriptors
 
-A Location keeps one cross-origin property descriptor map for all of its
-wrappers, as the host data slot of each wrapper holds the Location itself. A
-Window wrapper keeps a map of its own in a companion cell in its host data slot.
-Both are created on the first cross-origin property access and reached through
-`cross_origin_property_descriptor_map()` in the Rust bindings. Cached descriptor
-values and accessors are traced through the holder of the map, but they are not
-roots, so a wrapper/realm cycle can still be collected when nothing outside the
-cycle reaches it. This removes the need for world serials or detach-time pruning
-of the maps.
+The functions of a cached cross-origin property descriptor are of the realm that
+was current when script first read the property. So that realm keeps them, in a
+weak map keyed by the Location, the Window, or the navigable of a Window hosted
+by another process, see `cross_origin_property_descriptor_map()` in the Rust
+bindings. The object does not keep the realm alive, and the realm does not keep
+the object alive.
 
-The key of a cached descriptor holds the current realm where the specification
-has the current settings object, which the realms of all worlds share. A
-descriptor cached for one world cannot alias another world's descriptor because
-the worlds have different realms. The map holds the realm weakly, and its
-functions live only while something else keeps the realm alive.
+The specification has the current settings object in the key, which the realms of
+all worlds share. A descriptor cached for one world cannot alias another world's
+descriptor because the worlds have different realms.
 
 ## Accepted risks
 
@@ -390,11 +393,6 @@ functions live only while something else keeps the realm alive.
 - The clones of stored values and the mirrors of stored promises that script of
   another world reads are per realm, not per world. A getter reads them in the
   realm of its receiver, which is the same for one object in one world.
-- Cross-origin descriptor cache keys use raw environment-settings-object
-  addresses. This is accepted because the key is only used inside a descriptor
-  map owned by one live wrapper, and entries are not reused after the wrapper
-  dies. The raw addresses are identity tokens for same-lifetime cache lookup,
-  not owning references.
 
 ## Future implementation representation
 

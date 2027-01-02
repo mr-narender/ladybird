@@ -406,6 +406,18 @@ impl From<String> for Utf8String {
     }
 }
 
+impl From<&ak::Utf16String> for Utf8String {
+    fn from(string: &ak::Utf16String) -> Self {
+        Self(ak::Utf16View::from(string.as_units()).to_wtf8())
+    }
+}
+
+impl From<Utf8String> for ak::Utf16String {
+    fn from(string: Utf8String) -> Self {
+        Self::from_wtf8(&string.0).expect("a Utf8String has valid bytes")
+    }
+}
+
 impl Encode for Utf8String {
     fn encode(&self, encoder: &mut Encoder) -> Result<(), EncodeError> {
         self.as_bytes().encode(encoder)
@@ -454,6 +466,18 @@ pub struct Utf16String(pub Vec<u16>);
 impl From<&str> for Utf16String {
     fn from(string: &str) -> Self {
         Self(ak::utf16_from_utf8(string))
+    }
+}
+
+impl From<&ak::Utf16String> for Utf16String {
+    fn from(string: &ak::Utf16String) -> Self {
+        Self(ak::Utf16View::from(string.as_units()).to_utf16())
+    }
+}
+
+impl From<Utf16String> for ak::Utf16String {
+    fn from(string: Utf16String) -> Self {
+        Self::from_utf16(&string.0)
     }
 }
 
@@ -686,6 +710,15 @@ impl<T: Decode> Decode for Box<[T]> {
 /// `IPC::File`: a file descriptor, which goes as an attachment.
 #[derive(Debug)]
 pub struct File(pub OwnedDescriptor);
+
+impl File {
+    /// The rest of the file, from where it was read up to.
+    pub fn read_to_end(self) -> std::io::Result<Vec<u8>> {
+        let mut contents = Vec::new();
+        std::io::Read::read_to_end(&mut std::fs::File::from(self.0), &mut contents)?;
+        Ok(contents)
+    }
+}
 
 impl Encode for File {
     fn encode(&self, encoder: &mut Encoder) -> Result<(), EncodeError> {

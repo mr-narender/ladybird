@@ -71,7 +71,7 @@ public:
 
     // A context of nothing stands for a first-party context, as for the UI process's own requests. A third-party context
     // only uses the cookies set in a third-party context under the same top-level site. See HTTP::Cookie::PartitionContext.
-    String get_cookie(URL::URL const& url, HTTP::Cookie::Source source, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext);
+    String get_cookie(URL::URL const& url, HTTP::Cookie::Source source, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext, Optional<UnixDateTime>* earliest_expiry = nullptr);
     void set_cookie(URL::URL const& url, HTTP::Cookie::ParsedCookie const& parsed_cookie, HTTP::Cookie::Source source, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext);
     // Returns the cookie that the jar took, if it did not ignore it. One that expired already only removed the cookie it
     // replaced.
@@ -79,12 +79,11 @@ public:
     void update_cookie(HTTP::Cookie::Cookie);
     ErrorOr<void> set_cookie_from_devtools(URL::URL const&, Optional<CookieStorageKey> old_key, HTTP::Cookie::Cookie);
     bool delete_cookie(CookieStorageKey const&);
-    void dump_cookies();
     Vector<HTTP::Cookie::Cookie> get_all_cookies();
     Vector<HTTP::Cookie::Cookie> get_all_cookies_webdriver(URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& = {});
     Vector<HTTP::Cookie::Cookie> get_all_cookies_cookiestore(URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext);
     Optional<HTTP::Cookie::Cookie> get_named_cookie(URL::URL const& url, StringView name);
-    void expire_cookies_with_time_offset(AK::Duration);
+    void expire_cookies_with_time_offset(StringView host, AK::Duration);
     void delete_all_cookies(URL::URL const&);
     ErrorOr<void> remove_cookies_created_since(UnixDateTime since, Optional<HashTable<String>> const& domains);
     ErrorOr<void> expire_cookies_accessed_since(UnixDateTime since);
@@ -110,6 +109,11 @@ private:
         LastAccess,
     };
 
+    struct TimeOffsetForHost {
+        StringView host;
+        AK::Duration offset;
+    };
+
     struct WEBVIEW_API PersistedStorage;
 
     class WEBVIEW_API TransientStorage {
@@ -122,7 +126,7 @@ private:
 
         size_t size() const { return m_cookies.size(); }
 
-        UnixDateTime purge_expired_cookies(Optional<AK::Duration> offset = {});
+        UnixDateTime purge_expired_cookies(Optional<TimeOffsetForHost> = {});
         ErrorOr<void> remove_cookies_since(CookieTime, UnixDateTime since, Optional<HashTable<String>> const& domains, PersistedStorage*);
 
         Requests::CacheSizes estimate_storage_size_accessed_since(UnixDateTime since) const;
@@ -150,7 +154,7 @@ private:
 
     private:
         using CookieEntry = decltype(declval<Cookies>().take_all_matching(nullptr))::ValueType;
-        void send_cookie_changed_notifications(ReadonlySpan<CookieEntry>, bool inform_web_view_about_changed_domains = true);
+        void send_cookie_changed_notifications(ReadonlySpan<CookieEntry>);
 
         Cookies m_cookies;
         Cookies m_dirty_cookies;

@@ -5,65 +5,58 @@
  */
 
 use libgc_api::Trace;
+use libsnapshot_rust::{Loader, Refusal, Snapshot};
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::interpreter::execution_context::OwnedExecutionContext;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
-use crate::layout::execution_context::ScriptOrModule;
+use crate::layout::execution_context::{ExecutionContext, ScriptOrModule};
 use crate::layout::member::Member;
 use crate::layout::value::Value;
-use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, CompletionType, ThrowCompletionOr};
-use crate::runtime::promise::{Promise, PromiseState, promise_resolve};
-use crate::runtime::promise_jobs::{PromiseJob, run_as_job_callback};
-use crate::runtime::promise_reaction::{PromiseReactionHandlers, ThenFunctions};
+use crate::runtime::promise::{FastPathCaller, Promise, PromiseResolution};
+use crate::runtime::promise_jobs::run_as_job_callback;
+use crate::runtime::promise_reaction::PromiseReactionHandlers;
 use crate::runtime::realm::Realm;
-use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
+use crate::snapshot::frames::check_paused_function;
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "AsyncFunction", after = AsyncFunctionDriverWrapper::finish_loading)]
 pub struct AsyncFunctionDriverWrapper {
     header: CellHeader,
+    #[snapshot("[[Promise]] of the promiseCapability")]
     top_level_promise: Gc<Promise>,
     #[gc(owned = "the driver owns its context until the function completes or the driver dies")]
+    #[snapshot("asyncContext")]
     context: GcRefCell<Option<OwnedExecutionContext>>,
     /// The script or module that the awaits of a function without one of its own capture from its caller.
+    #[snapshot("[[ScriptOrModule]] of the caller")]
     script_or_module_of_caller: ScriptOrModule,
 }
 
 define_cell!(AsyncFunctionDriverWrapper, Other);
 
-/// Whether awaiting `promise` can skip PromiseResolve and the reaction, since it is an already-settled intrinsic Promise
-/// whose constructor is the intrinsic %Promise%.
-fn is_settled_intrinsic_promise(vm: &Vm, realm: Gc<Realm>, promise: &Promise) -> bool {
-    if promise.state() == PromiseState::Pending {
-        return false;
-    }
-    let promise_constructor = Value::from_object(realm.intrinsics().promise_constructor(vm));
-    if let Some(constructor) = special_property_cache::known(promise, SpecialPropertyKey::Constructor) {
-        return constructor == promise_constructor;
-    }
-
-    // NB: The cache gives up for good once an object that is not a promise has the shape of one.
-    let promise_prototype = realm.intrinsics().promise_prototype(vm);
-    let is_settled_intrinsic_promise = promise.shape().property_count() == 0
-        && promise.shape().prototype() == Some(promise_prototype)
-        && promise_prototype.get_without_side_effects(vm, &NAMES.constructor) == promise_constructor;
-    if is_settled_intrinsic_promise {
-        special_property_cache::learn(
-            vm,
-            promise,
-            SpecialPropertyKey::Constructor,
-            &NAMES.constructor,
-            promise_constructor,
-        );
-    }
-    is_settled_intrinsic_promise
-}
-
 impl AsyncFunctionDriverWrapper {
+    /// Calls `with` with the context of the function, if it did not complete yet.
+    pub(crate) fn with_paused_function(&self, with: impl FnOnce(&ExecutionContext)) {
+        if let Some(context) = &*self.context.borrow() {
+            with(context);
+        }
+    }
+
+    fn finish_loading(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let context = self.context.borrow();
+        check_paused_function(context.as_deref(), false, loader)?;
+        if let Some(context) = &*context {
+            context.is_resumed_async_function.set(true);
+            self.top_level_promise.check_loaded_is_unresolved()?;
+        }
+        Ok(())
+    }
+
     // 15.8.4 Runtime Semantics: EvaluateAsyncFunctionBody, https://tc39.es/ecma262/#sec-runtime-semantics-evaluateasyncfunctionbody
     // 27.7.5.1 AsyncFunctionStart ( promiseCapability, asyncFuncBody ), https://tc39.es/ecma262/#sec-async-functions-abstract-operations-async-function-start
     /// Starts an async function whose bytecode just ran in its call's execution context until it first awaited,
@@ -92,11 +85,15 @@ impl AsyncFunctionDriverWrapper {
             ScriptOrModule::Empty => vm.get_active_script_or_module(),
             _ => ScriptOrModule::Empty,
         };
-        vm.heap().allocate(|_| Self {
-            header: CellHeader::for_class(Self::CLASS),
-            top_level_promise,
-            context: GcRefCell::new(Some(vm.running_execution_context_ref().copy_for_suspension())),
-            script_or_module_of_caller,
+        vm.heap().allocate(|_| {
+            let context = vm.running_execution_context_ref().copy_for_suspension();
+            context.is_resumed_async_function.set(true);
+            Self {
+                header: CellHeader::for_class(Self::CLASS),
+                top_level_promise,
+                context: GcRefCell::new(Some(context)),
+                script_or_module_of_caller,
+            }
         })
     }
 
@@ -125,67 +122,39 @@ impl AsyncFunctionDriverWrapper {
 
             // 1. Let asyncContext be the running execution context.
             let realm = vm.current_realm().expect("an async function runs in a realm");
-            let on_suspend = || driver.unwrap_or_else(|| Self::create(vm, top_level_promise));
 
-            // OPTIMIZATION: Primitives and settled intrinsic promises need no wrapping or promise reactions.
-            let settled = if !value.is_object() {
-                None
-            } else if let Some(promise) = value.as_object().downcast::<Promise>()
-                && is_settled_intrinsic_promise(vm, realm, &promise)
-            {
-                Some(promise)
-            } else {
-                // 2. Let promise be ? PromiseResolve(%Promise%, arg).
-                let promise = match promise_resolve(vm, realm.intrinsics().promise_constructor(vm).upcast(), value) {
-                    Ok(promise) => promise
-                        .downcast::<Promise>()
-                        .expect("PromiseResolve of %Promise% returns a Promise"),
-                    Err(throw) => {
-                        // NB: A throwing constructor getter resumes the same context synchronously, even on the first await.
-                        result = vm.resume_suspended_bytecode(throw.into());
-                        continue;
-                    }
-                };
-                // 3. Let fulfilledClosure be a new Abstract Closure with parameters (value) that captures asyncContext and
-                //    performs the following steps when called:
-                // 4. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
-                // 5. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures asyncContext and
-                //    performs the following steps when called:
-                // 6. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
-                // 7. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
-                let handlers = PromiseReactionHandlers::AsyncFunctionAwait(Member::new(on_suspend()));
-                promise.perform_then_with(vm, ThenFunctions::OfAwait(handlers), None);
-
-                // NB: The caller pops the context. The job of the reaction resumes it in resume().
-                // 8. Return ? RunCallerContext(empty).
-                return;
+            // 2. Let promise be ? PromiseResolve(%Promise%, arg).
+            let promise = match PromiseResolution::for_await(vm, realm, value) {
+                Ok(promise) => promise,
+                Err(throw) => {
+                    // NB: A throwing constructor getter resumes the same context synchronously, even on the first await.
+                    result = vm.resume_suspended_bytecode(throw.into());
+                    continue;
+                }
             };
 
-            // OPTIMIZATION: Once resumed from a job, if the queue is empty no other job can observe the difference
-            //               in execution order from resuming synchronously. The initial call must always suspend.
-            let value = settled.map_or(value, |promise| promise.result());
-            let fulfilled = settled.is_none_or(|promise| promise.state() == PromiseState::Fulfilled);
-            let resume_now = driver.is_some() && vm.host_promise_job_queue_is_empty()(vm);
-            if !resume_now {
-                Self::schedule_resume(on_suspend(), vm, value, fulfilled);
+            // OPTIMIZATION: The initial call must always suspend.
+            if driver.is_some()
+                && let Some((value, fulfilled)) = promise.try_resume(vm, FastPathCaller::Builtin)
+            {
+                result = Self::resume_bytecode(vm, value, fulfilled);
+                continue;
             }
-            if let Some(promise) = settled {
-                promise.mark_handled(vm);
-            }
-            if !resume_now {
-                return;
-            }
-            result = Self::resume_bytecode(vm, value, fulfilled);
-        }
-    }
 
-    fn schedule_resume(this: Gc<Self>, vm: &Vm, value: Value, fulfilled: bool) {
-        let job = PromiseJob::ResumeAsyncFunction {
-            driver: this,
-            value,
-            fulfilled,
-        };
-        vm.host_enqueue_promise_job()(vm, job, vm.current_realm());
+            // 3. Let fulfilledClosure be a new Abstract Closure with parameters (value) that captures asyncContext and
+            //    performs the following steps when called:
+            // 4. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
+            // 5. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures asyncContext and
+            //    performs the following steps when called:
+            // 6. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
+            // 7. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
+            let driver = driver.unwrap_or_else(|| Self::create(vm, top_level_promise));
+            promise.perform_then_with(vm, PromiseReactionHandlers::AsyncFunctionAwait(Member::new(driver)));
+
+            // NB: The caller pops the context. The job of the reaction resumes it in resume().
+            // 8. Return ? RunCallerContext(empty).
+            return;
+        }
     }
 
     pub fn realm(&self) -> Option<Gc<Realm>> {

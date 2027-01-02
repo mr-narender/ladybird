@@ -11,16 +11,10 @@
 #include <LibGC/Cell.h>
 #include <LibGC/Function.h>
 #include <LibURL/Forward.h>
-#include <LibWeb/DOM/DocumentFragment.h>
-#include <LibWeb/DOM/FragmentSerializationMode.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/DocumentReadyState.h>
-#include <LibWeb/HTML/Parser/ParserScriptingMode.h>
 #include <LibWebCommon/MimeSniff/MimeType.h>
-
-enum class RustFfiHtmlNamespace;
-struct RustFfiHtmlUtf16View;
 
 namespace Web::HTML {
 
@@ -32,7 +26,6 @@ public:
     static GC::Ref<HTMLParser> create_with_uncertain_encoding(DOM::Document&, ReadonlyBytes input);
 
     void run();
-    void run_and_record_source();
 
     struct ParserlessCompletionToken {
         u64 parser_generation;
@@ -40,25 +33,6 @@ public:
     static ParserlessCompletionToken parserless_completion_token(DOM::Document const&);
     static void the_end(GC::Ref<DOM::Document>, ParserlessCompletionToken);
     static void the_end(GC::Ref<DOM::Document>, GC::Ptr<HTMLParser>);
-
-    enum class AllowDeclarativeShadowRoots {
-        No,
-        Yes,
-    };
-
-    static WebIDL::ExceptionOr<GC::Ref<DOM::DocumentFragment>> parse_html_fragment(Variant<GC::Ref<DOM::Element>, GC::Ref<DOM::DocumentFragment>> target, Utf16View markup,
-        AllowDeclarativeShadowRoots = AllowDeclarativeShadowRoots::No, ParserScriptingMode = ParserScriptingMode::Inert, FragmentFastPath = FragmentFastPath::Allow);
-
-    enum class UpdateReadiness {
-        No,
-        Yes,
-    };
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#abort-a-parser
-    void abort(UpdateReadiness = UpdateReadiness::No);
-
-    bool aborted() const;
-    bool stopped() const;
 };
 
 }

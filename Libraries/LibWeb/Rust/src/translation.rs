@@ -12,7 +12,9 @@
 //! element its source text came from, even when the translation puts the words in another order.
 
 use crate::dom::entry_node::EntryNode;
+use crate::dom::page_snapshot::is_none;
 use core::cell::{Cell, RefCell};
+use libipc_rust::wire::{Decode, Encode};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -21,10 +23,11 @@ use ak::character_types::is_ascii_space;
 use libgc_api::Trace;
 
 use crate::css::css_enums::keyword;
-use crate::css::css_pixels::{CssPixelRect, CssPixels, FfiCssPixelRect};
+use crate::css::css_pixels::{CssPixelRect, CssPixels};
 use crate::css::property_metadata::property_id;
 use crate::dom::attributes::set_an_attribute_value;
-use crate::dom::bindings::{OnMainThread, main_thread_and_node};
+use crate::dom::bindings::main_thread_and_node;
+use crate::dom::bindings::{OnMainThread, may_run_script_and_node};
 use crate::dom::character_data::replace_data;
 use crate::dom::clone::{Cloning, clone_a_node};
 use crate::dom::cssom_view::{bounding_client_rect_of, document_element};
@@ -53,17 +56,15 @@ use crate::editing::algorithms::{has_class, local_name, resolved_display, resolv
 use crate::html::body::body_element;
 use crate::html::html_element::{TranslationMode, translation_mode};
 use crate::html::input_state::type_state;
+use crate::html::navigable::LocalNavigableRef;
+use crate::html::navigable_container::node_navigable;
 use crate::html::option;
 use crate::html::presentational_hints::{attribute, has_attribute};
 use crate::html::title::title_element;
 use crate::layout::code_point_category_facts;
 use crate::page;
 use crate::stage::MainThread;
-
-unsafe extern "C" {
-    /// The viewport of the navigable of `document`, if it has one.
-    fn web_page_translation_viewport_rect(document: &NodeCell, rect: &mut FfiCssPixelRect) -> bool;
-}
+use crate::stage::MayRunScript;
 
 /// Attributes whose text is translated.
 const TRANSLATED_ATTRIBUTES: [BorrowedString<'static>; 9] = [
@@ -187,7 +188,7 @@ enum UnitKind {
 }
 
 /// A stretch of a unit's text that comes from one place in the document.
-#[derive(Clone)]
+#[derive(Clone, Encode, Decode)]
 pub struct Run {
     pub text: ak::Utf16String,
     pub token: u32,
@@ -333,6 +334,12 @@ pub(crate) struct DocumentTranslator {
 #[derive(Default)]
 pub(crate) struct DocumentTranslatorField(Cell<Option<Rc<DocumentTranslator>>>);
 
+impl libsnapshot_rust::field::AtRest for DocumentTranslatorField {
+    fn is_at_rest(&self) -> bool {
+        is_none(&self.0)
+    }
+}
+
 // SAFETY: Visits the nodes of the units in place, which only this module writes, never while the collector runs.
 unsafe impl Trace for DocumentTranslatorField {
     fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
@@ -402,7 +409,7 @@ fn has_translatable_text(text: Utf16StringUnits<'_>) -> bool {
 }
 
 /// Collapsible white space reads as one space, so it's sent as one.
-fn text_to_send(main_thread: &mut MainThread<'_>, text: NodeRef) -> ak::Utf16String {
+fn text_to_send(main_thread: &mut MayRunScript<'_>, text: NodeRef) -> ak::Utf16String {
     let data = text_data(main_thread, text);
     let white_space_collapse = resolved_keyword(main_thread, text, property_id::WHITE_SPACE_COLLAPSE);
     if white_space_collapse.is_some_and(|keyword| keyword != keyword::COLLAPSE) {
@@ -439,7 +446,7 @@ fn is_stateful_content(element: NodeRef) -> bool {
     is_html_element_named(element, &STATEFUL_TAGS)
 }
 
-fn is_hidden(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+fn is_hidden(main_thread: &mut MayRunScript<'_>, element: NodeRef) -> bool {
     let display = resolved_display(main_thread, element);
     !display.has_value || display.is_none
 }
@@ -505,7 +512,7 @@ impl DocumentTranslator {
         steps(self.units.borrow_mut().get_mut(&id).expect("the unit exists"))
     }
 
-    fn is_inline(&self, main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    fn is_inline(&self, main_thread: &mut MayRunScript<'_>, element: NodeRef) -> bool {
         let display = resolved_display(main_thread, element);
         if !display.has_value || display.is_none {
             return !is_html_element_named(element, &BLOCK_BY_DEFAULT_TAGS);
@@ -513,7 +520,7 @@ impl DocumentTranslator {
         (display.is_inline_outside && display.is_flow_inside) || display.is_contents
     }
 
-    fn contains_paragraph_boundary(&self, main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    fn contains_paragraph_boundary(&self, main_thread: &mut MayRunScript<'_>, element: NodeRef) -> bool {
         let mut contains_boundary = false;
         for_each_in_subtree(element, |descendant| {
             if !descendant.is_element() {
@@ -608,7 +615,7 @@ impl DocumentTranslator {
         unique_id_if_named(main_thread, element).is_some_and(|id| self.written_text.borrow().get(&id) == Some(text))
     }
 
-    fn role_of(&self, main_thread: &mut MainThread<'_>, node: NodeRef) -> NodeRole {
+    fn role_of(&self, main_thread: &mut MayRunScript<'_>, node: NodeRef) -> NodeRole {
         if is_text(node) {
             return NodeRole::Text;
         }
@@ -661,7 +668,7 @@ impl DocumentTranslator {
         if has_text { NodeRole::Inline } else { NodeRole::Anchored }
     }
 
-    fn start(&self, main_thread: &mut MainThread<'_>, document: NodeRef, source: &str, target: &str) -> bool {
+    fn start(&self, main_thread: &mut MayRunScript<'_>, document: NodeRef, source: &str, target: &str) -> bool {
         if self.is_started() {
             return false;
         }
@@ -690,7 +697,7 @@ impl DocumentTranslator {
         true
     }
 
-    fn scan_container(&self, main_thread: &mut MainThread<'_>, container: NodeRef) {
+    fn scan_container(&self, main_thread: &mut MayRunScript<'_>, container: NodeRef) {
         if container.is_element() {
             self.scan_attributes(main_thread, container);
             if let Some(shadow_root) = container.shadow_root()
@@ -816,7 +823,7 @@ impl DocumentTranslator {
         })
     }
 
-    fn next_candidate(&self, main_thread: &mut MainThread<'_>, document: NodeRef) -> Option<(u64, u64)> {
+    fn next_candidate(&self, main_thread: &mut MayRunScript<'_>, document: NodeRef) -> Option<(u64, u64)> {
         // Units whose text has left the document are dropped.
         self.units
             .borrow_mut()
@@ -851,7 +858,7 @@ impl DocumentTranslator {
         best
     }
 
-    fn priority_of(&self, main_thread: &mut MainThread<'_>, document: NodeRef, id: u64) -> u64 {
+    fn priority_of(&self, main_thread: &mut MayRunScript<'_>, document: NodeRef, id: u64) -> u64 {
         let priority = |class: u64, distance: u64| (class << 32) | distance.min(0xffff_ffff);
         let (kind, element) = self.with_unit(id, |unit| {
             let element = if unit.is_paragraph() {
@@ -909,7 +916,7 @@ impl DocumentTranslator {
         })
     }
 
-    fn did_translate(&self, main_thread: &mut MainThread<'_>, document: NodeRef, id: u64, runs: Option<Vec<Run>>) {
+    fn did_translate(&self, main_thread: &mut MayRunScript<'_>, document: NodeRef, id: u64, runs: Option<Vec<Run>>) {
         // NB: The unit's nodes are rooted until it's applied, since applying it detaches the nodes it holds before
         //     putting them back, and a collection in between would otherwise free them.
         let Some(unit) = self.units.borrow_mut().remove(&id) else {
@@ -928,7 +935,7 @@ impl DocumentTranslator {
 
     fn apply(
         &self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         document: NodeRef,
         unit: &Unit,
         runs: &[Run],
@@ -1060,7 +1067,7 @@ impl DocumentTranslator {
     /// translated, e.g. images, are put back among the translated text next to the text they were next to.
     fn apply_paragraph(
         &self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         document: NodeRef,
         unit: &Unit,
         container: NodeRef,
@@ -1123,13 +1130,13 @@ impl DocumentTranslator {
         let mut first_placed: HashMap<u32, usize> = HashMap::new();
         let mut last_placed: HashMap<u32, usize> = HashMap::new();
 
-        let insert_node =
-            |main_thread: &mut MainThread<'_>, rooted: &RootedNodes<'_>, open: &[(usize, usize)], node| {
-                match open.last() {
-                    None => insert(main_thread, node, &[node], container, range_end, false),
-                    Some(&(_, output)) => insert(main_thread, node, &[node], rooted.get(output), None, false),
-                };
-            };
+        let insert_node = |main_thread: &mut MayRunScript<'_>,
+                           rooted: &RootedNodes<'_>,
+                           open: &[(usize, usize)],
+                           node| match open.last() {
+            None => insert(main_thread, node, &[node], container, range_end, false),
+            Some(&(_, output)) => insert(main_thread, node, &[node], rooted.get(output), None, false),
+        };
 
         for run in runs {
             let piece = piece_index(run.token);
@@ -1154,7 +1161,7 @@ impl DocumentTranslator {
                     is_opened[index] = true;
                     original
                 } else {
-                    let mut exception = HookException::new();
+                    let mut exception = HookException::None;
                     let mut cloning = Cloning::new(&mut exception, original.document());
                     let copy = with_rooted_nodes(main_thread, |main_thread, copies| {
                         clone_a_node(main_thread, &mut cloning, original, false, None, false, copies)
@@ -1266,7 +1273,7 @@ impl DocumentTranslator {
     #[allow(clippy::too_many_arguments)]
     fn place(
         &self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         rooted: &mut RootedNodes<'_>,
         node_to_place: &AnchoredNode,
         node: NodeRef,
@@ -1306,15 +1313,16 @@ impl DocumentTranslator {
             insert(main_thread, node, &[node], parent, Some(child), false);
             return;
         }
-        match owner {
-            Some(owner) => insert(main_thread, node, &[node], owner, None, false),
-            None => insert(main_thread, node, &[node], container, range_end, false),
+        let (parent, child) = match owner {
+            Some(owner) => (owner, None),
+            None => (container, range_end),
         };
+        insert(main_thread, node, &[node], parent, child, false);
     }
 
     fn restore_spaces(
         &self,
-        main_thread: &mut MainThread<'_>,
+        main_thread: &mut MayRunScript<'_>,
         document: NodeRef,
         placed: &AnchoredNode,
         node: NodeRef,
@@ -1323,7 +1331,7 @@ impl DocumentTranslator {
             return;
         };
         let space = [u16::from(b' ')];
-        let set_data = |main_thread: &mut MainThread<'_>, text: NodeRef, data: ak::Utf16String| {
+        let set_data = |main_thread: &mut MayRunScript<'_>, text: NodeRef, data: ak::Utf16String| {
             let length = text.read(main_thread).data().units().len();
             let string = BorrowedString::of(&data);
             replace_data(main_thread, text, 0, length, data.as_units(), Some(string));
@@ -1437,7 +1445,7 @@ impl DocumentTranslator {
         }
     }
 
-    fn rescan(&self, main_thread: &mut MainThread<'_>, document: NodeRef) {
+    fn rescan(&self, main_thread: &mut MayRunScript<'_>, document: NodeRef) {
         self.rescan_scheduled.set(false);
         let dirty_nodes = core::mem::take(&mut *self.dirty_nodes.borrow_mut());
 
@@ -1525,9 +1533,7 @@ fn is_same_language(a: Utf16StringUnits<'_>, b: Utf16StringUnits<'_>) -> bool {
 }
 
 fn navigable_viewport_rect(document: NodeRef) -> Option<CssPixelRect> {
-    let mut rect = FfiCssPixelRect::default();
-    // SAFETY: The document is live.
-    unsafe { web_page_translation_viewport_rect(document.cell(), &mut rect) }.then(|| rect.into())
+    node_navigable(document).map(LocalNavigableRef::viewport_rect)
 }
 
 /// Builds the paragraphs of one container. Each paragraph spans a run of the container's children that flow inline.
@@ -1561,7 +1567,7 @@ impl<'a> ParagraphBuilder<'a> {
     }
 
     /// Adds a child of the container that flows inline: text, an inline element, or a node anchored among them.
-    fn add_child(&mut self, main_thread: &mut MainThread<'_>, child: NodeRef, role: NodeRole) {
+    fn add_child(&mut self, main_thread: &mut MayRunScript<'_>, child: NodeRef, role: NodeRole) {
         if role == NodeRole::Anchored {
             // A node before the paragraph's first text isn't part of the paragraph.
             if self.unit_id.is_none() {
@@ -1626,7 +1632,7 @@ impl<'a> ParagraphBuilder<'a> {
         (index, member(owner))
     }
 
-    fn add_node(&mut self, main_thread: &mut MainThread<'_>, node: NodeRef, role: NodeRole) {
+    fn add_node(&mut self, main_thread: &mut MayRunScript<'_>, node: NodeRef, role: NodeRole) {
         self.with_unit(|unit| unit.nodes.push(member(Some(node))));
 
         if is_text(node) {
@@ -1754,7 +1760,7 @@ pub(crate) fn did_mutate(main_thread: &mut MainThread<'_>, target: NodeRef, fact
 /// Starts translating the document from the language `source` to `target`. Returns whether it started, rather than having
 /// been started already.
 pub fn start(cx: impl OnMainThread, document: &NodeCell, source: &str, target: &str) -> bool {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     let field = &ensure_rare_extras(&mut main_thread, document)
         .ensure_rarer()
         .document_translator
@@ -1782,7 +1788,7 @@ pub extern "C" fn rust_translation_has_translator(document: EntryNode<'_>) -> bo
 /// The unit of the started translator of the document that should be translated next, if any is waiting, and how urgent
 /// it is; lower is more urgent.
 pub fn next_candidate(cx: impl OnMainThread, document: &NodeCell) -> Option<(u64, u64)> {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     translator(document)
         .filter(|translator| translator.is_started())?
         .next_candidate(&mut main_thread, document)
@@ -1798,7 +1804,7 @@ pub fn take_unit(cx: impl OnMainThread, document: &NodeCell, unit_id: u64) -> Ve
 
 /// Puts the translation of the unit back into the document; `runs` is none if the translator couldn't translate it.
 pub fn did_translate(cx: impl OnMainThread, document: &NodeCell, unit_id: u64, runs: Option<Vec<Run>>) {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     if let Some(translator) = translator(document) {
         translator.did_translate(&mut main_thread, document, unit_id, runs);
     }
@@ -1813,7 +1819,7 @@ pub fn is_settled(cx: impl OnMainThread, document: &NodeCell) -> bool {
 /// Scans the containers of the nodes the page changed in the document again, if it still has a translator, which it
 /// returns whether it has.
 pub fn rescan(cx: impl OnMainThread, document: &NodeCell) -> bool {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    let (mut main_thread, document) = may_run_script_and_node(cx, document);
     let Some(translator) = translator(document) else {
         return false;
     };

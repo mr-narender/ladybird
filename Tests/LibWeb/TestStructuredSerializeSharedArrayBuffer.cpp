@@ -5,7 +5,9 @@
  */
 
 #include <AK/ByteBuffer.h>
+#include <AK/ByteReader.h>
 #include <AK/MemoryStream.h>
+#include <AK/NumericLimits.h>
 #include <AK/Queue.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
@@ -196,24 +198,51 @@ TEST_CASE(storage_serialization_rejects_shared_array_buffers)
     EXPECT(result.is_error());
 }
 
-TEST_CASE(record_whose_lengths_are_not_those_of_its_buffer_is_rejected)
+TEST_CASE(clone_has_the_lengths_of_the_buffer_that_it_shares)
 {
-    auto record_with_buffer_of = [](TestValue const& value, TestValue const& other) {
-        auto record = serialize_same_agent(value);
-        record.same_agent_side_table = serialize_same_agent(other).same_agent_side_table;
-        return record;
+    auto fixed_buffer = [](StringView contents) { return make_shared_array_buffer(source_settings(), contents); };
+    auto growable_buffer = [](StringView contents, u32 max_byte_length) { return make_shared_array_buffer(source_settings(), contents, max_byte_length); };
+    auto expect_lengths_of_shared_buffer = [](TestValue const& serialized, TestValue const& shared) {
+        auto record = serialize_same_agent(serialized);
+        record.same_agent_side_table = serialize_same_agent(shared).same_agent_side_table;
+        auto clone = deserialize(record, target_settings());
+        for (auto property : { "byteLength"sv, "maxByteLength"sv })
+            EXPECT_EQ(number_property(clone, property), number_property(shared, property));
+        EXPECT_EQ(clone.boolean("v => v.growable"sv), shared.boolean("v => v.growable"sv));
+        if (number_property(shared, "byteLength"sv) == 0)
+            return;
+        write_to(shared, 0, 'S');
+        EXPECT_EQ(contents_of(clone).code_unit_at(0), static_cast<u16>('S'));
     };
-    auto short_buffer = make_shared_array_buffer(source_settings(), "short"sv);
-    auto long_buffer = make_shared_array_buffer(source_settings(), "a longer buffer"sv);
-    auto growable_buffer = make_shared_array_buffer(source_settings(), "short"sv, 64);
-    auto growable_buffer_of_other_maximum = make_shared_array_buffer(source_settings(), "short"sv, 128);
 
-    EXPECT(structured_deserialize(record_with_buffer_of(long_buffer, short_buffer), target_settings()).is_error());
-    EXPECT(structured_deserialize(record_with_buffer_of(short_buffer, long_buffer), target_settings()).is_error());
-    EXPECT(structured_deserialize(record_with_buffer_of(short_buffer, growable_buffer), target_settings()).is_error());
-    EXPECT(structured_deserialize(record_with_buffer_of(growable_buffer, short_buffer), target_settings()).is_error());
-    EXPECT(structured_deserialize(record_with_buffer_of(growable_buffer, growable_buffer_of_other_maximum), target_settings()).is_error());
-    EXPECT(!structured_deserialize(record_with_buffer_of(growable_buffer, growable_buffer), target_settings()).is_error());
+    expect_lengths_of_shared_buffer(fixed_buffer("a longer buffer"sv), fixed_buffer("short"sv));
+    expect_lengths_of_shared_buffer(fixed_buffer("short"sv), fixed_buffer("a longer buffer"sv));
+    expect_lengths_of_shared_buffer(fixed_buffer("short"sv), growable_buffer("longer"sv, 64));
+    expect_lengths_of_shared_buffer(growable_buffer("longer"sv, 64), fixed_buffer("short"sv));
+    expect_lengths_of_shared_buffer(growable_buffer("short"sv, 64), growable_buffer("longer"sv, 128));
+    expect_lengths_of_shared_buffer(growable_buffer("longer"sv, 128), growable_buffer("short"sv, 64));
+    for (auto const& empty : { fixed_buffer(""sv), growable_buffer(""sv, 0) }) {
+        expect_lengths_of_shared_buffer(fixed_buffer("short"sv), empty);
+        expect_lengths_of_shared_buffer(growable_buffer("short"sv, 64), empty);
+        expect_lengths_of_shared_buffer(empty, fixed_buffer("short"sv));
+        expect_lengths_of_shared_buffer(empty, growable_buffer("short"sv, 64));
+    }
+}
+
+TEST_CASE(record_of_a_buffer_missing_from_its_side_table_is_rejected)
+{
+    auto shared = make_shared_array_buffer(source_settings(), "shared"sv);
+    for (auto options : { ""sv, ", { maxByteLength: 8 }"sv }) {
+        auto buffers = create_test_value(source_settings(), ByteString::formatted("[1, 2].map(() => new SharedArrayBufferForTesting(4{}))", options));
+        auto record = serialize_same_agent(buffers);
+        EXPECT(!structured_deserialize(record, target_settings()).is_error());
+
+        record.same_agent_side_table = serialize_same_agent(shared).same_agent_side_table;
+        EXPECT(structured_deserialize(record, target_settings()).is_error());
+
+        record.same_agent_side_table = nullptr;
+        EXPECT(!structured_deserialize(record, target_settings()).is_error());
+    }
 }
 
 TEST_CASE(growable_shared_array_buffer_that_grew_after_serialization_is_shared)
@@ -226,6 +255,34 @@ TEST_CASE(growable_shared_array_buffer_that_grew_after_serialization_is_shared)
     EXPECT_EQ(number_property(clone, "byteLength"sv), 64);
     write_to(source, 60, 'S');
     EXPECT_EQ(contents_of(clone).code_unit_at(60), static_cast<u16>('S'));
+}
+
+TEST_CASE(clone_of_an_empty_growable_copy_grows_with_it)
+{
+    auto record = serialize_same_agent(make_shared_array_buffer(source_settings(), ""sv, 64));
+    record.same_agent_side_table = nullptr;
+    auto copy = deserialize(record, source_settings());
+
+    auto clone = deserialize(serialize_same_agent(copy), target_settings());
+    (void)copy.apply("v => { v.grow(32); }"sv);
+    EXPECT_EQ(number_property(clone, "byteLength"sv), 32);
+    write_to(copy, 20, 'S');
+    EXPECT_EQ(contents_of(clone).code_unit_at(20), static_cast<u16>('S'));
+}
+
+TEST_CASE(copy_with_a_max_byte_length_over_the_limit_is_rejected)
+{
+    auto record = serialize_same_agent(make_shared_array_buffer(source_settings(), ""sv, 64));
+    record.same_agent_side_table = nullptr;
+    EXPECT(!structured_deserialize(record, target_settings()).is_error());
+
+    // NB: The max byte length is what the record ends with.
+    auto max_byte_length = record.data.span().slice_from_end(sizeof(u64));
+    EXPECT_EQ(max_byte_length[0], 64);
+    for (u64 too_long : { 4 * GiB + 1, NumericLimits<u64>::max() }) {
+        ByteReader::store(max_byte_length.data(), too_long);
+        EXPECT(structured_deserialize(record, target_settings()).is_error());
+    }
 }
 
 TEST_CASE(internal_empty_value_is_not_serialized)

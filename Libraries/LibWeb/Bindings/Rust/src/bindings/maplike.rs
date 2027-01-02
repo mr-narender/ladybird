@@ -11,11 +11,9 @@ use libjs_rust::api::{
     ErrorKind, ErrorType, Gc, Map, MapIterator, Object, PropertyKind, ThrowCompletionOr, Value, Vm, call,
 };
 
-use crate::bindings::CallContext;
 use crate::bindings::conversions::{ToJs, to_dom_string};
 use crate::bindings::interface::{Interface, SecurityCheckType, this_implementation};
-use crate::bindings::world::BrandedCallContext;
-use crate::bindings::world::StoredValue;
+use crate::bindings::world::{BrandedCallContext, StoredValue};
 
 /// What the implementation of an interface with a maplike declaration, whose keys are strings, implements.
 pub(crate) trait Maplike: Interface {
@@ -52,15 +50,6 @@ pub(crate) trait WritableMaplike: Maplike {
 pub(crate) trait MaplikeDeclaration: Maplike {
     /// Throws unless the JS value converts to the value type of the declaration.
     fn check_value(vm: &Vm, value: Value) -> ThrowCompletionOr<()>;
-}
-
-/// Runs the steps with a context of the realm that a collection of a wrapper world lives in.
-pub(crate) fn with_context_of_map<R>(
-    cx: &BrandedCallContext<'_>,
-    map: Gc<Map>,
-    steps: impl for<'w> FnOnce(&mut BrandedCallContext<'w>) -> R,
-) -> R {
-    CallContext::new(cx.vm(), map.upcast::<Object>().shape().realm()).with_brand(steps)
 }
 
 // https://webidl.spec.whatwg.org/#js-map-size
@@ -126,17 +115,14 @@ pub(crate) fn map_for_each<T: Maplike>(vm: &Vm) -> ThrowCompletionOr<Value> {
     let this_arg = vm.argument(1);
 
     // 6. For each key → value of map:
-    let iterator = map.begin();
-    while !iterator.is_end() {
+    for (key, value) in map.entries() {
         // 1. Let jsKey be key converted to a JavaScript value.
         // 2. Let jsValue be value converted to a JavaScript value.
         // NB: The keys are strings.
-        let entry = iterator.current();
-        let value = cx.with_brand(|cx| StoredValue::from(entry.value).load(cx).raw());
+        let value = cx.with_brand(|cx| StoredValue::from(value).load(cx).raw());
 
         // 3. Perform ? Call(callbackFn, thisArg, « jsValue, jsKey, O »).
-        call(vm, callback, this_arg, &[value, entry.key, Value::from_object(wrapper)])?;
-        iterator.advance();
+        call(vm, callback, this_arg, &[value, key, Value::from_object(wrapper)])?;
     }
 
     // 7. Return undefined.

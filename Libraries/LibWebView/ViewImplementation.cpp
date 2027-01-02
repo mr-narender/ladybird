@@ -59,8 +59,12 @@
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/HistoryDebug.h>
 #include <LibWebView/PageHost.h>
+#include <LibWebView/PageKeeper.h>
+#include <LibWebView/PageSnapshotList.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/PermissionManager.h>
+#include <LibWebView/PictureInPictureManager.h>
+#include <LibWebView/ProcessResponsiveness.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
 #include <LibWebView/SessionHistory.h>
@@ -135,7 +139,7 @@ Optional<ViewImplementation&> ViewImplementation::find_view_by_id(u64 id)
 Optional<ViewImplementation&> ViewImplementation::tab_view()
 {
     if (!m_owner_view_id.has_value())
-        return *this;
+        return find_view_by_id(view_id());
     if (!m_owner_document)
         return {};
     return find_view_by_id(*m_owner_view_id);
@@ -182,12 +186,7 @@ ViewImplementation::ViewImplementation(IsPrivate is_private)
     TabDiscarder::did_hide_a_tab();
 
     m_page_translation = make<PageTranslation>(*this);
-
-    m_repeated_crash_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(1000), [this] {
-        // Reset the "crashing a lot" counter after 1 second in case we just
-        // happen to be visiting crashy websites a lot.
-        this->m_crash_count = 0;
-    });
+    m_page_keeper = make<PageKeeper>(*this);
 
     m_tab_indicators.on_visibility_change = [this](TabIndicator indicator, bool visible) {
         if (indicator == TabIndicator::PlayingAudio)
@@ -199,7 +198,8 @@ ViewImplementation::ViewImplementation(IsPrivate is_private)
     };
 }
 
-ViewImplementation::~ViewImplementation()
+// NB: The destructor does this again, as a page can report things about itself until it is closed.
+void ViewImplementation::leave_browser()
 {
     ExtensionIdentity::view_will_close(*this);
     ExtensionTabs::view_will_close(*this);
@@ -252,8 +252,9 @@ ViewImplementation::~ViewImplementation()
         m_top_level_traversable->clear_ongoing_navigation();
     cancel_all_native_geolocation_requests();
 
-    if (!m_window_handle.is_empty() && is_exposed_to_webdriver())
-        Application::the().notify_webdriver_window_closed(m_window_handle);
+    auto window_handle = move(m_window_handle);
+    if (!window_handle.is_empty() && is_exposed_to_webdriver())
+        Application::the().notify_webdriver_window_closed(window_handle);
 
     reset_spell_checking();
 
@@ -261,10 +262,23 @@ ViewImplementation::~ViewImplementation()
         m_page_host->remove_view(*this);
 
     // NB: WebDriver BiDi may activate another top-level traversable, which must not be this one that is going away.
-    if (!m_window_handle.is_empty() && is_exposed_to_webdriver()) {
+    if (!window_handle.is_empty() && is_exposed_to_webdriver()) {
         if (auto* webdriver_bidi = WebDriverBiDi::the())
-            webdriver_bidi->top_level_traversable_did_close(m_window_handle);
+            webdriver_bidi->top_level_traversable_did_close(window_handle);
     }
+
+    // Whoever waits for the view hears now that it is gone, rather than once its documents are unloaded.
+    discard_webdriver_input_commands();
+    end_requests_after_window_close();
+    m_pending_close_preflight_requests.clear();
+    if (m_top_level_traversable)
+        m_top_level_traversable->drop_close_checks();
+    revoke_weak_ptrs();
+}
+
+ViewImplementation::~ViewImplementation()
+{
+    leave_browser();
 
     if (m_top_level_traversable) {
         m_top_level_traversable->discard_pending_host();
@@ -274,12 +288,6 @@ ViewImplementation::~ViewImplementation()
         //     the tab to a popup of the tab in that process.
         m_top_level_traversable->discard_representing_pages();
     }
-
-    // A headless parent can own and destroy its child view without the child receiving a browsing-context-close
-    // notification. Do not strand a WebDriver command which raced with that teardown.
-    discard_webdriver_input_commands();
-    cancel_page_requests();
-    fail_webdriver_content_commands_after_window_close(m_webdriver_commands_waiting_for_a_document);
 
     if (m_top_level_traversable)
         CanonicalTraversable::remove_from_user_agent_top_level_traversable_set(*m_top_level_traversable);
@@ -602,6 +610,7 @@ void ViewImplementation::stop_showing_overdue_load()
 void ViewImplementation::did_change_active_document(Badge<CanonicalTraversable>)
 {
     m_page_translation->did_change_active_document();
+    m_page_keeper->did_change_active_document();
     // A prompt the document that asked has left behind goes unanswered: the user ignored it.
     ignore_pending_permission_prompts();
     cancel_paste_confirmation();
@@ -1240,15 +1249,24 @@ void ViewImplementation::did_save_history_for_discard()
     });
 }
 
-void ViewImplementation::run_after_queued_history_steps_of_discard(Function<void()> steps)
+// A tab never ends the history steps that wait for its page once that is gone, so what closes the page comes after them.
+void ViewImplementation::run_after_queued_history_steps(Function<void()> steps)
 {
-    traversable().append_history_queue_steps([weak_this = make_weak_ptr(), generation = m_discard_generation, steps = move(steps)](NonnullRefPtr<Core::Promise<Empty>> promise) mutable {
-        // The step ahead can still be on the stack, called by a page that the discard closes.
-        Core::deferred_invoke([weak_this = move(weak_this), generation, steps = move(steps), promise = move(promise)] {
-            if (weak_this && generation == weak_this->m_discard_generation)
+    traversable().append_history_queue_steps([weak_this = make_weak_ptr(), steps = move(steps)](NonnullRefPtr<Core::Promise<Empty>> promise) mutable {
+        // The step ahead can still be on the stack, called by the page that is closed.
+        Core::deferred_invoke([weak_this = move(weak_this), steps = move(steps), promise = move(promise)] {
+            if (weak_this)
                 steps();
             promise->resolve({});
         });
+    });
+}
+
+void ViewImplementation::run_after_queued_history_steps_of_discard(Function<void()> steps)
+{
+    run_after_queued_history_steps([this, generation = m_discard_generation, steps = move(steps)] {
+        if (generation == m_discard_generation)
+            steps();
     });
 }
 
@@ -1436,7 +1454,7 @@ void ViewImplementation::load(Web::HTML::PreparedNavigationDescriptor navigation
         on_before_browser_initiated_navigation();
 
     clear_deferred_first_load();
-    if (!ensure_page_for_discarded_tab()) {
+    if (!ensure_page_to_load_in()) {
         if (auto* webdriver_bidi = WebDriverBiDi::the())
             webdriver_bidi->navigation_failed(traversable(), { .id = navigation.navigation_id, .status = WebDriverBiDi::NavigationStatusType::Canceled, .url = navigation.url });
         return;
@@ -1672,6 +1690,7 @@ void ViewImplementation::reload(BypassCache bypass_cache, Optional<Web::HTML::Cr
         load_if_deferred();
         return;
     }
+    handle_lost_web_content_process();
     m_history_visit_transition_for_next_load = HistoryVisitTransition::Reload;
 
     // A load stopped before its document was activated is loaded again, rather than the document it was to replace.
@@ -1681,7 +1700,8 @@ void ViewImplementation::reload(BypassCache bypass_cache, Optional<Web::HTML::Cr
     }
 
     if (m_crash_state.has_value() && m_crash_state->navigation_to_retry.has_value()) {
-        retry_navigation(m_crash_state->navigation_to_retry.release_value(), Web::Bindings::NavigationHistoryBehavior::Auto);
+        // The crash screen offers this again if there's no process to load it in.
+        retry_navigation(NavigationToRetry { *m_crash_state->navigation_to_retry }, Web::Bindings::NavigationHistoryBehavior::Auto);
         return;
     }
 
@@ -2847,7 +2867,10 @@ void ViewImplementation::discard_input_events_routed_through_lost_compositor(Bad
 {
     // The compositor may have forwarded some of these before it died, and WebContent does not de-duplicate event ids,
     // so sending them again could run an event twice. Acknowledgements that still arrive for them are ignored.
-    m_pending_input_events.remove_all_matching([](auto const& pending) { return pending.routed_through_compositor; });
+    // NB: A pinch is no longer marked as routed once the compositor forwarded it, but may have been lost on its way.
+    m_pending_input_events.remove_all_matching([](PendingInputEvent const& pending) {
+        return pending.routed_through_compositor || (pending.sent && pending.event.has<Web::PinchEvent>());
+    });
     send_queued_input_events();
 }
 
@@ -2962,8 +2985,26 @@ static void send_force_dark(WebContentPage const& page)
     page.async_set_force_dark_settings(settings.content_settings().enable_force_dark, settings.force_dark_per_host(page.client().is_private()));
 }
 
-void ViewImplementation::send_preferences_to_page(WebContentPage& page)
+void ViewImplementation::send_tab_state(WebContentPage& page)
 {
+    page.async_set_window_position(m_window_position.value_or(Gfx::IntPoint {}).to_type<Web::DevicePixels>());
+    page.async_set_window_size(m_window_size.value_or(Gfx::IntSize {}).to_type<Web::DevicePixels>());
+    page.async_set_maximum_frames_per_second(m_maximum_frames_per_second);
+    page.async_set_screen_shows_high_dynamic_range(m_high_dynamic_range_headroom.has_value());
+    page.async_set_frame_rate_capped(m_frame_rate_capped);
+    page.async_set_has_focus(traversable().has_system_focus());
+    if (auto focused_navigable_id = traversable().focused_navigable_id(); focused_navigable_id.has_value())
+        page.async_set_focused_navigable(*focused_navigable_id);
+    page.async_set_viewport_is_fullscreen(is_fullscreen());
+    // NB: Nothing ever renders a background page, in any process that hosts its documents.
+    page.async_set_page_is_never_rendered(m_is_extension_background_page);
+    if (Application::browser_options().webdriver_browser_endpoint.has_value())
+        Application::the().push_webdriver_session_config(page);
+    Application::the().apply_view_options({}, page);
+    send_force_dark(page);
+    send_force_dark_to_embedded_page(page);
+    if (auto screens = screen_rects(); screens.has_value())
+        send_screen_rects_to_page(page, *screens);
     send_system_theme_to_page(page);
     page.async_set_preferred_color_scheme(preferred_color_scheme_for_page(page));
     page.async_set_preferred_contrast(contrast_for_pages());
@@ -2983,13 +3024,16 @@ void ViewImplementation::send_preferences_to_page(WebContentPage& page)
     page.async_set_has_picture_in_picture_support(Application::the().supports_picture_in_picture());
 }
 
-void ViewImplementation::notify_cookies_changed(HashTable<String> const& changed_domains, ReadonlySpan<HTTP::Cookie::Cookie> page_cookies, ReadonlySpan<HTTP::Cookie::Cookie> host_cookies)
+void ViewImplementation::invalidate_document_cookie_versions(HashTable<String> const& changed_domains)
 {
-    for (auto const& domain : changed_domains) {
-        if (auto document_index = m_document_cookie_version_indices.get(domain); document_index.has_value())
-            Core::increment_shared_version(m_document_cookie_version_buffer, *document_index);
+    for (auto const& [host, index] : m_document_cookie_version_indices) {
+        if (any_of(changed_domains, [&](auto const& domain) { return HTTP::Cookie::domain_matches(host, domain); }))
+            Core::increment_shared_version(m_document_cookie_version_buffer, index);
     }
+}
 
+void ViewImplementation::notify_cookies_changed(ReadonlySpan<HTTP::Cookie::Cookie> page_cookies, ReadonlySpan<HTTP::Cookie::Cookie> host_cookies)
+{
     if (!page_cookies.is_empty())
         page().async_cookies_changed(traversable().active_document().id(), page_cookies);
     if (m_on_host_cookie_change)
@@ -3172,7 +3216,7 @@ void ViewImplementation::redo(Optional<Web::HTML::CrossProcessId> only_document)
 
 void ViewImplementation::find_in_page(Utf16String const& query, CaseSensitivity case_sensitivity)
 {
-    page().async_find_in_page(query, case_sensitivity);
+    page().async_find_in_page(query, case_sensitivity == CaseSensitivity::CaseSensitive);
 }
 
 void ViewImplementation::find_in_page_next_match()
@@ -4175,13 +4219,6 @@ ContentBlockingSnapshot ViewImplementation::content_blocking_snapshot() const
 
 void ViewImplementation::debug_request(ByteString const& request, ByteString const& argument)
 {
-    if (request == "dump-session-history"sv)
-        dump_session_history("debug-request"sv, SessionHistoryDumpMode::Always);
-    if (request == "dump-site-isolation-process-tree"sv) {
-        dbgln("{}", page().dump_process_tree());
-        return;
-    }
-
     page().async_debug_request(request, argument);
 }
 
@@ -5256,7 +5293,7 @@ void ViewImplementation::run_webdriver_content_command(u64 command_id, Web::WebD
 {
     // Discarding the document leaves the top-level traversable open. The browser can answer
     // these commands without waking the tab or consulting its closed page.
-    if (m_document_discarded) {
+    if (m_document_discarded || has_lost_stand_in_page()) {
         if (name == "ensure_top_level_browsing_context_is_open"sv)
             return Application::the().complete_webdriver_content_command(command_id, JsonValue {});
         if (name == "get_current_url"sv)
@@ -5505,43 +5542,15 @@ bool ViewImplementation::is_running_webdriver_window_command_in(WebContentPage c
     return false;
 }
 
-void ViewImplementation::initialize_page(WebContentPage& page)
-{
-    send_preferences_to_page(page);
-    send_force_dark_to_embedded_page(page);
-    if (Application::browser_options().webdriver_browser_endpoint.has_value())
-        Application::the().push_webdriver_session_config(page);
-    page.async_set_has_focus(traversable().has_system_focus());
-    page.async_set_viewport_is_fullscreen(m_is_fullscreen);
-    if (auto focused_navigable_id = traversable().focused_navigable_id(); focused_navigable_id.has_value())
-        page.async_set_focused_navigable(*focused_navigable_id);
-}
-
 void ViewImplementation::prepare_page_for_navigable(WebContentPage& page)
 {
-    initialize_page(page);
-    if (m_window_position.has_value())
-        page.async_set_window_position(m_window_position->to_type<Web::DevicePixels>());
-    if (m_window_size.has_value())
-        page.async_set_window_size(m_window_size->to_type<Web::DevicePixels>());
-    page.async_set_maximum_frames_per_second(m_maximum_frames_per_second);
-    if (m_high_dynamic_range_headroom.has_value())
-        page.async_set_screen_shows_high_dynamic_range(true);
-    if (m_frame_rate_capped)
-        page.async_set_frame_rate_capped(true);
+    send_tab_state(page);
     page.async_set_document_cookie_version_buffer(m_document_cookie_version_buffer);
-    // NB: Nothing ever renders a background page, in any process that hosts its documents.
-    if (m_is_extension_background_page)
-        page.async_set_page_is_never_rendered(true);
     if (m_debugger_is_attached)
         page.async_attach_debugger();
     // The page's sound plays while it hosts the tab's documents, unless the tab is muted.
     page.client().set_audio_playback_mute_state(page.id(), m_mute_state);
     page.client().authorize_audio_playback(page.id());
-    Application::the().apply_view_options({}, page);
-    send_force_dark(page);
-    if (auto screens = screen_rects(); screens.has_value())
-        send_screen_rects_to_page(page, *screens);
 }
 
 void ViewImplementation::prepare_page_for_tab(WebContentPage& page)
@@ -5885,6 +5894,11 @@ void ViewImplementation::finish_closing_browsing_context()
             webdriver_bidi->top_level_traversable_did_close(window_handle);
     }
 
+    end_requests_after_window_close();
+}
+
+void ViewImplementation::end_requests_after_window_close()
+{
     cancel_page_requests();
     auto commands_waiting_for_a_document = move(m_webdriver_commands_waiting_for_a_document);
     fail_webdriver_content_commands_after_window_close(commands_waiting_for_a_document);
@@ -5899,9 +5913,11 @@ void ViewImplementation::finish_closing_browsing_context()
 
 void ViewImplementation::run_webdriver_user_prompt_handling(Function<void(Web::WebDriver::Response)> on_complete)
 {
+    handle_lost_web_content_process();
+
     // Neither a crashed nor a discarded document can have a user prompt. In the latter case the
     // page is already closed and the navigation itself will create its replacement.
-    if (m_crash_state.has_value() || m_document_discarded) {
+    if (m_crash_state.has_value() || m_document_discarded || has_lost_stand_in_page()) {
         on_complete(JsonValue {});
         return;
     }
@@ -5935,7 +5951,7 @@ void ViewImplementation::load_for_webdriver_navigation(URL::URL const& url)
 {
     auto navigation = traversable().prepare_navigation(url);
     clear_deferred_first_load();
-    if (!ensure_page_for_discarded_tab())
+    if (!ensure_page_to_load_in())
         return;
     prepare_for_navigation_after_crash(navigation, WebContentPage::UserAgent {}, ShowPendingURL::No);
     traversable().begin_navigation(move(navigation), WebContentPage::UserAgent {});
@@ -6098,10 +6114,18 @@ void ViewImplementation::reconstruct_current_session_history_entry_with_history_
 SessionHistorySnapshot ViewImplementation::session_history_snapshot() const
 {
     auto const& session_history = traversable().session_history();
+    auto entries = session_history.entries();
+
+    // NB: The entries leave out the histories of frames, so a step that only a frame has an entry for is left out too.
+    Vector<i32> steps_of_entries;
+    steps_of_entries.ensure_capacity(entries.size());
+    for (auto const& entry : entries)
+        steps_of_entries.unchecked_append(entry.step);
+
     return SessionHistorySnapshot {
-        .entries = session_history.entries(),
-        .used_steps = session_history.used_steps(),
-        .current_used_step_index = session_history.current_used_step_index(),
+        .entries = move(entries),
+        .used_steps = move(steps_of_entries),
+        .current_used_step_index = session_history.current_top_level_entry_index(),
         .document_states_holding_local_file_content = session_history.document_states_holding_local_file_content(),
     };
 }
@@ -6211,6 +6235,53 @@ void ViewImplementation::discard_document()
     did_change_state();
 }
 
+static void show_why_page_cannot_be_saved(String const& why)
+{
+    dbgln("The page can't be saved:\n{}", why);
+    constexpr size_t most_reasons_to_show = 12;
+    auto reasons = MUST(why.split('\n'));
+    auto text = MUST(String::join('\n', reasons.span().trim(most_reasons_to_show)));
+    if (reasons.size() > most_reasons_to_show)
+        text = MUST(String::formatted("{}\nand {} more", text, reasons.size() - most_reasons_to_show));
+    Application::the().display_error_dialog(MUST(String::formatted("The page can't be saved:\n{}", text)));
+}
+
+void ViewImplementation::unload_page_to_disk()
+{
+    if (is_discarded() || m_page_keeper->is_saving())
+        return;
+    m_page_keeper->save([this](Optional<String> why_not_saved) {
+        if (why_not_saved.has_value())
+            show_why_page_cannot_be_saved(*why_not_saved);
+        else
+            discard_document();
+    });
+}
+
+void ViewImplementation::add_page_to_snapshot_list(Function<void(bool was_added)> on_done)
+{
+    if (is_discarded() || m_page_keeper->is_saving())
+        return on_done(false);
+    m_page_keeper->add_page_to_snapshot_list([on_done = move(on_done)](Optional<String> why_not_added) {
+        if (why_not_added.has_value())
+            show_why_page_cannot_be_saved(*why_not_added);
+        on_done(!why_not_added.has_value());
+    });
+}
+
+void ViewImplementation::load_page_snapshot(String const& name)
+{
+    auto snapshot = is_private() == IsPrivate::Yes
+        ? ErrorOr<PageSnapshotList::SnapshotToLoad> { Error::from_string_literal("a private window shows no pages from files") }
+        : PageSnapshotList::open(name);
+    if (snapshot.is_error()) {
+        Application::the().display_error_dialog(MUST(String::formatted("The snapshot can't be loaded: {}", snapshot.error())));
+        return;
+    }
+    m_page_keeper->load_snapshot(move(snapshot.value().page));
+    load(traversable().prepare_navigation(snapshot.value().url, {}, Web::Bindings::NavigationHistoryBehavior::Auto), WebContentPage::BrowserUI {});
+}
+
 // The UI agrees to discard this tab. An extension discard leaves the view in place.
 Optional<u64> ViewImplementation::keep_state_for_discarding(u64 generation)
 {
@@ -6299,6 +6370,45 @@ void ViewImplementation::forget_state_of_discarded_tab(u64 discarded_tab_state_i
 {
     if (discarded_tab_states().remove(discarded_tab_state_id))
         ExtensionTabs::release_tab_links(discarded_tab_state_id, {});
+}
+
+static constexpr auto longest_unload_of_closed_tab = AK::Duration::from_seconds(5);
+
+void ViewImplementation::destroy_after_unload(NonnullOwnPtr<ViewImplementation> owned_view)
+{
+    auto& view = *owned_view;
+    if (!view.has_traversable() || !view.page().is_open() || ResponsivenessWatch::is_unresponsive(view.page().client()))
+        return;
+    // NB: A discarded tab is there for the user still, so its documents aren't told that it goes.
+    if (discarded_tab_states().contains(view.view_id()))
+        return;
+
+    view.leave_browser();
+    Application::the().views_being_unloaded().append(move(owned_view));
+
+    view.on_close = [&view] {
+        Core::deferred_invoke([weak_view = view.make_weak_ptr()] {
+            if (!weak_view)
+                return;
+            auto& views = Application::the().views_being_unloaded();
+            auto unloaded_view = views.take(*views.find_first_index_if([&](auto const& other) { return other.ptr() == weak_view.ptr(); }));
+        });
+    };
+    view.m_unload_timer = Core::Timer::create_single_shot(longest_unload_of_closed_tab, [&view] {
+        view.page().set_detached_close_pending(false);
+        view.on_close();
+    });
+    view.m_unload_timer->start();
+
+    // What the user sees or hears of the tab, and what it may record, ends now rather than with its documents.
+    view.traversable().for_each_hosting_page([](WebContentPage& page) {
+        page.client().revoke_audio_playback(page.id());
+        page.client().update_capture_permissions();
+        PictureInPictureManager::the().close_window_and_its_page(page);
+    });
+
+    view.m_was_asked_to_close = true;
+    view.traversable().close_top_level_traversable(false);
 }
 
 bool ViewImplementation::capture_session_history_snapshot_for_testing(Badge<WebContentPage>)
@@ -6412,9 +6522,9 @@ void ViewImplementation::did_reset_state_for_testing(
         promise->resolve({});
 }
 
-void ViewImplementation::dump_session_history(StringView reason, SessionHistoryDumpMode mode) const
+void ViewImplementation::dump_session_history(StringView reason) const
 {
-    if (mode == SessionHistoryDumpMode::IfDebuggingEnabled && !history_debug_enabled())
+    if (!history_debug_enabled())
         return;
 
     auto traversal = traversable().browser_history_traversal_for_testing();
@@ -6466,6 +6576,19 @@ ViewImplementation::CrashState ViewImplementation::crash_state_for_web_content_p
     return { .failed_url = move(failed_url), .navigation_to_retry = move(navigation_to_retry) };
 }
 
+void ViewImplementation::did_lose_web_content_process(WebContentCrashReason reason, CrashState crash_state)
+{
+    m_lost_web_content_process = LostWebContentProcess { reason, move(crash_state) };
+}
+
+// A lost process can be noticed while another one is being launched, so its tab handles the loss on a later turn of the
+// event loop, or before it next navigates: handling the loss ends the navigation that the tab has then.
+void ViewImplementation::handle_lost_web_content_process()
+{
+    if (auto lost = exchange(m_lost_web_content_process, {}); lost.has_value())
+        handle_web_content_process_crash(lost->reason, move(lost->crash_state));
+}
+
 void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason crash_reason, CrashState crash_state)
 {
     set_loading_state(false);
@@ -6477,8 +6600,6 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
     if (auto* webdriver_bidi = WebDriverBiDi::the())
         webdriver_bidi->top_level_traversable_did_crash(traversable());
 
-    auto crashed_during_recovery = m_webdriver_navigation_observation.has_value()
-        && m_webdriver_navigation_observation->completion_source == WebDriverNavigationCompletionSource::CrashRecovery;
     m_webdriver_navigation_observation.clear();
     auto pending_navigation_completion_requests = move(m_pending_webdriver_navigation_completion_requests);
     for (auto& request : pending_navigation_completion_requests) {
@@ -6496,6 +6617,8 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
     auto recovery_mode = RecoveryMode::ShowOverlay;
     if (auto const& headless_mode = Application::browser_options().headless_mode; headless_mode.has_value())
         recovery_mode = *headless_mode == HeadlessMode::Test ? RecoveryMode::PrepareForNextNavigation : RecoveryMode::Restore;
+    if (crash_reason == WebContentCrashReason::CouldNotLoadSavedPage)
+        recovery_mode = RecoveryMode::Restore;
 
     if (recovery_mode == RecoveryMode::ShowOverlay) {
         if (crash_reason == WebContentCrashReason::ExceededMemoryLimit)
@@ -6504,17 +6627,21 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
             dbgln("\033[31;1mWebContent process crashed!\033[0m Last page loaded: {}", crash_state.failed_url);
     }
 
+    // The user or a script asked for another page while the tab was on its way to the lost one, so it goes on to that.
+    if (traversable().has_waiting_navigation_away_from_lost_document())
+        recovery_mode = RecoveryMode::PrepareForNextNavigation;
+
     reset_page_media_state();
 
     constexpr size_t max_reasonable_crash_count = 5U;
     auto crashed_repeatedly = false;
-    if (recovery_mode == RecoveryMode::Restore) {
-        // Only count crashes from the replacement page towards the loop limit. Separate, explicitly triggered
-        // crashes may happen close together without indicating that automatic restoration is crash-looping.
-        if (!crashed_during_recovery)
+    // NB: A saved page is only tried once, and what is loaded after that is not from its file.
+    if (recovery_mode == RecoveryMode::Restore && crash_reason != WebContentCrashReason::CouldNotLoadSavedPage) {
+        // Only count crashes since the last explicit navigation towards the loop limit. Explicitly triggered crashes may
+        // happen close together without indicating that automatic restoration is crash-looping.
+        if (!pending_crash_commands.is_empty())
             m_crash_count = 0;
         crashed_repeatedly = ++m_crash_count >= max_reasonable_crash_count;
-        m_repeated_crash_timer->restart();
     }
 
     // On a system shutdown, a tab's process can exit before the browser does, and a quitting browser needs no new one.
@@ -6539,13 +6666,16 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
     // A repeatedly crashing headless page is left dormant so the next WebDriver test or explicit navigation can
     // proceed without feeding an automatic restore loop. So is a page that was ended for its memory use, because
     // the restored page would grow to the limit again.
-    auto restores_page = !crashed_repeatedly && crash_reason != WebContentCrashReason::ExceededMemoryLimit;
+    auto restores_page = page().is_open() && !crashed_repeatedly && crash_reason != WebContentCrashReason::ExceededMemoryLimit;
     if (recovery_mode == RecoveryMode::Restore && restores_page) {
         recover_current_session_history_entry_with_history_operation();
     } else if (recovery_mode == RecoveryMode::ShowOverlay) {
         traversable().abandon_history_operations();
-        crash_state.exceeded_memory_limit = crash_reason == WebContentCrashReason::ExceededMemoryLimit;
-        set_crash_state(move(crash_state));
+        // The crash screen keeps what it offers to reload if only the page standing in for the lost document was lost.
+        if (!m_crash_state.has_value() || m_crash_state->recovery_started || !has_lost_stand_in_page()) {
+            crash_state.exceeded_memory_limit = crash_reason == WebContentCrashReason::ExceededMemoryLimit;
+            set_crash_state(move(crash_state));
+        }
     } else {
         traversable().abandon_history_operations();
     }
@@ -6563,7 +6693,24 @@ bool ViewImplementation::respawn_web_content_process_after_crash()
     // Don't keep a stale backup bitmap around.
     m_backing_stores->clear_backup();
 
-    return create_page_for_lost_document();
+    // A process that ends before it hosts a document would be likely to end again, and again. So the tab gets its next
+    // process only once it has something to load.
+    return has_lost_stand_in_page() || create_page_for_lost_document();
+}
+
+bool ViewImplementation::has_lost_stand_in_page() const
+{
+    return traversable().has_page_standing_in_for_lost_document() && !page().is_open();
+}
+
+bool ViewImplementation::loads_page_after_crash() const
+{
+    if (!page().is_open())
+        return false;
+    if (traversable().has_waiting_navigation_away_from_lost_document() || traversable().has_uncommitted_navigation())
+        return true;
+    return m_webdriver_navigation_observation.has_value()
+        && m_webdriver_navigation_observation->completion_source == WebDriverNavigationCompletionSource::CrashRecovery;
 }
 
 // A new process stands in for the lost document until the traversal activates one.
@@ -6593,17 +6740,38 @@ void ViewImplementation::retry_navigation(NavigationToRetry retry, Web::Bindings
     load(move(retry.descriptor), move(retry.initiator), retry.show_pending_url);
 }
 
-bool ViewImplementation::ensure_page_for_discarded_tab()
+bool ViewImplementation::ensure_page_to_load_in()
 {
     end_extension_discard();
+    auto has_page = ensure_open_page();
+    m_crash_count = 0;
+    return has_page;
+}
+
+bool ViewImplementation::ensure_open_page()
+{
+    handle_lost_web_content_process();
     // A history traversal can have nowhere to go. Reuse the stand-in until a
     // document actually becomes active, so selecting the tab can still load it.
-    return !m_document_discarded || page().is_open() || create_page_for_lost_document();
+    return page().is_open() || (has_lost_stand_in_page() && create_page_for_lost_document());
+}
+
+// Unlike a navigation that the user or a tool asks for, this doesn't make up for earlier crashes.
+bool ViewImplementation::prepare_for_navigation_by_another_page(Web::HTML::PreparedNavigationDescriptor const& navigation, WebContentPage::NavigationInitiator const& initiator)
+{
+    // As in load(), such a navigation only fails, and the view stays as it is.
+    if (!WebContentPage::may_navigate_to(initiator, navigation.url) || Web::HTML::is_url_too_long_to_navigate_to(navigation.url))
+        return true;
+    if (!ensure_open_page())
+        return false;
+    if (navigation.url.scheme() != "javascript"sv)
+        prepare_for_navigation_after_crash(navigation, initiator, ShowPendingURL::No);
+    return true;
 }
 
 bool ViewImplementation::prepare_for_navigation()
 {
-    if (!ensure_page_for_discarded_tab())
+    if (!ensure_page_to_load_in())
         return false;
     if (m_crash_state.has_value()) {
         m_crash_state->navigation_to_retry.clear();
@@ -6667,22 +6835,6 @@ Optional<String> ViewImplementation::crash_report_website() const
     if (!m_crash_state.has_value())
         return {};
     return CrashReportReview::website_from_url(m_crash_state->failed_url);
-}
-
-bool ViewImplementation::force_dark_enabled() const
-{
-    return Application::settings().force_dark_for_host(current_host_for_settings(), m_is_private);
-}
-
-bool ViewImplementation::can_set_force_dark() const
-{
-    return !current_host_for_settings().is_empty();
-}
-
-void ViewImplementation::set_force_dark_enabled(bool enabled)
-{
-    if (can_set_force_dark())
-        Application::settings().set_force_dark_for_host(current_host_for_settings(), enabled, m_is_private);
 }
 
 String ViewImplementation::current_host_for_settings() const
@@ -7208,16 +7360,14 @@ ErrorOr<LexicalPath> ViewImplementation::dump_gc_graph()
     auto promise = request_internal_page_info(PageInfoType::GCGraph);
     auto gc_graph_json = TRY(promise->await());
 
-    LexicalPath path { Core::StandardPaths::tempfile_directory() };
-    path = path.append(TRY(AK::UnixDateTime::now().to_string("gc-graph-%Y-%m-%d-%H-%M-%S.js"sv)));
-
     // Write as a .js file so gc-heap-explorer.html can load it via <script> tag (avoiding CORS issues with file:// URLs)
-    auto dump_file = TRY(Core::File::open(path.string(), Core::File::OpenMode::Write));
-    TRY(dump_file->write_until_depleted("var GC_GRAPH_DUMP = "sv.bytes()));
-    TRY(dump_file->write_until_depleted(gc_graph_json.bytes()));
-    TRY(dump_file->write_until_depleted(";\n"sv.bytes()));
+    auto prefix = TRY(AK::UnixDateTime::now().to_string("gc-graph-%Y-%m-%d-%H-%M-%S-"sv));
+    auto dump = TRY(Core::File::create_temporary(Core::StandardPaths::tempfile_directory(), prefix, ".js"sv, Core::File::OpenMode::Write));
+    TRY(dump.file->write_until_depleted("var GC_GRAPH_DUMP = "sv.bytes()));
+    TRY(dump.file->write_until_depleted(gc_graph_json.bytes()));
+    TRY(dump.file->write_until_depleted(";\n"sv.bytes()));
 
-    return path;
+    return LexicalPath { move(dump.path) };
 }
 
 void ViewImplementation::send_context_menu_request(ContextMenuRequest request, Gfx::IntPoint content_position, Optional<String> const& selected_text, Optional<Web::PageId> selection_page)
@@ -7724,11 +7874,17 @@ void ViewImplementation::request_close()
         end_extension_discard();
         m_was_asked_to_close = true;
         did_change_activity();
-        page().async_request_close();
-        return;
+    } else {
+        // The frontend may destroy the view immediately after this for pages that cannot prompt during beforeunload.
+        // Keep owning the WebContent close until the page reports that its top-level traversable has been closed.
+        page().set_detached_close_pending(true);
+        page().client().did_change_activity();
     }
 
-    page().request_close();
+    // https://html.spec.whatwg.org/multipage/speculative-loading.html#nav-traversal-ui:close-a-top-level-traversable
+    // Browser user agents should offer users the ability to arbitrarily close any top-level traversable in their top-level traversable set.
+    // For example, by clicking a "close tab" button.
+    traversable().close_top_level_traversable(true);
 }
 
 void ViewImplementation::force_close()
@@ -7736,7 +7892,7 @@ void ViewImplementation::force_close()
     end_extension_discard();
     m_was_asked_to_close = true;
     did_change_activity();
-    page().async_force_close();
+    traversable().close_top_level_traversable(false);
 }
 
 void ViewImplementation::request_close_preflight(Function<void(bool)> on_complete)
@@ -7765,10 +7921,10 @@ Function<void()> ViewImplementation::prepare_for_close_without_prompting()
     }
 
     did_change_activity();
-    NonnullRefPtr closing_page = page();
-    closing_page->set_detached_close_pending(true);
-    return [closing_page = move(closing_page)] {
-        closing_page->async_request_close_without_prompting();
+    page().set_detached_close_pending(true);
+    return [weak_this = make_weak_ptr()] {
+        if (weak_this)
+            weak_this->traversable().close_top_level_traversable(false);
     };
 }
 

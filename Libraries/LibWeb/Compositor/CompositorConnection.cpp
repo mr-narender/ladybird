@@ -4,12 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/MemoryStream.h>
-#include <AK/Queue.h>
 #include <LibCompositing/CanvasColorSpace.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibIPC/Decoder.h>
+#include <LibIPC/EncodedBytes.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/CompositorRustFFI.h>
@@ -21,7 +19,7 @@
 #include <LibWeb/Page/Page.h>
 
 // Defined in Bindings/Rust/src/html/html_canvas_element.rs.
-extern "C" void web_html_placeholder_canvas_frame_committed(u64 canvas_id, Gfx::IntSize, bool origin_clean);
+extern "C" void web_html_placeholder_canvas_frame_committed(u64 token_high, u64 token_low, Gfx::IntSize, bool origin_clean);
 
 extern "C" {
 
@@ -33,15 +31,6 @@ namespace Web::Compositor {
 static CompositorConnectionClient& client_of(void* client)
 {
     return *static_cast<CompositorConnectionClient*>(client);
-}
-
-template<typename T>
-static T decode(ReadonlyBytes bytes)
-{
-    FixedMemoryStream stream { bytes };
-    Queue<IPC::Attachment> attachments;
-    IPC::Decoder decoder { stream, attachments };
-    return MUST(decoder.decode<T>());
 }
 
 static HTML::LocalNavigable* navigable_of_context(u64 context_id)
@@ -66,12 +55,6 @@ static void rendering_opportunity(u64 context_id, i64 frame_time_nanoseconds, do
 {
     if (auto* navigable = navigable_of_context(context_id); navigable && navigable->is_local_root())
         navigable->page().client().rendering_opportunity(frame_time_nanoseconds, frame_interval_milliseconds, display_interval_milliseconds, static_cast<Compositing::RenderingOpportunityFrameTime>(frame_time_kind));
-}
-
-static void animated_content_moved_under_pointer(u64 context_id, i64 frame_time_nanoseconds)
-{
-    if (auto* navigable = navigable_of_context(context_id))
-        navigable->event_handler().note_animated_content_moved_under_pointer(frame_time_nanoseconds);
 }
 
 // The scroller belongs to the active document of one of our navigables, which takes the visibility of its scrollbar.
@@ -113,14 +96,13 @@ ErrorOr<NonnullRefPtr<CompositorConnection>> CompositorConnection::create(IPC::C
 {
     RustFFI::FfiCompositorConnectionHost host {
         .client = &client,
-        .mouse_event = [](void* client, u64 page_id, ReadonlyBytes event) { client_of(client).compositor_forwarded_mouse_event(page_id, decode<MouseEvent>(event)); },
-        .pinch_event = [](void* client, u64 page_id, ReadonlyBytes event) { client_of(client).compositor_forwarded_pinch_event(page_id, decode<PinchEvent>(event)); },
+        .mouse_event = [](void* client, u64 page_id, ReadonlyBytes event) { client_of(client).compositor_forwarded_mouse_event(page_id, MUST(IPC::decode_from_bytes<MouseEvent>(event))); },
+        .pinch_event = [](void* client, u64 page_id, ReadonlyBytes event) { client_of(client).compositor_forwarded_pinch_event(page_id, MUST(IPC::decode_from_bytes<PinchEvent>(event))); },
         .did_finish_keyboard_scroll = [](void* client, u64 dispatch_id, bool performed_default_action, u64 const* user_input_scroll_count_with_nothing_to_scroll) { client_of(client).compositor_finished_keyboard_scroll(dispatch_id, performed_default_action, user_input_scroll_count_with_nothing_to_scroll ? *user_input_scroll_count_with_nothing_to_scroll : Optional<u64> {}); },
         .compositor_was_lost = [](void* client) { client_of(client).compositor_was_lost(); },
         .request_video_presentation_channel = [](void* client) { client_of(client).request_video_presentation_channel(); },
         .request_rendering_update = request_rendering_update,
         .rendering_opportunity = rendering_opportunity,
-        .animated_content_moved_under_pointer = animated_content_moved_under_pointer,
         .overlay_scrollbar_visibility_changed = overlay_scrollbar_visibility_changed,
         .paint_contexts_for_screenshot = paint_contexts_for_screenshot,
         .did_lose_webgl_context = web_webgl_lose_context_of_canvas,

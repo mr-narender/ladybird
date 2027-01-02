@@ -7,13 +7,12 @@
 use core::ffi::c_void;
 
 use libgfx_rust::{IntPoint, IntSize};
-use libjs_rust::api::{MarkedVec, Trace, Vm};
+use libjs_rust::api::Trace;
 use liburl_rust::origin::Origin;
 use liburl_rust::{FfiOrigin, RustUrl, Url};
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::on_origin;
-use crate::html::navigable::{CppNavigable, append_navigable};
 use crate::page::page_client::CppPageClient;
 
 unsafe extern "C" {
@@ -26,15 +25,15 @@ unsafe extern "C" {
     );
     fn web_page_pdf_viewer_supported(page: *mut c_void) -> bool;
     fn web_page_is_webdriver_active(page: *mut c_void) -> bool;
+    fn web_page_is_background_page_of_extension(page: *mut c_void) -> bool;
+    fn web_page_is_frozen(page: *mut c_void) -> bool;
+    fn web_page_stands_still(page: *mut c_void) -> bool;
+    fn web_page_had_system_focus_when_frozen(page: *mut c_void) -> bool;
+    fn web_page_set_had_system_focus_when_frozen(page: *mut c_void, had_system_focus: bool);
     fn web_page_preferred_color_scheme(page: *mut c_void) -> u8;
     fn web_page_window_position(page: *mut c_void, position: &mut IntPoint);
     fn web_page_window_size(page: *mut c_void, size: &mut IntSize);
     fn web_page_prepare_canvas_contexts_for_compositing(page: *mut c_void);
-    fn web_page_hosted_navigables(
-        page: *mut c_void,
-        navigables: *mut c_void,
-        on_navigable: unsafe extern "C" fn(*mut c_void, *mut c_void),
-    );
 }
 
 #[derive(Clone, Trace)]
@@ -83,6 +82,34 @@ impl CppPage {
         unsafe { web_page_is_webdriver_active(self.as_ptr()) }
     }
 
+    pub(crate) fn is_background_page_of_extension(&self) -> bool {
+        // SAFETY: The page is live.
+        unsafe { web_page_is_background_page_of_extension(self.as_ptr()) }
+    }
+
+    /// Whether the page is frozen, see Page::freeze().
+    pub(crate) fn is_frozen(&self) -> bool {
+        // SAFETY: The page is live.
+        unsafe { web_page_is_frozen(self.as_ptr()) }
+    }
+
+    /// Whether the tasks and microtasks of the page wait, which those of a frozen page do once it has settled.
+    pub(crate) fn stands_still(&self) -> bool {
+        // SAFETY: The page is live.
+        unsafe { web_page_stands_still(self.as_ptr()) }
+    }
+
+    /// Whether the documents of a frozen page know that its window has the system focus.
+    pub(crate) fn had_system_focus_when_frozen(&self) -> bool {
+        // SAFETY: The page is live.
+        unsafe { web_page_had_system_focus_when_frozen(self.as_ptr()) }
+    }
+
+    pub(crate) fn set_had_system_focus_when_frozen(&self, had_system_focus: bool) {
+        // SAFETY: The page is live.
+        unsafe { web_page_set_had_system_focus_when_frozen(self.as_ptr(), had_system_focus) };
+    }
+
     /// CSS::PreferredColorScheme.
     pub(crate) fn preferred_color_scheme(&self) -> u8 {
         // SAFETY: The page is live.
@@ -108,19 +135,5 @@ impl CppPage {
     pub(crate) fn prepare_canvas_contexts_for_compositing(&self) {
         // SAFETY: The page is live.
         unsafe { web_page_prepare_canvas_contexts_for_compositing(self.as_ptr()) };
-    }
-
-    /// The navigables whose documents the page hosts.
-    pub(crate) fn hosted_navigables<'vm>(&self, vm: &'vm Vm) -> MarkedVec<'vm, CppNavigable> {
-        let navigables = MarkedVec::new(vm);
-        // SAFETY: The page is live, and the list outlives the call.
-        unsafe {
-            web_page_hosted_navigables(
-                self.as_ptr(),
-                (&raw const navigables).cast_mut().cast(),
-                append_navigable,
-            );
-        }
-        navigables
     }
 }

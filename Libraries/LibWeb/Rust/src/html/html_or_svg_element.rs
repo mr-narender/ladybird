@@ -12,6 +12,7 @@ use crate::dom::attributes::{changed_attribute_value, literal_name_filter_bit};
 use crate::dom::element::as_element;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
+use crate::dom::page_snapshot::is_none;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::queries::is_browsing_context_connected;
 use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
@@ -21,15 +22,23 @@ use crate::html::focus::register_an_autofocus_candidate;
 use crate::html::html_element::set_attribute_value;
 use crate::html::presentational_hints::attribute;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use core::cell::Cell;
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     fn web_html_document_has_header_delivered_csp(document: RawNodeRef) -> bool;
 }
 
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cryptographicnonce
 #[derive(Default)]
 pub(crate) struct NonceField(Cell<Option<ak::Utf16String>>);
+
+impl libsnapshot_rust::field::AtRest for NonceField {
+    fn is_at_rest(&self) -> bool {
+        is_none(&self.0)
+    }
+}
 
 pub(crate) fn nonce(element: NodeRef) -> ak::Utf16String {
     let Some(rarer) = rare_extras(element).and_then(|extras| extras.rarer()) else {
@@ -98,7 +107,7 @@ pub(crate) fn cloning_steps(main_thread: &mut MainThread<'_>, node: NodeRef, cop
 }
 
 /// https://html.spec.whatwg.org/multipage/infrastructure.html#html-insertion-steps
-pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: NodeRef) {
+pub(crate) fn insertion_steps(main_thread: &mut MayRunScript<'_>, inserted_node: NodeRef) {
     // NB: An HTML element with neither attribute can skip these steps, see
     //     connecting_element_insertion_steps_do_nothing().
 
@@ -125,7 +134,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
 }
 
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#hide-an-element's-nonce
-fn hide_an_elements_nonce(main_thread: &mut MainThread<'_>, element: NodeRef) {
+fn hide_an_elements_nonce(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     // 1. Let CSP list be element's shadow-including root's policy container's CSP list.
     // NB: A browsing-context connected element's shadow-including root is its node document. The list is read below,
     //     only for an element that has a nonce attribute.

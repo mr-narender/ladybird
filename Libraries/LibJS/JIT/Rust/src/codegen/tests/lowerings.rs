@@ -297,6 +297,7 @@ fn set_marker_runtime(snapshot: &mut Snapshot) {
     // Fake objects have the capacity of their inline storage at byte 40,
     // their shape at word 6, their named properties at word 7 and inline
     // storage from word 8 on; shapes their dictionary generation at byte 84.
+    runtime.offsets.object_class_bits = 15;
     runtime.offsets.object_shape = 48;
     runtime.offsets.object_named_properties = 56;
     runtime.object_allocation.inline_storage_offset = 64;
@@ -1268,10 +1269,11 @@ fn conditional_jumps() {
     }
 }
 
-// Keyed access, on fake objects laid out like this, in words: 1 the flags,
-// 2 the indexed elements, 3 the storage kind (byte 0) and the array-like
-// size (bytes 4-7), 4 the typed array data offset, 5 the typed array length
-// (bytes 0-3) and kind (byte 4). Strings have their length at byte 16.
+// Keyed access, on fake objects laid out like this, in words: 0 the storage kind
+// (byte 7), 1 the flags and class bits (byte 7), 2 the indexed elements,
+// 3 the array-like size (bytes 4-7), 4 the typed array data offset,
+// 5 the typed array length, 6 its kind (byte 0) and indexable length (bytes 4-7).
+// Strings have their length at byte 16.
 
 const FLAG_HAS_MAGICAL_LENGTH: u16 = 1 << 2;
 const FLAG_IS_TYPED_ARRAY: u16 = 1 << 3;
@@ -1282,16 +1284,17 @@ const FLAG_IS_ECMASCRIPT_FUNCTION: u16 = 1 << 6;
 const FLAG_IS_PLATFORM_OBJECT: u16 = 1 << 9;
 const FLAG_IS_GLOBAL_OBJECT: u16 = 1 << 10;
 const FLAG_HAS_PROPERTIES_BEYOND_SHAPE: u16 = 1 << 15;
-const PACKED: u8 = 1;
+const PACKED: u8 = 0;
+const NO_STORAGE: u8 = 1;
 const HOLEY: u8 = 2;
 
 fn fake_object_layout() -> RuntimeLayout {
     RuntimeLayout {
         object_indexed_elements: 16,
-        object_indexed_storage_kind: 24,
+        object_indexed_storage_kind: 7,
         object_indexed_array_like_size: 28,
         indexed_elements_capacity: -8,
-        indexed_storage_kind_none: 0,
+        indexed_storage_kind_none: NO_STORAGE,
         indexed_storage_kind_dictionary: 3,
         indexed_storage_kind_packed: PACKED,
         indexed_storage_kind_holey: HOLEY,
@@ -1330,6 +1333,7 @@ fn fake_object_layout() -> RuntimeLayout {
         typed_array_viewed_array_buffer: 64,
         array_buffer_shared_store_data_offset: 72,
         typed_array_kind: 48,
+        typed_array_kind_tag: 0xc0,
         typed_array_kind_uint8: 0,
         typed_array_kind_uint8_clamped: 1,
         typed_array_kind_uint16: 2,
@@ -1340,6 +1344,7 @@ fn fake_object_layout() -> RuntimeLayout {
         typed_array_kind_float32: 7,
         typed_array_kind_float64: 8,
         primitive_storage_cage_offset_mask: (1 << 48) - 1,
+        big_int_is_zero: 11,
         primitive_string_length: 16,
         primitive_string_storage: 24,
         primitive_string_is_interned: 9,
@@ -1391,7 +1396,6 @@ fn fake_object_layout() -> RuntimeLayout {
         proxy_object_class: 0,
         proxy_target: 0,
         proxy_handler: 0,
-        proxy_is_revoked: 0,
         date_class: DATE_CLASS,
         date_value: 16,
         data_view_class: 0,
@@ -1473,9 +1477,10 @@ impl FakeArray {
             object: vec![0; 8],
             buffer,
         };
+        array.object[0] = u64::from(kind) << 56;
         array.object[1] = u64::from(flags);
         array.object[2] = array.buffer.as_ptr().wrapping_add(1) as u64;
-        array.object[3] = u64::from(kind) | u64::from(size) << 32;
+        array.object[3] = u64::from(size) << 32;
         array
     }
 
@@ -1498,7 +1503,7 @@ fn compressed(cell: &[u64]) -> u64 {
 /// A typed array of `kind` over `data`.
 fn fake_typed_array(kind: u8, data: &[u8], length: u32) -> Vec<u64> {
     let mut object = vec![0; 8];
-    object[1] = u64::from(FLAG_IS_TYPED_ARRAY);
+    object[1] = u64::from(FLAG_IS_TYPED_ARRAY) | u64::from(fake_object_layout().typed_array_kind_tag | kind) << 56;
     object[4] = data.as_ptr() as u64 - PRIMITIVE_STORAGE_CAGE_BASE;
     object[5] = u64::from(length);
     object[6] = u64::from(kind) | u64::from(length) << 32;
@@ -1578,6 +1583,39 @@ fn get_by_value_on_arrays() {
 }
 
 #[test]
+fn elements_checks_include_the_object_flags() {
+    use keyed_feedback_bits::{HOLEY as SAW_HOLES, INT32_INDEX, PACKED as SAW_PACKED, SHARED_ELEMENTS};
+
+    let program = assemble_returning_r5(get_element_of_argument(0));
+    for feedback in [
+        SAW_PACKED,
+        SAW_HOLES,
+        SAW_PACKED | SHARED_ELEMENTS,
+        SAW_HOLES | SHARED_ELEMENTS,
+    ] {
+        let (snapshot, compiled) = compile_program(&program, |snapshot| {
+            snapshot.executables[0].feedback.keyed = snapshot.add(&[KeyedFeedbackSnapshot {
+                bits: INT32_INDEX | feedback,
+            }]);
+        });
+        let accepts = |storage, flags| {
+            let array = FakeArray::new(flags, storage, 1, &[value::TRUE], 1);
+            let (result, _) = run_compiled_program(&snapshot, &compiled, &[array.value(), value::int32(0)], |_| {});
+            result.status == RETURNED
+        };
+        let shared = snapshot.runtime.layout.indexed_storage_kind_shared;
+        for storage in [PACKED, HOLEY, shared] {
+            assert!(!accepts(storage, FLAG_MAY_INTERFERE));
+            assert!(!accepts(storage, FLAG_IS_TYPED_ARRAY));
+        }
+        let flags = FLAG_HAS_MAGICAL_LENGTH | FLAG_IS_EXTENSIBLE;
+        assert!(accepts(PACKED, flags));
+        assert_eq!(accepts(HOLEY, flags), feedback & SAW_HOLES != 0);
+        assert_eq!(accepts(shared, flags), feedback & SHARED_ELEMENTS != 0);
+    }
+}
+
+#[test]
 fn arrays_without_storage_pass_the_elements_check_but_have_no_capacity() {
     use crate::code::SiteKind;
 
@@ -1589,7 +1627,7 @@ fn arrays_without_storage_pass_the_elements_check_but_have_no_capacity() {
             }]);
         });
         let exit = |flags| {
-            let mut array = FakeArray::new(flags, 0, 0, &[], 0);
+            let mut array = FakeArray::new(flags, NO_STORAGE, 0, &[], 0);
             array.object[2] = 0;
             let (_, machine) = run_compiled_program(&snapshot, &compiled, &[array.value(), value::int32(0)], |_| {});
             let site = machine.state.borrow().exits_taken[0];
@@ -1661,6 +1699,36 @@ fn get_by_value_on_typed_arrays() {
     detached[4] = u64::MAX;
     detached[6] = 0;
     assert_eq!(get_by_value(object_value(&detached), value::int32(0)), MARKER);
+}
+
+#[test]
+fn typed_array_checks_require_both_the_tag_and_the_kind() {
+    use crate::code::SiteKind;
+
+    let program = assemble_returning_r5(get_element_of_argument(0));
+    for kind in 0..=8u8 {
+        let (snapshot, compiled) = compile_program(&program, |snapshot| {
+            snapshot.executables[0].feedback.keyed = snapshot.add(&[KeyedFeedbackSnapshot {
+                bits: keyed_feedback_bits::INT32_INDEX
+                    | 1 << (keyed_feedback_bits::TYPED_ARRAY_SHIFT + u32::from(kind)),
+            }]);
+        });
+        let exit = |array: &[u64]| {
+            let (_, machine) =
+                run_compiled_program(&snapshot, &compiled, &[object_value(array), value::int32(0)], |_| {});
+            let site = machine.state.borrow().exits_taken[0];
+            compiled.artifact().site(site).kind()
+        };
+        let data = [0; 8];
+        let mut array = fake_typed_array(kind, &data, 1);
+        // An ordinary object, a builtin or an ECMAScript function can have the same low bits.
+        for bits in [kind, 0x40 | kind, 0x80 | kind] {
+            array[1] = u64::from(bits) << 56;
+            assert_eq!(exit(&array), SiteKind::Exit(ExitKind::BadElements));
+        }
+        let other = fake_typed_array((kind + 1) % 9, &data, 1);
+        assert_eq!(exit(&other), SiteKind::Exit(ExitKind::BadElements));
+    }
 }
 
 #[test]
@@ -5649,22 +5717,50 @@ fn put_by_id_through_property_caches() {
 
 #[test]
 fn in_of_array_elements() {
+    let validity = low_cell(&[1]);
+    let object_prototype = low_cell(&[0; 8]);
+    let array_prototype = low_cell(&[0; 8]);
+    array_prototype[6] = compressed(low_cell(&[compressed(object_prototype)]));
     let elements = [value::int32(10), value::EMPTY, value::int32(12)];
-    let holey = FakeArray::new(FLAG_HAS_MAGICAL_LENGTH, HOLEY, 3, &elements, 3);
-    let has = |key: u64, object: u64| {
-        run_instruction(
+    let mut holey = FakeArray::new(FLAG_HAS_MAGICAL_LENGTH, HOLEY, 3, &elements, 3);
+    holey.object[6] = compressed(low_cell(&[compressed(array_prototype)]));
+    let mut empty = FakeArray::new(FLAG_HAS_MAGICAL_LENGTH, 0, 0, &[], 0);
+    empty.object[6] = holey.object[6];
+
+    let program = assemble(|_| {
+        vec![
+            Instruction::Enter,
             Instruction::In {
                 dst: r(5),
                 lhs: argument(0),
                 rhs: argument(1),
             },
-            &[key, object],
-        )
+            Instruction::Return { value: r(5) },
+        ]
+    });
+    let (snapshot, compiled) = compile_program(&program, |snapshot| {
+        snapshot.runtime.default_array_prototype_chain_watchpoint_set =
+            Some(CellId::from_address(validity.as_ptr() as u64));
+        snapshot.runtime.array_prototype = CellId::from_address(array_prototype.as_ptr() as u64);
+        snapshot.runtime.object_prototype = CellId::from_address(object_prototype.as_ptr() as u64);
+    });
+    let has = |key: u64, object: u64| {
+        instruction_result(run_compiled_program(&snapshot, &compiled, &[key, object], |_| {})).0
     };
     assert_eq!(has(value::int32(0), holey.value()), value::TRUE);
     assert_eq!(has(value::int32(2), holey.value()), value::TRUE);
-    // Holes, indices out of bounds, other keys and other values than
-    // objects take the slow path, since tests have no runtime helper.
+    assert_eq!(has(value::int32(1), holey.value()), value::FALSE);
+    assert_eq!(has(value::int32(3), holey.value()), value::FALSE);
+    assert_eq!(has(value::int32(0), empty.value()), value::FALSE);
+
+    // With an invalidated watchpoint we can still check the prototypes directly.
+    validity[0] = 0;
+    std::hint::black_box(&validity);
+    assert_eq!(has(value::int32(1), holey.value()), value::FALSE);
+
+    // An indexed property on the prototype makes misses take the slow path.
+    array_prototype[3] = u64::from(PACKED) | 1 << 32;
+    assert_eq!(has(value::int32(0), empty.value()), MARKER);
     assert_eq!(has(value::int32(1), holey.value()), MARKER);
     assert_eq!(has(value::int32(3), holey.value()), MARKER);
     assert_eq!(has(value::int32(-1), holey.value()), MARKER);

@@ -33,6 +33,7 @@ use crate::bindings::realm_data::realm_data;
 use crate::bindings::wrapper::{create_wrapper, remember_global_object_wrapper};
 use crate::bindings::wrapper_world::{WrapperWorld, main_world};
 use crate::dom::mutation_observer::MutationObserversOfAgent;
+use crate::html::frozen_pages::FrozenPagesOfAgent;
 use crate::html::microtask_queue::{EventLoopOfAgent, Microtask, perform_a_microtask_checkpoint};
 use crate::html::window_proxy::ensure_window_proxy_object;
 
@@ -112,6 +113,7 @@ pub(crate) struct AgentData {
     backup_incumbent_settings_object_stack: GcRefCell<Vec<BackupIncumbent>>,
     /// What the agent keeps for the mutation observers and the slots of its nodes, see mutation_observer.rs.
     pub(crate) mutation_observers: MutationObserversOfAgent,
+    pub(crate) frozen_pages: FrozenPagesOfAgent,
     /// The global object wrappers of the realms being set up, which nothing else keeps alive until the bindings
     /// remember them for their realm, see wrapper.rs. The agent keeps them, so that a realm whose set up never
     /// finishes leaves nothing behind that outlives the heap of its VM.
@@ -264,21 +266,6 @@ pub(crate) fn run_in_realm<R>(vm: &Vm, realm: Gc<Realm>, steps: impl FnOnce() ->
     result
 }
 
-/// Runs the steps, which use an object of the realm, with the realm as the current realm if it's isolated from the
-/// realm that's current.
-///
-/// NB: Most of what the engine throws before a function of the object runs is created in the current realm. So native
-///     code that uses an object which may be of another world has to make the realm of the object the current one first.
-pub(crate) fn run_in_realm_if_isolated<R>(vm: &Vm, realm: Gc<Realm>, steps: impl FnOnce() -> R) -> R {
-    if vm
-        .current_realm()
-        .is_some_and(|current| !realm.is_isolated_from(current))
-    {
-        return steps();
-    }
-    run_in_realm(vm, realm, steps)
-}
-
 /// https://html.spec.whatwg.org/multipage/webappapis.html#topmost-script-having-execution-context
 fn topmost_script_having_execution_context(vm: &Vm) -> Option<NonNull<ExecutionContext>> {
     // Here, the topmost script-having execution context is the topmost entry of the JavaScript execution context stack
@@ -297,7 +284,6 @@ pub(crate) fn prepare_to_run_a_callback(vm: &Vm, settings: &CppEnvironmentSettin
     // 3. If context is not null, increment context's skip-when-determining-incumbent counter.
     agent_data(vm)
         .backup_incumbent_settings_object_stack
-        .borrow_mut(vm)
         .push(BackupIncumbent {
             settings: settings.clone(),
             skipped_context: topmost_script_having_execution_context(vm),
@@ -310,7 +296,6 @@ pub(crate) fn clean_up_after_running_a_callback(vm: &Vm, settings: &CppEnvironme
     //               also decrements that context's skip-when-determining-incumbent counter.
     let top = agent_data(vm)
         .backup_incumbent_settings_object_stack
-        .borrow_mut(vm)
         .pop()
         .expect("running a callback pushed its settings");
     debug_assert_eq!(top.skipped_context, topmost_script_having_execution_context(vm));

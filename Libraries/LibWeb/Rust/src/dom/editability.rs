@@ -11,7 +11,6 @@ use ak::Utf16View;
 
 use super::cssom_view::document_element;
 use super::document::{UpdateLayoutReason, update_layout};
-use super::hooks;
 use super::layout_invalidation::{
     LayoutTreeUpdateReason, mark_box_editing_facts, publish_dom_paint_facts, set_needs_layout_tree_update,
     set_needs_repaint_and_hit_test,
@@ -29,11 +28,12 @@ use crate::css::state_invalidation::{
 };
 use crate::css::style::element_facts::{ELEMENT_FACTS_CONSTRUCTION, record_element_facts};
 use crate::css::style::input_types::StateFact;
-use crate::html::document_accessibility;
 use crate::html::focus::{is_inert, run_focusing_steps_for};
 use crate::html::text_control::is_text_control;
+use crate::html::{document_accessibility, keyboard_scroll};
 use crate::selection::core::get_selection;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// Whether `node` is in an editable subtree: it is editable or an editing host, or it is a document whose design mode
 /// is enabled.
@@ -65,6 +65,10 @@ fn is_editable_even_if_inert(main_thread: &MainThread<'_>, node: NodeRef) -> boo
         return false;
     };
     if !is_in_editable_subtree(main_thread, parent) {
+        return false;
+    }
+    // NB: A document is neither an editing host nor editable, even where its design mode is enabled.
+    if parent.node_type() == NodeType::DOCUMENT_NODE {
         return false;
     }
 
@@ -119,13 +123,10 @@ pub(crate) fn is_editing_host(main_thread: &MainThread<'_>, node: NodeRef) -> bo
     let is_child_of_design_mode_document = parent.is_some_and(|parent| {
         parent.node_type() == NodeType::DOCUMENT_NODE && is_in_editable_subtree(main_thread, parent)
     });
-    if !hosts_by_attribute && !is_child_of_design_mode_document {
-        return false;
-    }
 
-    // INTEROP: See recompute_editable_subtree_flag(). Select, optgroup and option elements are not editing hosts
-    //          either.
-    !is_select_optgroup_or_option(node)
+    // INTEROP: See recompute_editable_subtree_flag(). A contenteditable attribute does not make select, optgroup and
+    //          option elements editing hosts either.
+    is_child_of_design_mode_document || (hosts_by_attribute && !is_select_optgroup_or_option(node))
 }
 
 fn is_select_optgroup_or_option(node: NodeRef) -> bool {
@@ -174,9 +175,11 @@ pub(super) fn recompute_editable_subtree_flag(main_thread: &MainThread<'_>, node
     let is_in_editable_subtree = match state {
         Some(CONTENT_EDITABLE_STATE_TRUE | CONTENT_EDITABLE_STATE_PLAINTEXT_ONLY) => true,
         Some(CONTENT_EDITABLE_STATE_FALSE) => false,
-        _ => node
-            .parent()
-            .is_some_and(|parent| self::is_in_editable_subtree(main_thread, parent)),
+        // NB: Design mode makes only an HTML element an editing host. Below any other root, nothing is editable.
+        _ => node.parent().is_some_and(|parent| {
+            self::is_in_editable_subtree(main_thread, parent)
+                && (state.is_some() || parent.node_type() != NodeType::DOCUMENT_NODE)
+        }),
     };
 
     // INTEROP: Browsers do not let editing modify the content of select, optgroup and option elements, even if
@@ -236,15 +239,15 @@ fn recompute_editable_subtree_flags_and_repaint(main_thread: &mut MainThread<'_>
         }
     }
     let document = root.document();
-    hooks::keyboard_scroll_editability_changed(main_thread, document);
+    keyboard_scroll::editability_changed(main_thread, document);
     invalidate_after_focused_element_keyboard_input_change(main_thread, document);
 }
 
 /// Runs `change`, and brings what follows from the editability of the nodes from `root` down up to date.
 pub(crate) fn change_editability(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     root: NodeRef,
-    change: impl FnOnce(&mut MainThread<'_>),
+    change: impl FnOnce(&mut MayRunScript<'_>),
 ) {
     with_rooted_nodes(main_thread, |main_thread, elements| {
         let mut previous_read_write_states = Vec::new();
@@ -263,7 +266,7 @@ pub(crate) fn change_editability(
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#making-entire-documents-editable:-the-designmode-idl-attribute
-pub(super) fn set_design_mode(main_thread: &mut MainThread<'_>, document: NodeRef, design_mode: Utf16View<'_>) {
+pub(super) fn set_design_mode(main_thread: &mut MayRunScript<'_>, document: NodeRef, design_mode: Utf16View<'_>) {
     // 1. Let value be the given value, converted to ASCII lowercase.
 
     // 2. If value is "on" and this's design mode enabled is false, then:
@@ -287,7 +290,7 @@ pub(super) fn set_design_mode(main_thread: &mut MainThread<'_>, document: NodeRe
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#design-mode-enabled
-fn set_design_mode_enabled(main_thread: &mut MainThread<'_>, document: NodeRef, enabled: bool) {
+fn set_design_mode_enabled(main_thread: &mut MayRunScript<'_>, document: NodeRef, enabled: bool) {
     if is_in_editable_subtree(main_thread, document) == enabled {
         return;
     }

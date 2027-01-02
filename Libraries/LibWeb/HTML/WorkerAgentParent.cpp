@@ -87,14 +87,18 @@ void WorkerAgentParent::start()
     m_message_port->entangle_with(*m_outside_port);
 
     // NB: A dedicated worker always runs in the process of its owner, and the browser process picks that of a shared one.
-    auto [data_holder, parked_end_token] = MUST(m_message_port->transfer_to_worker(*m_outside_settings,
-        m_agent_type == AgentType::DedicatedWorker ? MessagePort::WorkerMayBeInOtherProcess::No : MessagePort::WorkerMayBeInOtherProcess::Yes));
+    auto [data_holder, parked_end_token] = m_message_port->transfer_to_worker(*m_outside_settings,
+        m_agent_type == AgentType::DedicatedWorker ? MessagePort::WorkerMayBeInOtherProcess::No : MessagePort::WorkerMayBeInOtherProcess::Yes);
     m_parked_end_token = parked_end_token;
 
     // FIXME: Specification says this supposed to happen in step 11 of onComplete handler defined in https://html.spec.whatwg.org/multipage/workers.html#run-a-worker
     //        but that would require introducing a new IPC message type to communicate this from the worker to its owner,
     //        so let's do it here for now.
-    m_outside_port->enable();
+    // AD-HOC: The specification enables the outside port of a new shared worker as well, but not that of one that runs
+    //         already. Script can only listen to the port of a SharedWorker once it has the object, so we leave it to
+    //         start() and onmessage to enable it, or what the worker posts until then would be lost.
+    if (m_agent_type == AgentType::DedicatedWorker)
+        m_outside_port->enable();
 
     // NB: The browser process runs steps 8 and 9 on its record of outsideSettings.
     WorkerAgentStartRequest request {
@@ -190,6 +194,7 @@ void WorkerAgentParent::terminate()
     if (auto dedicated_worker_thread_link = m_dedicated_worker_thread_link) {
         forget_agent();
         dedicated_worker_thread_link->terminate();
+        m_outside_settings->page().client().did_terminate_dedicated_worker(m_owner_token);
         return;
     }
 

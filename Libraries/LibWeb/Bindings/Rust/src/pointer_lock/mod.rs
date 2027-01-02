@@ -23,6 +23,7 @@ pub(crate) mod pointer_lock_element_extensions;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libipc_rust::wire::{Decode, Encode};
 use std::collections::HashMap;
 
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Realm, Trace, Vm};
@@ -51,8 +52,6 @@ unsafe extern "C" {
         screen_x: &mut f64,
         screen_y: &mut f64,
     );
-    fn web_pointer_lock_request(document: *mut c_void, has_transient_activation: bool);
-    fn web_pointer_lock_release(document: *mut c_void, released_by_document: bool);
     fn web_pointer_lock_did_lock(document: *mut c_void);
     fn web_pointer_lock_did_unlock(document: *mut c_void);
 }
@@ -351,20 +350,31 @@ pub(crate) fn request_pointer_lock(vm: &Vm, element: DomNode, promise: StoredPro
             promises: vec![promise],
         },
     );
-    // SAFETY: The node is a live document.
-    unsafe { web_pointer_lock_request(document.as_ptr(), has_transient_activation) };
+    let document = CppDocument::from(document.downcast().expect("it is a document"));
+    let client = document.page().client();
+    client.request_pointer_lock(&document, has_transient_activation, move |response| {
+        handle_lock_request_response(Vm::of_this_thread(), page_id, response);
+    });
 
     // 7. Return promise.
 }
 
-/// The chrome's responses to a lock request, those of Web::PointerLockResponse.
-const GRANTED: u8 = 0;
-const DENIED_WITHOUT_ACTIVATION: u8 = 1;
-const DENIED_AS_SANDBOXED: u8 = 2;
-const DENIED_AS_LOCKED_BY_ANOTHER_DOCUMENT: u8 = 3;
+/// The chrome's response to a lock request, laid out as Web::PointerLockResponse.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub(crate) enum PointerLockResponse {
+    Granted,
+    /// The page has no transient activation, and the document did not release its own last lock.
+    DeniedWithoutActivation,
+    /// The document is sandboxed from locking the pointer.
+    DeniedAsSandboxed,
+    /// A document that another page hosts has the pointer lock.
+    DeniedAsLockedByAnotherDocument,
+    Denied,
+}
 
 /// Handles the chrome's response to the page's lock request, continuing step 6.3 of requestPointerLock().
-fn handle_lock_request_response(vm: &Vm, page_id: u64, response: u8) {
+fn handle_lock_request_response(vm: &Vm, page_id: u64, response: PointerLockResponse) {
     let cx = on_main_thread(vm);
     // NB: A page has one lock request at a time, so the response is to that one. Its promises stay in the table, which
     //     the collector traces, until each has its task.
@@ -396,10 +406,9 @@ fn handle_lock_request_response(vm: &Vm, page_id: u64, response: u8) {
             .downcast()
             .is_some_and(|document| CppDocument::from(document).is_fully_active())
         && document == request_document;
-    if response != GRANTED || !element_can_lock {
-        if response == GRANTED {
-            // SAFETY: The node is a live document.
-            unsafe { web_pointer_lock_release(request_document.as_ptr(), false) };
+    if response != PointerLockResponse::Granted || !element_can_lock {
+        if response == PointerLockResponse::Granted {
+            tell_of_release(request_document, false);
         }
         // 1. If the lock request failed:
         //    1. Queue an element task on the user interaction task source, given this, to perform the following steps:
@@ -407,9 +416,9 @@ fn handle_lock_request_response(vm: &Vm, page_id: u64, response: u8) {
         //       2. Reject promise with a "NotSupportedError" DOMException.
         // NB: See steps 3, 4 and 6.1 for the errors of what the chrome decides.
         let error = match response {
-            DENIED_WITHOUT_ACTIVATION => LockRequestError::NotAllowed,
-            DENIED_AS_SANDBOXED => LockRequestError::Security,
-            DENIED_AS_LOCKED_BY_ANOTHER_DOCUMENT => LockRequestError::InvalidState,
+            PointerLockResponse::DeniedWithoutActivation => LockRequestError::NotAllowed,
+            PointerLockResponse::DeniedAsSandboxed => LockRequestError::Security,
+            PointerLockResponse::DeniedAsLockedByAnotherDocument => LockRequestError::InvalidState,
             _ => LockRequestError::LockRequestFailed,
         };
         for promise in (0..promise_count).filter_map(promise_at) {
@@ -488,8 +497,7 @@ fn exit_pointer_lock(vm: &Vm, page_id: u64, end: LockEnd) {
     // 1. The system mouse cursor must be displayed again and positioned at cursor position.
     // NB: The chrome shows the cursor again as it lets go of the pointer.
     if end != LockEnd::Lost {
-        // SAFETY: The node is a live document.
-        unsafe { web_pointer_lock_release(document.as_ptr(), end == LockEnd::ReleasedByDocument) };
+        tell_of_release(document, end == LockEnd::ReleasedByDocument);
     }
     // NB: The hover catches up with where the pointer rests, which it did not follow while the pointer was locked.
     // SAFETY: The node is a live document.
@@ -555,12 +563,18 @@ pub(crate) fn unloading_cleanup_steps(vm: &Vm, page_id: u64, document: DomNode) 
     let cx = on_main_thread(vm);
     if pending_request_document(page_id) == Some(document) {
         forget_pending_request(vm, page_id);
-        // SAFETY: The node is a live document.
-        unsafe { web_pointer_lock_release(document.as_ptr(), false) };
+        tell_of_release(document, false);
     }
     if pointer_lock_target(page_id).is_some_and(|target| node_document(target, cx) == document) {
         exit_pointer_lock(vm, page_id, LockEnd::Released);
     }
+}
+
+/// NB: A document that lost its navigable still tells of the end of its lock, so the chrome lets go of the pointer.
+fn tell_of_release(document: DomNode, released_by_document: bool) {
+    let document = document.downcast().expect("it is a document");
+    let client = CppDocument::from(document).page().client();
+    client.page_did_release_pointer_lock(released_by_document);
 }
 
 /// The page ends its pointer lock as it closes, and forgets its pending lock request, so that neither keeps a node of
@@ -569,8 +583,7 @@ fn release_pointer_lock(vm: &Vm, page_id: u64) {
     // NB: The chrome hears that the page let go of the lock it asked for.
     if let Some(document) = pending_request_document(page_id) {
         forget_pending_request(vm, page_id);
-        // SAFETY: The node is a live document.
-        unsafe { web_pointer_lock_release(document.as_ptr(), false) };
+        tell_of_release(document, false);
     }
     exit_pointer_lock(vm, page_id, LockEnd::Released);
 }

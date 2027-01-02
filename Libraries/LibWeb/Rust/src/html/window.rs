@@ -15,6 +15,7 @@ use core::ptr::NonNull;
 
 use libgc_api::Trace;
 use libgc_api::capi::GCVisitor;
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::dom::dispatch;
 use crate::dom::event_target::{EVENT_TARGET_IS_WINDOW, EventTargetRef};
@@ -23,32 +24,49 @@ use crate::dom::node_core::DocumentMember;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::prefix::EventTargetPrefix;
 use crate::dom::trace::{ForeignCellMember, WrappableMember};
-use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 
 /// Laid out as C++'s GC::Member<HTML::WindowEnvironmentSettingsObject>.
 #[derive(Trace)]
 #[repr(transparent)]
 pub struct WindowEnvironmentSettingsObjectMember(WrappableMember);
 
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 #[repr(C)]
 pub struct WindowCore {
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-document-window
+    #[snapshot(made_again = "with the document")]
     associated_document: DocumentMember,
+    #[snapshot(made_again = "with the document")]
     environment_settings_object: WindowEnvironmentSettingsObjectMember,
     /// The Window of Bindings/Rust/src/html/window.rs.
+    #[snapshot(made_again = "with the document, and the bindings answer for its fields")]
     state: ForeignCellMember,
     /// https://w3c.github.io/largest-contentful-paint/#has-dispatched-scroll-event
     // Each Window has has dispatched scroll event, a boolean which is initially set to false.
     #[gc(untraced)]
+    #[snapshot(refused = "a page that has scrolled")]
     has_dispatched_scroll_event: Cell<bool>,
 }
 
 /// The start of every HTML::Window.
+#[derive(SnapshotInParts)]
 #[repr(C)]
 pub struct WindowPrefix {
+    #[snapshot(in_parts)]
     event_target: EventTargetPrefix,
+    #[snapshot(in_parts)]
     core: WindowCore,
+}
+
+impl WindowPrefix {
+    /// # Safety
+    ///
+    /// `window` must be the start of a live HTML::Window, which the caller keeps alive for `'a`.
+    pub unsafe fn of<'a>(window: NonNull<c_void>) -> &'a Self {
+        // SAFETY: Guaranteed by the caller; every Window starts with a WindowPrefix, which Window.cpp asserts.
+        unsafe { window.cast().as_ref() }
+    }
 }
 
 impl WindowCore {
@@ -121,7 +139,7 @@ impl WindowCore {
 ///
 /// Can run script, allocate and change the tree.
 pub(crate) fn fire_a_page_transition_event(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     window: EventTargetRef,
     event_name: usize,
     persisted: bool,

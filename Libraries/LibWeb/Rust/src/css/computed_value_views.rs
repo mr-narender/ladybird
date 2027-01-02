@@ -11,15 +11,16 @@
 
 use crate::css::computed_value_types::{
     AlignmentValues, AnchorValues, AnimationValues, BackgroundValues, BorderLayoutFacts, BorderValues, BoxValues,
-    ComputedAspectRatio, ComputedGap, ComputedLengthPercentageOrAuto, ComputedSize, ComputedSizeKind,
-    ComputedStyleValueHandle, ContentValues, EffectsValues, FontValues, GridValues, InheritedListTableValues,
-    InheritedSVGValues, InheritedTextValues, InheritedUIValues, MaskValues, MiscInteractionValues, MiscLayoutValues,
-    SVGResetValues, SizingValues, SurroundValues, TextResetValues, TransformValues,
+    ComputedAspectRatio, ComputedGap, ComputedLengthPercentageOrAuto, ComputedSize, ComputedSizeKind, ContentValues,
+    EffectsValues, FontValues, GridValues, InheritedListTableValues, InheritedSVGValues, InheritedTextValues,
+    InheritedUIValues, MaskValues, MiscInteractionValues, MiscLayoutValues, SVGResetValues, SizingValues,
+    SurroundValues, TextResetValues, TransformValues,
 };
 use crate::css::computed_values::StyleBitField;
 use crate::css::css_enums::{direction, writing_mode};
 use crate::css::css_pixels::CssPixels;
 use crate::css::display::FfiDisplay;
+use crate::css::style_value::RetainedStyleValueData;
 use crate::css::style_value::StyleValueData;
 use crate::css::style_value::{CalculatedPayload, ContentPayload, CounterDefinitionsPayload};
 use crate::css::table_group_builder::group_index;
@@ -44,8 +45,7 @@ pub(crate) fn resolve_calc_to_px(calculated: *const c_void, percentage_basis: Cs
 }
 
 /// A borrowed computed `<length-percentage>`: a retained length, percentage
-/// or calculated style value read in place, the Rust twin of the C++
-/// `LengthPercentage::view` API.
+/// or calculated style value read in place.
 #[derive(Clone, Copy)]
 pub(crate) struct LengthPercentageRef<'a> {
     value: &'a StyleValueData,
@@ -54,6 +54,11 @@ pub(crate) struct LengthPercentageRef<'a> {
 impl<'a> LengthPercentageRef<'a> {
     pub(crate) fn over(value: &'a StyleValueData) -> Self {
         Self { value }
+    }
+
+    /// The value of `handle`, or none for an empty handle.
+    pub(crate) fn of(handle: &'a RetainedStyleValueData) -> Option<Self> {
+        handle.optional_data().map(Self::over)
     }
 }
 
@@ -127,6 +132,10 @@ impl LengthPercentageRef<'_> {
 
     pub(crate) fn contains_anchor_function(self) -> bool {
         matches!(self.value, StyleValueData::Calculated(calculated) if calculated.rust_calculation.node().contains_anchor_function())
+    }
+
+    pub(crate) fn references_default_anchor(self) -> bool {
+        crate::css::calc::style_value_references_default_anchor(self.value)
     }
 
     /// The value in CSS pixels, without rounding it to the precision of CssPixels, for geometry that is scaled after
@@ -229,28 +238,6 @@ impl InlineLengthPercentage {
     }
 }
 
-impl ComputedStyleValueHandle {
-    /// The lifetime is the caller's to choose: the referenced style value is
-    /// retained by whatever owns the handle, not by the handle borrow itself.
-    pub(crate) fn length_percentage<'a>(&self) -> Option<LengthPercentageRef<'a>> {
-        if self.pointer.is_null() {
-            return None;
-        }
-        // SAFETY: A non-null handle points at the retained style value owned
-        // by the node's style group payload, which outlives every reader.
-        Some(LengthPercentageRef {
-            value: unsafe { &*self.pointer.cast::<StyleValueData>() },
-        })
-    }
-
-    /// The retained style value itself, for the properties whose computed value is not a
-    /// length-percentage.
-    pub(crate) fn style_value<'a>(&self) -> Option<&'a StyleValueData> {
-        // SAFETY: As above.
-        unsafe { self.pointer.cast::<StyleValueData>().as_ref() }
-    }
-}
-
 impl ComputedSize {
     pub(crate) fn serialize(&self) -> String {
         use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
@@ -264,32 +251,23 @@ impl ComputedSize {
         match self.kind {
             ComputedSizeKind::Auto => sink.push_ascii("auto"),
             ComputedSizeKind::Calculated | ComputedSizeKind::Length | ComputedSizeKind::Percentage => {
-                // SAFETY: These computed size kinds retain a live style value.
-                let value = unsafe { &*self.value.pointer.cast::<StyleValueData>() };
-                serialize_style_value(&mut sink, value, SerializationMode::Normal);
+                serialize_style_value(&mut sink, self.value.data(), SerializationMode::Normal);
             }
             ComputedSizeKind::MinContent => sink.push_ascii("min-content"),
             ComputedSizeKind::MaxContent => sink.push_ascii("max-content"),
-            ComputedSizeKind::Stretch => {
-                if self.value.pointer.is_null() {
-                    sink.push_ascii("stretch");
-                } else {
-                    // SAFETY: A stretch size that retains a value retains its live -webkit-fill-available keyword.
-                    let value = unsafe { &*self.value.pointer.cast::<StyleValueData>() };
-                    serialize_style_value(&mut sink, value, SerializationMode::Normal);
-                }
-            }
-            ComputedSizeKind::FitContent => {
-                if self.value.pointer.is_null() {
-                    sink.push_ascii("fit-content");
-                } else {
+            ComputedSizeKind::Stretch => match self.value.optional_data() {
+                // NB: This is the keyword -webkit-fill-available.
+                Some(value) => serialize_style_value(&mut sink, value, SerializationMode::Normal),
+                None => sink.push_ascii("stretch"),
+            },
+            ComputedSizeKind::FitContent => match self.value.optional_data() {
+                Some(value) => {
                     sink.push_ascii("fit-content(");
-                    // SAFETY: A non-keyword fit-content size retains its live argument value.
-                    let value = unsafe { &*self.value.pointer.cast::<StyleValueData>() };
                     serialize_style_value(&mut sink, value, SerializationMode::Normal);
                     sink.push_ascii(")");
                 }
-            }
+                None => sink.push_ascii("fit-content"),
+            },
             ComputedSizeKind::None => sink.push_ascii("none"),
         }
         sink.into_string()
@@ -332,7 +310,7 @@ impl ComputedSize {
     /// https://drafts.csswg.org/css-values-5/#calc-size
     pub(crate) fn calc_size(&self) -> Option<&StyleValueData> {
         self.value
-            .style_value()
+            .optional_data()
             .filter(|value| crate::css::calc_size::calc_size_arguments(value).is_some())
     }
 
@@ -353,9 +331,7 @@ impl ComputedSize {
     /// The length-percentage term of a Length, Percentage or Calculated size.
     pub(crate) fn length_percentage(&self) -> LengthPercentageRef<'_> {
         debug_assert!(self.is_length_percentage());
-        self.value
-            .length_percentage()
-            .expect("computed length-percentage size lost its style value")
+        LengthPercentageRef::of(&self.value).expect("computed length-percentage size lost its style value")
     }
 
     /// The percentage the size is, as a fraction, when it is a percentage or a calculation that simplified to one.
@@ -374,7 +350,7 @@ impl ComputedSize {
         if self.calc_size().is_some() {
             return None;
         }
-        self.value.length_percentage()
+        LengthPercentageRef::of(&self.value)
     }
 
     /// The plain length or percentage the size keeps inline, if any.
@@ -399,6 +375,26 @@ impl ComputedSize {
             ComputedSizeKind::FitContent => self
                 .fit_content_available_space()
                 .map_or(CssPixels::default(), |available_space| available_space.to_px(reference)),
+        }
+    }
+
+    /// Whether the size holds an anchor function of the default anchor.
+    pub(crate) fn references_default_anchor(&self) -> bool {
+        if let Some((basis, calculation)) = self
+            .value
+            .optional_data()
+            .and_then(crate::css::calc_size::calc_size_arguments)
+        {
+            return [basis, calculation]
+                .into_iter()
+                .any(crate::css::calc::style_value_references_default_anchor);
+        }
+        match self.kind {
+            ComputedSizeKind::Calculated => self.length_percentage().references_default_anchor(),
+            ComputedSizeKind::FitContent => self
+                .fit_content_available_space()
+                .is_some_and(LengthPercentageRef::references_default_anchor),
+            _ => false,
         }
     }
 
@@ -436,11 +432,7 @@ impl ComputedLengthPercentageOrAuto {
         if self.is_auto {
             return None;
         }
-        Some(
-            self.value
-                .length_percentage()
-                .expect("non-auto computed length-percentage lost its style value"),
-        )
+        Some(LengthPercentageRef::of(&self.value).expect("non-auto computed length-percentage lost its style value"))
     }
 
     /// The plain length or percentage the value keeps inline, if any.
@@ -475,11 +467,7 @@ impl ComputedGap {
         if self.is_normal {
             return None;
         }
-        Some(
-            self.value
-                .length_percentage()
-                .expect("non-normal computed gap lost its style value"),
-        )
+        Some(LengthPercentageRef::of(&self.value).expect("non-normal computed gap lost its style value"))
     }
 
     pub(crate) fn to_px(&self, reference: CssPixels) -> CssPixels {
@@ -488,44 +476,34 @@ impl ComputedGap {
     }
 }
 
-struct SyncComputedSize(ComputedSize);
-
-// SAFETY: The shared value's handle is null, so there is no pointee to race
-// on.
-unsafe impl Sync for SyncComputedSize {}
-
-static AUTO_COMPUTED_SIZE: SyncComputedSize = SyncComputedSize(ComputedSize {
+static AUTO_COMPUTED_SIZE: ComputedSize = ComputedSize {
     kind: ComputedSizeKind::Auto,
     inline_form: InlineLengthPercentage::NONE,
     inline_value: 0,
-    value: ComputedStyleValueHandle {
-        pointer: std::ptr::null(),
-    },
-});
+    value: RetainedStyleValueData::none_static(),
+};
 
 /// A shared computed `auto` size for readers that substitute auto for a
 /// stored size.
 pub(crate) fn auto_computed_size() -> &'static ComputedSize {
-    &AUTO_COMPUTED_SIZE.0
+    &AUTO_COMPUTED_SIZE
 }
 
-static NONE_COMPUTED_SIZE: SyncComputedSize = SyncComputedSize(ComputedSize {
+static NONE_COMPUTED_SIZE: ComputedSize = ComputedSize {
     kind: ComputedSizeKind::None,
     inline_form: InlineLengthPercentage::NONE,
     inline_value: 0,
-    value: ComputedStyleValueHandle {
-        pointer: std::ptr::null(),
-    },
-});
+    value: RetainedStyleValueData::none_static(),
+};
 
 /// A shared computed `none` size for readers that substitute none for a
 /// stored size.
 pub(crate) fn none_computed_size() -> &'static ComputedSize {
-    &NONE_COMPUTED_SIZE.0
+    &NONE_COMPUTED_SIZE
 }
 
-fn counter_definitions(handle: &ComputedStyleValueHandle) -> &[crate::css::style_value::RetainedCounterDefinition] {
-    match handle.data() {
+fn counter_definitions(handle: &RetainedStyleValueData) -> &[crate::css::style_value::RetainedCounterDefinition] {
+    match handle.optional_data() {
         Some(StyleValueData::CounterDefinitions(counter_definitions_payload)) => {
             let CounterDefinitionsPayload { counter_definitions } = &**counter_definitions_payload;
             counter_definitions.as_slice()
@@ -628,6 +606,11 @@ impl QuoteTransfer {
 pub(crate) struct StyleRecordGroups(pub(in crate::css) crate::css::computed_values::StyleGroups);
 
 impl StyleRecordGroups {
+    /// Holds on to the groups, which then outlive the style record.
+    pub(crate) fn share(&self) -> crate::css::computed_values::StyleGroups {
+        self.0.clone()
+    }
+
     #[inline]
     pub(crate) fn of(groups: &crate::css::computed_values::StyleGroups) -> &Self {
         // SAFETY: The type is a transparent wrapper of the groups.
@@ -802,21 +785,21 @@ impl<'a> ComputedValuesView<'a> {
     pub(crate) fn text_emphasis_style(self) -> &'a StyleValueData {
         self.inherited_text()
             .text_emphasis_style
-            .data()
+            .optional_data()
             .expect("computed text-emphasis-style has a style value")
     }
 
     pub(crate) fn text_emphasis_position(self) -> &'a StyleValueData {
         self.inherited_text()
             .text_emphasis_position
-            .data()
+            .optional_data()
             .expect("computed text-emphasis-position has a style value")
     }
 
     pub(crate) fn block_ellipsis(self) -> &'a StyleValueData {
         self.inherited_text()
             .block_ellipsis
-            .data()
+            .optional_data()
             .expect("computed block-ellipsis has a style value")
     }
 
@@ -902,7 +885,7 @@ impl<'a> ComputedValuesView<'a> {
     /// Whether `counter-reset` names a counter counting down from its own last item, which the
     /// layout tree build cannot renumber without visiting every item again.
     pub(crate) fn counter_reset_has_reversed_counter(self) -> bool {
-        match self.content().counter_reset.data() {
+        match self.content().counter_reset.optional_data() {
             Some(StyleValueData::CounterDefinitions(counter_definitions_payload)) => {
                 let CounterDefinitionsPayload { counter_definitions } = &**counter_definitions_payload;
                 counter_definitions
@@ -916,12 +899,12 @@ impl<'a> ComputedValuesView<'a> {
 
     /// The computed `content` value.
     pub(crate) fn content_value(self) -> Option<&'a StyleValueData> {
-        self.content().content.data()
+        self.content().content.optional_data()
     }
 
     /// The computed `quotes` value.
     pub(crate) fn quotes_value(self) -> Option<&'a StyleValueData> {
-        self.inherited_list().quotes.data()
+        self.inherited_list().quotes.optional_data()
     }
 
     /// The `counter-reset` list, empty for `none`.
@@ -943,8 +926,9 @@ impl<'a> ComputedValuesView<'a> {
     /// that regenerating the content cannot renumber anything around it.
     pub(crate) fn counter_properties_are_none(self) -> bool {
         let content = self.content();
-        let is_none =
-            |handle: &ComputedStyleValueHandle| matches!(handle.data(), None | Some(StyleValueData::Keyword { .. }));
+        let is_none = |handle: &RetainedStyleValueData| {
+            matches!(handle.optional_data(), None | Some(StyleValueData::Keyword { .. }))
+        };
         is_none(&content.counter_increment) && is_none(&content.counter_reset) && is_none(&content.counter_set)
     }
 
@@ -959,7 +943,7 @@ impl<'a> ComputedValuesView<'a> {
     /// Whether `content` is a bare keyword, which is what `normal` and `none` both spell.
     pub(crate) fn content_is_keyword(self) -> bool {
         matches!(
-            self.content().content.data(),
+            self.content().content.optional_data(),
             None | Some(StyleValueData::Keyword { .. })
         )
     }
@@ -967,7 +951,7 @@ impl<'a> ComputedValuesView<'a> {
     /// Whether `content` is a list of nothing but strings: content a box can be regenerated with
     /// in place, because no counter, quote or `attr()` in it depends on where the box ends up.
     pub(crate) fn content_is_strings_only(self) -> bool {
-        let Some(StyleValueData::Content(content_payload)) = self.content().content.data() else {
+        let Some(StyleValueData::Content(content_payload)) = self.content().content.optional_data() else {
             return false;
         };
         let ContentPayload { content, .. } = &**content_payload;
@@ -1001,7 +985,7 @@ impl<'a> ComputedValuesView<'a> {
 
     fn content_quote_keywords(self) -> impl Iterator<Item = u16> + 'a {
         use crate::css::style_compute::keyword;
-        let values = match self.content().content.data() {
+        let values = match self.content().content.optional_data() {
             Some(StyleValueData::Content(content_payload)) => {
                 let ContentPayload { content, .. } = &**content_payload;
                 match content.optional_data() {
@@ -1024,10 +1008,10 @@ impl<'a> ComputedValuesView<'a> {
         })
     }
 
-    /// Whether `content` is a single image, which is what makes the element a replaced element
-    /// whose box renders that image instead of its children.
+    /// Whether `content` is a single image. Such an image replaces an element that
+    /// [`crate::layout::content_image_replaces_element`] allows it to: its box renders the image instead of its children.
     pub(crate) fn content_is_single_image(self) -> bool {
-        let Some(StyleValueData::Content(content_payload)) = self.content().content.data() else {
+        let Some(StyleValueData::Content(content_payload)) = self.content().content.optional_data() else {
             return false;
         };
         let ContentPayload { content, .. } = &**content_payload;
@@ -1245,7 +1229,7 @@ impl<'a> ComputedValuesView<'a> {
     /// so a keyword that is not `none` is `normal`.
     pub(crate) fn content_keyword_is_none(self) -> bool {
         matches!(
-            self.content().content.data(),
+            self.content().content.optional_data(),
             Some(StyleValueData::Keyword { keyword }) if *keyword == crate::css::css_enums::keyword::NONE
         )
     }
@@ -1253,7 +1237,7 @@ impl<'a> ComputedValuesView<'a> {
     /// Whether `content` computes to `normal`.
     pub(crate) fn content_keyword_is_normal(self) -> bool {
         matches!(
-            self.content().content.data(),
+            self.content().content.optional_data(),
             Some(StyleValueData::Keyword { keyword }) if *keyword == crate::css::css_enums::keyword::NORMAL
         )
     }
@@ -1262,7 +1246,7 @@ impl<'a> ComputedValuesView<'a> {
     /// glyphs are set in rather than by its first available font alone.
     pub(crate) fn line_height_is_normal(self) -> bool {
         matches!(
-            self.font().line_height.data(),
+            self.font().line_height.optional_data(),
             Some(StyleValueData::Keyword { keyword }) if *keyword == crate::css::css_enums::keyword::NORMAL
         )
     }
@@ -1270,7 +1254,7 @@ impl<'a> ComputedValuesView<'a> {
     /// Whether `list-style-type` computes to `none`, the marker that renders nothing.
     pub(crate) fn list_style_type_is_none(self) -> bool {
         matches!(
-            self.inherited_list().list_style_type.data(),
+            self.inherited_list().list_style_type.optional_data(),
             Some(StyleValueData::Keyword { keyword }) if *keyword == crate::css::css_enums::keyword::NONE
         )
     }
@@ -1302,7 +1286,7 @@ impl<'a> ComputedValuesView<'a> {
             &self.inherited_list().list_style_image,
         ]
         .into_iter()
-        .any(|image| names_loaded_image(image.data()))
+        .any(|image| names_loaded_image(image.optional_data()))
     }
 
     /// Whether `list-style-image` names an image, which a list marker then shows instead of its
@@ -1310,7 +1294,7 @@ impl<'a> ComputedValuesView<'a> {
     pub(crate) fn list_style_image_is_set(self) -> bool {
         self.inherited_list()
             .list_style_image
-            .data()
+            .optional_data()
             .is_some_and(StyleValueData::is_image)
     }
 
@@ -1544,17 +1528,11 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     pub(crate) fn x(self) -> LengthPercentageRef<'a> {
-        self.svg_reset()
-            .x
-            .length_percentage()
-            .expect("computed x lost its style value")
+        LengthPercentageRef::of(&self.svg_reset().x).expect("computed x lost its style value")
     }
 
     pub(crate) fn y(self) -> LengthPercentageRef<'a> {
-        self.svg_reset()
-            .y
-            .length_percentage()
-            .expect("computed y lost its style value")
+        LengthPercentageRef::of(&self.svg_reset().y).expect("computed y lost its style value")
     }
 
     pub(crate) fn overflow_wrap(self) -> u8 {
@@ -1579,23 +1557,17 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     pub(crate) fn text_indent(self) -> LengthPercentageRef<'a> {
-        self.inherited_text()
-            .text_indent
-            .length_percentage
-            .length_percentage()
+        LengthPercentageRef::of(&self.inherited_text().text_indent.length_percentage)
             .expect("computed text-indent lost its style value")
     }
 
     pub(crate) fn vertical_align_value(self) -> LengthPercentageRef<'a> {
-        self.box_values()
-            .vertical_align
-            .value
-            .length_percentage()
+        LengthPercentageRef::of(&self.box_values().vertical_align.value)
             .expect("computed vertical-align lost its style value")
     }
 
     pub(crate) fn has_position_anchor(self) -> bool {
-        !self.surround().position_anchor.pointer.is_null()
+        self.surround().position_anchor.optional_data().is_some()
     }
 
     /// The raw fly-string representation of the computed position-anchor

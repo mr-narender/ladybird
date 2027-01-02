@@ -59,6 +59,7 @@ fn hand_to_clock(job: impl FnOnce(&mut RenderClock) + Send + 'static) {
 }
 
 unsafe extern "C" {
+    // None of these runs script, or updates style or layout.
     fn web_dedicated_worker_thread_link_ref(link: *mut c_void);
     fn web_dedicated_worker_thread_link_unref(link: *mut c_void);
     fn web_dedicated_worker_thread_link_heard_of_display_tick(link: *mut c_void, ticked: bool);
@@ -214,14 +215,6 @@ impl RenderClock {
             return;
         };
         let answer = lane.ticks.pointer_moved(pointer);
-        self.arm_lane_for_pointer_answer(context_id, answer);
-    }
-
-    fn pointer_rests_on_moving_content(&mut self, context_id: CompositorContextId) {
-        let Some(lane) = self.pointer_lanes.get(&context_id) else {
-            return;
-        };
-        let answer = lane.ticks.pointer_rests_on_moving_content();
         self.arm_lane_for_pointer_answer(context_id, answer);
     }
 
@@ -387,14 +380,6 @@ impl render_clock_client::Handler for MessagesFromCompositor {
             input_event_id: left.input_event_id,
         };
         CLOCK.with_borrow_mut(|clock| clock.pointer_moved(left.context_id, pointer));
-        Ok(())
-    }
-
-    fn pointer_rests_on_moving_content(
-        &mut self,
-        rests: render_clock_client::messages::PointerRestsOnMovingContent,
-    ) -> Result<(), Misbehavior> {
-        CLOCK.with_borrow_mut(|clock| clock.pointer_rests_on_moving_content(rests.context_id));
         Ok(())
     }
 

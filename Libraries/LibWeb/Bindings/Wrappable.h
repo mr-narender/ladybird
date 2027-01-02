@@ -75,13 +75,13 @@ public:
     DOM::NodeClassId node_class_id() const { return static_cast<DOM::NodeClassId>(embedder_type_id()); }
 
 protected:
-    Wrappable();
-    explicit Wrappable(EmbedderTypeIdIsWritten);
-
-    virtual void visit_edges(GC::Cell::Visitor&) override;
+    Wrappable() = default;
+    explicit Wrappable(EmbedderTypeIdIsWritten tag)
+        : GC::Cell(tag)
+    {
+    }
 
 private:
-    friend class GCAllocatedWrappable;
     // NB: The weak reference to the wrapper of this object in the main world, which the Rust bindings own: they read
     //     and write it in place (Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs), and C++ only constructs and
     //     destroys it. Main-world preservation intentionally survives document navigation: an adopted node may still
@@ -91,37 +91,5 @@ private:
 };
 
 static_assert(sizeof(Wrappable) == 24);
-
-// Current LibWeb implementation objects are GC-owned. Keeping that ownership
-// and its preservation flags in a separate base lets classes migrate to other
-// ownership models individually.
-class WEB_API GCAllocatedWrappable : public Wrappable {
-    GC_CELL(GCAllocatedWrappable, Wrappable);
-
-public:
-    virtual ~GCAllocatedWrappable() override = default;
-
-protected:
-    GCAllocatedWrappable() = default;
-    explicit GCAllocatedWrappable(EmbedderTypeIdIsWritten tag)
-        : Wrappable(tag)
-    {
-    }
-
-    virtual void visit_edges(GC::Cell::Visitor&) override;
-
-    // Visits the wrappers the object preserves.
-    void visit_preserved_wrapper_edges(GC::Cell::Visitor&);
-
-private:
-    // NB: The flag of the embedder flags of the cell that says that the wrapper in the main world is preserved, which
-    //     the Rust bindings set (Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs), and which this reads to visit
-    //     the wrapper. DOM::EventTarget also keeps a flag there.
-    static constexpr u8 main_world_wrapper_is_preserved_flag = 1 << 0;
-
-    bool main_world_wrapper_is_preserved() const { return embedder_flags() & main_world_wrapper_is_preserved_flag; }
-};
-
-static_assert(sizeof(GCAllocatedWrappable) == sizeof(Wrappable));
 
 }

@@ -364,6 +364,7 @@ fn replaces_environments(opcode: OpCode) -> bool {
     matches!(
         opcode,
         OpCode::SetLexicalEnvironment
+            | OpCode::CreateFunctionEnvironment
             | OpCode::CreateLexicalEnvironment
             | OpCode::CreateVariableEnvironment
             | OpCode::CreatePrivateEnvironment
@@ -1154,12 +1155,15 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             // NB: Once an exit told us that this path does run, build the rest of the block too. Otherwise
             //     the next instruction without feedback would just exit again one instruction later. Start
             //     checking again at each successor, which the same execution need not have reached.
-            if !compile_without_feedback
+            // NB: An inlined callee has no frame for an environment of its own (see `can_inline()`).
+            let must_exit = self.function.is_virtual()
+                && matches!(decoded.instruction, Instruction::CreateFunctionEnvironment { .. });
+            if (must_exit || !compile_without_feedback)
                 && !self.instruction_has_run(decoded)
                 && !self.is_builtin_counter_update(&decoded.instruction)
                 && !self.continues_int32_switch(block_index, instruction_index)
             {
-                if self.may_speculate(ExitKind::NoFeedback) {
+                if must_exit || self.may_speculate(ExitKind::NoFeedback) {
                     let frame_state = self.eager_frame_state();
                     let exit = self.set_control(
                         Op::Exit {
@@ -1634,11 +1638,15 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
 
     /// Writes a slot's value back to frame memory if it is out of sync.
     fn sync_slot(&mut self, slot: usize) {
+        self.emit_slot_store(slot);
+        self.frame.slots[slot].in_sync = true;
+    }
+
+    fn emit_slot_store(&mut self, slot: usize) {
         let SlotState { node, in_sync } = self.frame.slots[slot];
         if !in_sync {
             let operand = self.function.layout.operand_for_tracked_index(slot);
             self.emit(Op::StoreSlot { slot: operand.raw() }, &[node], None);
-            self.frame.slots[slot].in_sync = true;
         }
     }
 
@@ -1669,7 +1677,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         }
         match self.try_build_natively(instruction)? {
             Some(flow) => Ok(flow),
-            None => self.build_by_handling(instruction),
+            None => {
+                // NB: The attempt may have read the environment that the instruction is about to replace.
+                if replaces_environments(instruction.opcode()) {
+                    self.frame.forget_environments();
+                }
+                self.build_by_handling(instruction)
+            }
         }
     }
 
@@ -1711,13 +1725,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             Instruction::JumpTrue { condition, target } | Instruction::JumpTrueLoop { condition, target } => {
                 let if_true = self.block_for_label(target)?;
                 let if_false = self.fallthrough_block()?;
-                self.build_truthiness_branch(condition, if_true, if_false)?;
+                self.build_value_branch(BranchCondition::Truthy, condition, if_true, if_false)?;
                 return Ok(Some(Flow::Ended));
             }
             Instruction::JumpFalse { condition, target } | Instruction::JumpFalseLoop { condition, target } => {
                 let if_true = self.fallthrough_block()?;
                 let if_false = self.block_for_label(target)?;
-                self.build_truthiness_branch(condition, if_true, if_false)?;
+                self.build_value_branch(BranchCondition::Truthy, condition, if_true, if_false)?;
                 return Ok(Some(Flow::Ended));
             }
             Instruction::JumpNullish {
@@ -1848,6 +1862,20 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(None);
                 }
             }
+            Instruction::CreateFunctionEnvironment {
+                dst,
+                outer,
+                this_value,
+                layout,
+                ..
+            } => {
+                let address = self.frame_field(FrameField::LexicalEnvironment)?;
+                let parent = self.emit(Op::BoxCell, &[address], Some(Repr::Tagged));
+                if !self.try_build_create_environment_in(dst, parent, this_value, layout, Op::SetLexicalEnvironment)? {
+                    return Ok(None);
+                }
+                self.write(outer, parent)?;
+            }
             Instruction::CreateLexicalEnvironment { dst, parent, layout } => {
                 if !self.try_build_create_environment(dst, Some(parent), layout)? {
                     return Ok(None);
@@ -1927,6 +1955,12 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 {
                     return Ok(None);
                 }
+            }
+            Instruction::CallWithRestArguments { arguments: [_, ..], .. }
+                if self.function.executable.rest_parameter_is_only_forwarded =>
+            {
+                self.prepare_generic_call(instruction);
+                return Ok(None);
             }
             Instruction::CallConstruct { .. } => {
                 self.prepare_generic_call(instruction);
@@ -2144,17 +2178,36 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let value = self.read(value)?;
         self.check_not_returning_virtual_arguments(value)?;
         let continuation = self.function.instructions[self.function.instruction_index].next_pc();
+        let resume = if kind == SuspendKind::Await {
+            let awaited = self.emit(Op::TryAwait, &[value], Some(Repr::Tagged));
+            let empty = self.constant(value::EMPTY);
+            let (suspend, resume) =
+                self.branch_both_ways(BranchCondition::TaggedEquals { equal: true }, &[awaited, empty]);
+            self.block = suspend;
+            Some((resume, awaited))
+        } else {
+            None
+        };
         let live = self.live_in(self.function.instruction_index + 1);
         for slot in live.iter() {
-            self.sync_slot(slot);
+            // NB: Only the path that suspends writes the frame.
+            self.emit_slot_store(slot);
         }
         self.release_slot_set(live);
-        // NB: Like the interpreter's Yield and Await, an empty value yields
-        //     `undefined`.
+
+        // NB: Like the interpreter's Yield and Await, an empty value yields undefined.
         let value = self.empty_to_undefined(value);
         self.emit(Op::Suspend { continuation, kind }, &[], None);
         self.set_control(Op::Return, &[value]);
-        Ok(Flow::Ended)
+
+        let Some((resume, awaited)) = resume else {
+            return Ok(Flow::Ended);
+        };
+        self.block = resume;
+        let completion = self.constant(value::int32(libjs_abi::CompletionType::Normal as i32));
+        self.write(Operand::from_raw(ACCUMULATOR_REGISTER), completion)?;
+        self.write(Operand::from_raw(libjs_abi::register::RETURN_VALUE), awaited)?;
+        Ok(Flow::Continue)
     }
 
     /// Builds an instruction as its handling table entry says.
@@ -2187,7 +2240,20 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     ) -> Result<(), CompileFailure> {
         let if_true = self.block_for_label(true_target)?;
         let if_false = self.block_for_label(false_target)?;
+        self.build_value_branch(condition, operand, if_true, if_false)
+    }
+
+    fn build_value_branch(
+        &mut self,
+        condition: BranchCondition,
+        operand: Operand,
+        if_true: BlockIndex,
+        if_false: BlockIndex,
+    ) -> Result<(), CompileFailure> {
         let value = self.read(operand)?;
+        if condition == BranchCondition::Truthy {
+            self.assume_no_htmldda_objects();
+        }
         self.end_with_branch(
             |if_true, if_false| Op::Branch {
                 condition,
@@ -2195,55 +2261,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 if_false,
             },
             &[value],
-            if_true,
-            if_false,
-        )
-    }
-
-    /// Branches on the truthiness of `operand`. Booleans and int32 values are
-    /// tested inline; other values go through a fallback block that calls the
-    /// runtime's `to_boolean` helper.
-    fn build_truthiness_branch(
-        &mut self,
-        operand: Operand,
-        if_true: BlockIndex,
-        if_false: BlockIndex,
-    ) -> Result<(), CompileFailure> {
-        let value = self.read(operand)?;
-        let source = self.block;
-        let frame = self.frame.clone();
-        let [true_edge, false_edge, fallback] = [(); 3].map(|()| {
-            let block = self.graph.add_block(Block {
-                predecessors: self.graph.list(&[source]),
-                ..self.graph.new_block()
-            });
-            self.order.push(block);
-            block
-        });
-        self.assume_no_htmldda_objects();
-        self.set_control(
-            Op::BranchTruthy {
-                if_true: true_edge,
-                if_false: false_edge,
-                fallback,
-            },
-            &[value],
-        );
-        for (edge, target) in [(true_edge, if_true), (false_edge, if_false)] {
-            self.block = edge;
-            self.frame.clone_from(&frame);
-            self.end_with_jump(target)?;
-        }
-        self.block = fallback;
-        self.frame = frame;
-        let boolean = self.emit(Op::ToBoolean, &[value], Some(Repr::Bool));
-        self.end_with_branch(
-            |if_true, if_false| Op::Branch {
-                condition: BranchCondition::Bool,
-                if_true,
-                if_false,
-            },
-            &[boolean],
             if_true,
             if_false,
         )
@@ -2286,30 +2303,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             } else {
                 (if_true, if_false)
             };
-            let if_true = self.block_for_label(if_true)?;
-            let if_false = self.block_for_label(if_false)?;
-            self.build_truthiness_branch(src, if_true, if_false)?;
+            self.build_tag_branch(BranchCondition::Truthy, src, if_true, if_false)?;
             return Ok(Flow::Ended);
         }
         let value = self.read(src)?;
-        let source = self.block;
-        let frame = self.frame.clone();
-        let [true_block, false_block, fallback] = [(); 3].map(|()| self.add_block_after(source));
         self.assume_no_htmldda_objects();
-        self.set_control(
-            Op::BranchTruthy {
-                if_true: true_block,
-                if_false: false_block,
-                fallback,
-            },
-            &[value],
-        );
-
-        self.block = fallback;
-        let boolean = self.emit(Op::ToBoolean, &[value], Some(Repr::Bool));
-        let (fallback_true_block, fallback_false_block) = self.branch_both_ways(BranchCondition::Bool, &[boolean]);
-        self.join_blocks(&[true_block, false_block, fallback_true_block, fallback_false_block]);
-        self.frame = frame;
+        let (true_block, false_block) = self.branch_both_ways(BranchCondition::Truthy, &[value]);
+        self.join_blocks(&[true_block, false_block]);
 
         let (truthy, falsy) = if negate {
             (value::FALSE, value::TRUE)
@@ -2318,7 +2318,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         };
         let truthy = self.constant(truthy);
         let falsy = self.constant(falsy);
-        let result = self.add_phi(&[truthy, falsy, truthy, falsy]);
+        let result = self.add_phi(&[truthy, falsy]);
         self.write(dst, result)?;
         Ok(Flow::Continue)
     }

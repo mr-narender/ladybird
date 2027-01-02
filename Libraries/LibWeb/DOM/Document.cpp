@@ -23,6 +23,7 @@
 #include <AK/Utf16StringBuilder.h>
 #include <AK/Utf16View.h>
 #include <AK/Utf8View.h>
+#include <LibCore/EventLoop.h>
 #include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibFetch/Loader/ContentBlocker.h>
@@ -31,7 +32,6 @@
 #include <LibGC/RootHashMap.h>
 #include <LibGC/RootVector.h>
 #include <LibHTTP/Cookie/Cookie.h>
-#include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibURL/Origin.h>
 #include <LibURL/Parser.h>
 #include <LibURL/RustIntegration.h>
@@ -42,7 +42,6 @@
 #include <LibWeb/CSS/ProcessStyleData.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
-#include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
@@ -67,33 +66,18 @@
 #include <LibWeb/HTML/HTMLAreaElement.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
-#include <LibWeb/HTML/HTMLFieldSetElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
-#include <LibWeb/HTML/HTMLHeadElement.h>
-#include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/HTMLLabelElement.h>
-#include <LibWeb/HTML/HTMLLegendElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
-#include <LibWeb/HTML/HTMLMetaElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
-#include <LibWeb/HTML/HTMLTableCaptionElement.h>
-#include <LibWeb/HTML/HTMLTableCellElement.h>
-#include <LibWeb/HTML/HTMLTableColElement.h>
-#include <LibWeb/HTML/HTMLTableElement.h>
-#include <LibWeb/HTML/HTMLTableRowElement.h>
-#include <LibWeb/HTML/HTMLTableSectionElement.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
-#include <LibWeb/HTML/HTMLTitleElement.h>
-#include <LibWeb/HTML/History.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
 #include <LibWeb/HTML/NavigationParams.h>
-#include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Parser/RustUtf16View.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -127,7 +111,6 @@
 #include <LibWeb/WebExtensions/ExtensionAPI.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/Bindings/CSS.h>
 #include <LibWebCommon/Bindings/Document.h>
@@ -147,6 +130,9 @@ extern "C" {
 // Defined in Rust/src/dom/document_loading.rs.
 void rust_dom_document_populate_with_html_head_and_body(Document&);
 
+// Defined in Bindings/Rust/src/web_authentication/ceremony.rs.
+void web_authentication_document_is_going_away(Document&);
+
 // Defined in Bindings/Rust/src/html/history_step_application.rs.
 void web_rust_update_document_for_history_step_application(Document*, HTML::SessionHistoryEntry*, bool do_not_reactivate, u64 script_history_length, u64 script_history_index, HTML::NavigationType const*, ReadonlySpan<HTML::SessionHistoryEntry*> const* entries_for_navigation_api, HTML::SessionHistoryEntry* previous_entry_for_activation, bool previous_entry_for_activation_document_is_initial_about_blank, URL::FFI::FfiOrigin const* initiator_origin, RustFFI::UserNavigationInvolvement const*);
 
@@ -154,7 +140,7 @@ void web_rust_update_document_for_history_step_application(Document*, HTML::Sess
 bool web_rust_paint_timing_has_reported_paint(Document const&, bool contentful);
 
 // Defined in Bindings/Rust/src/html/history.rs.
-void* web_rust_document_history(Document*);
+void web_rust_document_set_history_index_and_length(Document*, u64 index, u64 length);
 
 // Defined in Bindings/Rust/src/view_transition/document_view_transitions.rs.
 bool web_rust_document_has_active_view_transition(Document const&);
@@ -441,13 +427,6 @@ Optional<CSSPixelSize> Document::size_of_content() const
     return size;
 }
 
-void Document::finalize()
-{
-    Layout::RustFFI::rust_dom_document_finalize(this);
-    Base::finalize();
-    HTML::main_thread_event_loop().unregister_document({}, *this);
-}
-
 // Defined in Bindings/Rust/src/selection/selection.rs.
 extern "C" void web_dom_document_create_selection(Document&);
 
@@ -473,6 +452,7 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_font_computer);
 
     visitor.visit(m_devtools_console);
+    visitor.visit(m_steps_that_load_saved_page);
 }
 
 bool Document::content_blocking_enabled() const
@@ -515,29 +495,6 @@ void Document::update_highlight_states_if_needed(Layout::BegunRead const& read)
     RustFFI::rust_dom_update_highlight_states_if_needed(this, &read);
 }
 
-// NB: The document open steps run these steps of LibWeb, see Bindings/Rust/src/dom/document.rs.
-void Document::erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated()
-{
-    if (auto* window = as_if<HTML::Window>(*relevant_global_event_target()); window && &window->associated_document() == this)
-        window->erase_all_event_listeners_and_handlers();
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-defaultview
-GC::Ptr<HTML::WindowProxy> Document::default_view()
-{
-    // If this's browsing context is null, then return null.
-    if (!browsing_context())
-        return {};
-
-    // 2. Return this's browsing context's WindowProxy object.
-    return browsing_context()->window_proxy();
-}
-
-GC::Ptr<HTML::WindowProxy const> Document::default_view() const
-{
-    return const_cast<Document*>(this)->default_view();
-}
-
 // https://dom.spec.whatwg.org/#concept-document-origin
 URL::Origin Document::origin() const
 {
@@ -572,21 +529,6 @@ Element* Document::document_element()
             return element;
     }
     return nullptr;
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#the-html-element-2
-HTML::HTMLHtmlElement* Document::html_element()
-{
-    // The html element of a document is its document element, if it's an html element, and null otherwise.
-    auto* html = document_element();
-    return as_if<HTML::HTMLHtmlElement>(html);
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#the-title-element-2
-// NB: libweb_rust finds the title element, see Rust/src/html/title.rs.
-GC::Ptr<HTML::HTMLTitleElement> Document::title_element()
-{
-    return static_cast<HTML::HTMLTitleElement*>(const_cast<Node*>(RustFFI::rust_html_document_title_element(this)));
 }
 
 void Document::update_has_mutation_listener()
@@ -745,6 +687,13 @@ KnownLayoutStaleness Document::known_layout_staleness() const
     return RustFFI::rust_dom_document_known_layout_staleness(this);
 }
 
+double Document::device_pixels_per_css_pixel() const
+{
+    if (auto navigable = this->navigable())
+        return navigable->device_pixels_per_css_pixel();
+    return page().client().device_pixels_per_css_pixel();
+}
+
 void Document::record_style_environment_change(StyleEnvironmentChange changes)
 {
     CSS::StyleEngineFFI::rust_css_record_style_environment_change(this, to_underlying(changes));
@@ -763,7 +712,7 @@ Layout::RustFFI::PaintPreparationFacts Document::paint_preparation_facts()
     if (!layout_is_known_stale())
         m_force_dark_applied_to_visual_contexts = navigable && navigable->force_dark_applies_to_active_document();
     return {
-        .device_pixels_per_css_pixel = page().client().device_pixels_per_css_pixel(),
+        .device_pixels_per_css_pixel = device_pixels_per_css_pixel(),
         .device_viewport_size = navigable ? navigable->viewport_size_in_device_pixels() : Gfx::IntSize {},
         .force_dark = m_force_dark_applied_to_visual_contexts,
     };
@@ -852,7 +801,6 @@ void RustFFI::web_dom_document_request_rendering_update(Node* node)
 void RustFFI::web_dom_document_will_change_focused_area(Node* node)
 {
     auto& document = as<Document>(*node);
-    document.page().invalidate_compositor_keyboard_scroll_state_for_document(document);
     auto navigable = document.navigable();
     if (auto pointers = navigable ? navigable->event_handler().pointers_if_created() : nullptr)
         web_page_pointers_forget_keyboard_activation_target(*pointers);
@@ -910,43 +858,35 @@ void Document::navigate_focus_sequentially_from_container(Node& container, bool 
     RustFFI::rust_html_navigate_focus_sequentially_from_container(&container, forward);
 }
 
-bool Document::selection_is_eligible_for_text_fragment_generation(Range const& range) const
+Optional<URL::URL> Document::generate_text_fragment_url(Range const& range) const
 {
-    return RustFFI::rust_html_selection_is_eligible_for_text_fragment_generation(this, &range);
+    URL::URL url;
+    if (!RustFFI::rust_html_generate_text_fragment_url(this, &range, &url, URL::URL::set_from_rust_callback))
+        return {};
+    return url;
 }
 
-// https://wicg.github.io/scroll-to-text-fragment/#generating-text-fragment-directives
-Optional<URL::URL> Document::generate_text_fragment_url(Range const& range, URL::URL const& current_url)
+void Document::load_saved_page_once_loaded(GC::Ref<GC::Function<void()>> steps)
 {
-    if (!selection_is_eligible_for_text_fragment_generation(range))
-        return {};
-
-    update_layout(UpdateLayoutReason::DocumentFindMatchingText);
-    Layout::ForcedReadScope read { *this };
-    auto const& fragment = current_url.fragment();
-    auto result = current_url;
-    auto generated = RustFFI::rust_html_generate_text_fragment(
-        this, render_host(), read, &range,
-        fragment.has_value() ? fragment->bytes().data() : nullptr, fragment.has_value() ? fragment->bytes().size() : 0,
-        fragment.has_value(), &result,
-        [](void* context, u8 const* bytes, size_t length) {
-            static_cast<URL::URL*>(context)->set_fragment(StringView { bytes, length });
-        });
-    if (!generated)
-        return {};
-    return result;
+    m_steps_that_load_saved_page = steps;
 }
 
-// https://drafts.csswg.org/cssom-view-1/#scroll-to-the-beginning-of-the-document
-void RustFFI::web_dom_document_scroll_to_the_beginning(Node* document)
+void Document::did_load_saved_page()
 {
-    // FIXME: Actually implement this algorithm
-    if (auto navigable = document->navigable())
-        navigable->store_scroll_offset({ .node_id = document->unique_id(), .kind = Web::AsyncScrollNodeKind::Viewport }, { 0, 0 }, HTML::CompositorScrollRequest::ProgrammaticJump);
+    m_steps_that_load_saved_page = nullptr;
+    // NB: Otherwise, it does once it is loaded.
+    if (readiness() == HTML::DocumentReadyState::Complete)
+        report_finished_loading();
 }
 
 void Document::report_finished_loading()
 {
+    if (m_steps_that_load_saved_page) {
+        // NB: The steps that finish loading the document are still on the stack.
+        Core::deferred_invoke([steps = GC::make_root(*m_steps_that_load_saved_page)] { steps->function()(); });
+        return;
+    }
+
     auto navigable = this->navigable();
     if (navigable)
         navigable->restore_pending_persisted_state_for_completed_document(*this);
@@ -986,29 +926,21 @@ void Document::completely_finish_loading()
 
 Utf16String Document::cookie_string()
 {
-    if (m_cookie_version_index.has_value()) {
-        if (m_cookie_version == page().client().page_did_request_document_cookie_version(*m_cookie_version_index))
-            return m_cookie;
-    }
+    if (m_cookie_version_index.has_value()
+        && m_cookie_version == page().client().page_did_request_document_cookie_version(*m_cookie_version_index)
+        && (!m_cookie_expiry.has_value() || UnixDateTime::now() <= *m_cookie_expiry))
+        return m_cookie;
 
-    auto [cookie_version, cookie] = page().client().page_did_request_cookie(relevant_settings_object().id(), url(), HTTP::Cookie::Source::NonHttp);
+    auto [cookie_version, cookie, earliest_expiry] = page().client().page_did_request_cookie(relevant_settings_object().id(), url(), HTTP::Cookie::Source::NonHttp);
 
     if (cookie_version.has_value()) {
         m_cookie_version = *cookie_version;
+        m_cookie_expiry = earliest_expiry;
         m_cookie = Utf16String::from_utf8(cookie);
         return m_cookie;
     }
 
     return Utf16String::from_utf8(cookie);
-}
-
-void Document::receive_set_cookie_string(Utf16View set_cookie_string)
-{
-    auto set_cookie_string_utf8 = MUST(set_cookie_string.to_utf8());
-    if (auto cookie = HTTP::Cookie::parse_cookie(url(), set_cookie_string_utf8); cookie.has_value()) {
-        page().client().page_did_set_cookie(relevant_settings_object().id(), url(), cookie.value(), HTTP::Cookie::Source::NonHttp);
-        reset_cookie_version();
-    }
 }
 
 bool Document::is_cookie_averse() const
@@ -1096,14 +1028,9 @@ void Document::set_window(HTML::Window& window)
     m_document_core.window = &window;
 }
 
-GC::Ref<HTML::History> Document::history()
+void Document::set_history_index_and_length(u64 index, u64 length)
 {
-    return *static_cast<HTML::History*>(web_rust_document_history(this));
-}
-
-GC::Ref<HTML::History> Document::history() const
-{
-    return const_cast<Document*>(this)->history();
+    web_rust_document_set_history_index_and_length(this, index, length);
 }
 
 NonnullRefPtr<HTML::PolicyContainer> Document::policy_container() const
@@ -1124,14 +1051,6 @@ Vector<GC::Root<HTML::Navigable>> Document::descendant_navigables() const
 {
     Vector<GC::Root<HTML::Navigable>> navigables;
     RustFFI::rust_dom_document_descendant_navigables(this, &navigables, HTML::append_navigable);
-    return navigables;
-}
-
-// https://html.spec.whatwg.org/multipage/document-sequences.html#inclusive-descendant-navigables
-Vector<GC::Root<HTML::Navigable>> Document::inclusive_descendant_navigables() const
-{
-    Vector<GC::Root<HTML::Navigable>> navigables;
-    RustFFI::rust_dom_document_inclusive_descendant_navigables(this, &navigables, HTML::append_navigable);
     return navigables;
 }
 
@@ -1208,7 +1127,7 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
         WebExtensions::document_is_going_away(*this);
         WebExtensions::document_stopped_being_active(*this);
 
-        page().client().page_did_cancel_web_authentication_requests_of_document(id());
+        web_authentication_document_is_going_away(*this);
         return;
     case TellObserversDocumentBecameInactive:
         notify_each_document_observer([&](auto const& document_observer) {
@@ -1568,11 +1487,6 @@ void Document::exit_fullscreen(HTML::CrossProcessId const& requesting_navigable_
     web_page_exit_fullscreen(*this, requesting_navigable_id);
 }
 
-void Document::set_allow_declarative_shadow_roots(HTML::HTMLParser::AllowDeclarativeShadowRoots allow)
-{
-    set_loading_flag(RustFFI::DocumentLoadingFlag::AllowDeclarativeShadowRoots, allow == HTML::HTMLParser::AllowDeclarativeShadowRoots::Yes);
-}
-
 // Returns the bounds of the current text caret in CSS pixels, relative to the viewport of the page.
 Optional<CSSPixelRect> Document::current_caret_rect()
 {
@@ -1635,58 +1549,11 @@ void Document::node_navigable_did_change(GC::Ptr<HTML::Navigable> previous_navig
     }
 }
 
-void Document::set_needs_repaint(InvalidateDisplayList should_invalidate_display_list)
-{
-    set_needs_to_record_display_list(should_invalidate_display_list);
-    request_frame_for_pending_repaint();
-}
-
 RenderingStats& Document::ensure_rendering_stats() const
 {
     if (!m_rendering_stats)
         m_rendering_stats = make<RenderingStats>();
     return *m_rendering_stats;
-}
-
-void Document::request_frame_for_pending_repaint()
-{
-    auto navigable = this->navigable();
-    if (!navigable) {
-        // NB: SVG image documents only have a navigable while being rendered. A resource that finishes
-        //     loading between renders must still invalidate the image's cached rendering and notify its clients.
-        if (page().client().is_svg_page_client()) {
-            RustFFI::web_dom_document_request_rendering_update(this);
-        }
-        return;
-    }
-
-    navigable->set_needs_repaint();
-
-    // A local root's frames come from its page, whether it is the traversable or another process hosts its parent.
-    if (navigable->is_local_root()) {
-        RustFFI::web_dom_document_request_rendering_update(this);
-        return;
-    }
-
-    if (auto container = navigable->container())
-        container->document().request_frame_for_pending_repaint();
-}
-
-void Document::schedule_full_accumulated_visual_context_rebuild(Layout::RustFFI::VisualContextUpdateScope scope)
-{
-    if (auto* host = render_host_if_created())
-        Layout::RustFFI::render_state_visual_context_request_full_rebuild(host, scope);
-    set_needs_repaint(InvalidateDisplayList::No);
-}
-
-void Document::set_needs_to_record_display_list(InvalidateDisplayList invalidate)
-{
-    if (invalidate == InvalidateDisplayList::No)
-        return;
-    if (auto* host = render_host_if_created(); host && invalidate == InvalidateDisplayList::PaintCommandsAndHitTestList)
-        Layout::RustFFI::document_host_forget_hit_test_items(host);
-    if (auto navigable = this->navigable())
-        navigable->set_needs_to_record_display_list();
 }
 
 bool Document::record_display_list(Layout::BegunRead const& read, HTML::PaintConfig config, Painting::PaintCommandCacheMode cache_mode)
@@ -1751,7 +1618,7 @@ void Document::set_caret_hit_test_debug_rect(Optional<CSSPixelRect> rect)
         return;
 
     m_caret_hit_test_debug_rect = rect;
-    set_needs_repaint(InvalidateDisplayList::PaintCommands);
+    CSS::StyleEngineFFI::rust_css_request_document_repaint(this, CSS::StyleEngineFFI::DisplayListInvalidation::PaintCommands);
     RustFFI::web_dom_document_request_rendering_update(this);
 }
 
@@ -1777,11 +1644,6 @@ GC::Ptr<HTML::CustomElementRegistry> Document::custom_element_registry() const
     // 3. Return this’s custom element registry.
 }
 
-void Document::set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry> custom_element_registry)
-{
-    RustFFI::rust_html_set_custom_element_registry_of_document(this, custom_element_registry.ptr());
-}
-
 Utf16String Document::dump_display_list(Painting::DisplayListDumpOptions const& options)
 {
     Layout::ForcedReadScope read { *this };
@@ -1791,7 +1653,7 @@ Utf16String Document::dump_display_list(Painting::DisplayListDumpOptions const& 
         return "No paintable"_utf16;
 
     if (Layout::RustFFI::render_state_has_visual_context_tree(render_host(), read))
-        schedule_full_accumulated_visual_context_rebuild(Layout::RustFFI::VisualContextUpdateScope::FreshTree);
+        CSS::StyleEngineFFI::rust_css_rebuild_visual_contexts(this);
 
     HTML::PaintConfig config { .records_whole_document = true, .notes_record_origins = options.owners || options.text || options.jsonl };
     if (!record_display_list(read, config, Painting::PaintCommandCacheMode::ReadOnly))
@@ -1802,7 +1664,7 @@ Utf16String Document::dump_display_list(Painting::DisplayListDumpOptions const& 
 
 bool Document::prepare_to_record_element(Layout::BegunRead const& read, Element& element)
 {
-    if (!has_committed_viewport_box() || !page().has_compositor_host() || !element.is_rendered())
+    if (!has_committed_viewport_box() || !page().has_compositor_host())
         return false;
 
     update_highlight_states_if_needed(read);
@@ -1824,7 +1686,7 @@ Optional<Painting::ElementSnapshot> Document::snapshot_element(Element& element,
     Layout::ForcedReadScope read { *this };
     update_layout(UpdateLayoutReason::RasterizeElement);
 
-    if (!prepare_to_record_element(read, element))
+    if (!element.is_rendered() || !prepare_to_record_element(read, element))
         return {};
     return Painting::snapshot_element(read, element, maximum_size, point_in_viewport);
 }
@@ -1832,6 +1694,7 @@ Optional<Painting::ElementSnapshot> Document::snapshot_element(Element& element,
 void Document::capture_view_transition_image(Element& element, bool is_document_element, void* image)
 {
     Layout::ForcedReadScope read { *this };
+    // NB: The image may be of a pseudo-element, which can have a box where its element has none.
     if (prepare_to_record_element(read, element))
         Painting::capture_view_transition_image(read, element, is_document_element, image);
 }
@@ -1877,8 +1740,6 @@ namespace Web::DOM {
 // of Document run, see Bindings/Rust/src/dom/document.rs.
 extern "C" {
 Document* web_dom_document_entry_document();
-void web_dom_document_erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated(Document*);
-void web_dom_document_set_was_initial_about_blank_opened(Document*);
 void web_dom_document_set_navigation_id_for_webdriver_bidi_for_open(Document*);
 }
 
@@ -1891,20 +1752,30 @@ Document* web_dom_document_entry_document()
     return &entry_window->associated_document();
 }
 
-void web_dom_document_erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated(Document* document)
-{
-    document->erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated();
-}
-
-void web_dom_document_set_was_initial_about_blank_opened(Document* document)
-{
-    HTML::relevant_window(*document).navigation()->set_was_initial_about_blank_opened();
-}
-
 void web_dom_document_set_navigation_id_for_webdriver_bidi_for_open(Document* document)
 {
     if (WebDriver::BiDi::is_active())
         document->set_during_loading_navigation_id_for_webdriver_bidi(Utf16String::from_utf8(generate_random_uuid()));
+}
+
+}
+
+namespace Web::DOM {
+
+// Called by Bindings/Rust/src/snapshot/document.rs.
+extern "C" char const* web_dom_document_what_no_file_has(Document&);
+
+// What no file of a saved page has of the members that the document and its settings object have in C++, or null. The
+// navigation to the loaded page gives its document the others, which have to do with the browser around the page.
+char const* web_dom_document_what_no_file_has(Document& document)
+{
+    if (document.is_pdf_viewer())
+        return "a PDF file";
+    if (!document.web_extension_contexts().is_empty())
+        return "a script of an extension";
+    if (document.relevant_settings_object().active_service_worker.has_value())
+        return "a page that a service worker controls";
+    return nullptr;
 }
 
 }
@@ -1915,22 +1786,8 @@ namespace Web::DOM {
 extern "C" {
 
 // Called by Bindings/Rust/src/html/history_step_application.rs.
-void web_dom_document_restore_persisted_state(Document*, HTML::SessionHistoryEntry*, bool suppress_scrolling);
-void web_dom_document_schedule_persisted_state_restoration_retry(Document*, HTML::SessionHistoryEntry*);
 void web_dom_document_invoke_webdriver_bidi_navigation_committed(Document*);
 void web_dom_document_is_ready_for_webdriver_bidi_scripts(Document*);
-
-void web_dom_document_restore_persisted_state(Document* document, HTML::SessionHistoryEntry* entry, bool suppress_scrolling)
-{
-    if (auto navigable = document->navigable())
-        navigable->restore_persisted_state_from_session_history_entry(*entry, suppress_scrolling);
-}
-
-void web_dom_document_schedule_persisted_state_restoration_retry(Document* document, HTML::SessionHistoryEntry* entry)
-{
-    if (auto navigable = document->navigable())
-        navigable->schedule_persisted_state_restoration_retry(*entry);
-}
 
 void web_dom_document_invoke_webdriver_bidi_navigation_committed(Document* document)
 {
@@ -1979,33 +1836,24 @@ bool web_dom_document_answer_lifecycle_query(Node* document, DocumentLifecycleQu
     return as<Document>(*document).answer_lifecycle_query(query);
 }
 
-void web_dom_document_report_scroll_offset(Node* document, AsyncScrollNodeStableID const* id, CSSPixelPoint offset)
-{
-    if (auto navigable = as<Document>(*document).navigable())
-        navigable->store_scroll_offset(*id, offset, HTML::CompositorScrollRequest::OffsetReport);
-}
-
 bool web_dom_document_layout_step(Node* document, DocumentLayoutStep step)
 {
     return as<Document>(*document).take_layout_step(step);
 }
 
-void web_dom_document_viewport_and_page_facts(Node* node, ViewportAndPageFacts* facts)
+void web_dom_document_page_scales(Node* node, PageScales* scales)
 {
     auto& document = as<Document>(*node);
-    auto& client = document.page().client();
-    facts->device_pixels_per_css_pixel = client.device_pixels_per_css_pixel();
-    facts->zoom_level = client.zoom_level();
-    auto viewport = document.viewport_rect();
-    facts->viewport_x = viewport.x().raw_value();
-    facts->viewport_y = viewport.y().raw_value();
-    facts->viewport_width = viewport.width().raw_value();
-    facts->viewport_height = viewport.height().raw_value();
+    scales->device_pixels_per_css_pixel = document.device_pixels_per_css_pixel();
+    scales->zoom_level = document.page().client().zoom_level();
 }
 
-double web_dom_document_device_pixels_per_css_pixel_for_style(Node* document)
+double web_dom_document_device_pixels_per_css_pixel_for_style(Node* node)
 {
-    return as<Document>(*document).page().client().device_pixels_per_css_pixel_for_style();
+    auto& document = as<Document>(*node);
+    if (auto navigable = document.navigable())
+        return navigable->device_pixels_per_css_pixel_for_style();
+    return document.page().client().device_pixels_per_css_pixel_for_style();
 }
 
 bool web_dom_document_cancel_navigation_fetch(Node* document)

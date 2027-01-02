@@ -13,14 +13,14 @@
 
 use crate::css::css_pixels::CssPixels;
 use crate::css::state_invalidation::invalidate_after_validity_change;
-use crate::dom::bindings::OnMainThreadByContract;
+use crate::dom::bindings::{OnMainThread, OnMainThreadByContract, main_thread_and_node};
 use crate::dom::character_data::word_segmenter;
 use crate::dom::cssom_view::{self, LayoutMetric, ScrollBox, host_of};
 use crate::dom::dispatch;
 use crate::dom::document::{UpdateLayoutReason, update_layout_if_needed_for_node};
 use crate::dom::element_factory::create_element_in_html_namespace;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks;
+use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN;
 use crate::dom::node_object_hooks::with_temporary_execution_context;
@@ -38,6 +38,7 @@ use crate::editing::history;
 use crate::editing::history::UndoStepCategory;
 use crate::html::autocomplete::credential_type_is_webauthn;
 use crate::html::data_list_suggestions::show_data_list_suggestions;
+use crate::html::focus::focused_area;
 use crate::html::html_text_area_element;
 use crate::html::input::has_newline;
 use crate::html::input_shadow_tree;
@@ -53,6 +54,7 @@ use crate::html::text_control::TEXT_CONTROL_CURSOR_REVEAL_IN_NEXT_RENDERING_UPDA
 use crate::html::text_control::TEXT_CONTROL_DIRTY_VALUE;
 use crate::html::text_control::TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE;
 use crate::html::text_control::TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS;
+use crate::html::text_control::is_text_control;
 use crate::html::text_control::relevant_value;
 use crate::html::text_control::reveal_cursor_after_edit;
 use crate::html::text_control::selection_was_changed;
@@ -69,11 +71,12 @@ use crate::selection::caret_navigation::move_caret_for_editing;
 use crate::selection::caret_navigation::should_continue_beyond_word;
 use crate::selection::caret_navigation::{SelectionDirection, text_location_after_character_step};
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use libwebcommon_rust::infra::strings::normalize_newlines;
 
 /// The text node that shows the value of `control`, which an input element that makes it only when it is needed makes
 /// here.
-fn ensure_text_node(main_thread: &mut MainThread<'_>, control: NodeRef) -> Option<NodeRef> {
+fn ensure_text_node(main_thread: &mut MayRunScript<'_>, control: NodeRef) -> Option<NodeRef> {
     if control.class_id() == NodeClassId::HTMLInputElement {
         return input_shadow_tree::ensure_text_node(main_thread, control);
     }
@@ -117,14 +120,14 @@ pub(crate) fn web_authentication_field_received_focus(
     }
 }
 
-/// Notes that a request with conditional mediation started while `control`, an input or textarea element, has the
-/// focus, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_conditional_web_authentication_request_started(control: EntryNode<'_>) {
-    let (mut main_thread, control) = control.enter();
+/// Notes that a request with conditional mediation started in `document`.
+pub fn conditional_web_authentication_request_started(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
     // NB: A page can start its request when the user is already in the control, such as from the focus event. The
     //     browser process heard of the focus before it had a request to offer credentials for, so it hears again.
-    if text_control_core(&control).has(TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS) {
+    if let Some(control) = focused_area(document).filter(is_text_control)
+        && text_control_core(&control).has(TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS)
+    {
         user_interacted_with_web_authentication_field(&mut main_thread, control);
     }
 }
@@ -152,7 +155,7 @@ fn text_with_normalized_line_breaks(control: NodeRef, data: ak::Utf16StringUnits
 
 /// Inserts `data` in place of the selection of `control`, as the user does, with the input type `input_type`.
 pub(crate) fn handle_insert(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     control: NodeRef,
     input_type: &ak::Utf16FlyString,
     data: &ak::Utf16String,
@@ -165,7 +168,7 @@ pub(crate) fn handle_insert(
 // OPTIMIZATION: Only the part of `data` that fits the maximum length is copied, and nothing where it all fits in a
 //               string the caller has.
 pub(crate) fn handle_insert_of_units(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     control: NodeRef,
     input_type: &ak::Utf16FlyString,
     data: ak::Utf16StringUnits<'_>,
@@ -281,7 +284,7 @@ pub(crate) fn handle_insert_of_units(
 /// selection, or where it is collapsed, the grapheme cluster, the word or the rest of the line next to it that the
 /// input type names. None where there is nothing to delete.
 pub(crate) fn deletion_target_range(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     control: NodeRef,
     input_type: &ak::Utf16FlyString,
 ) -> Option<(usize, usize)> {
@@ -365,7 +368,7 @@ fn end_of_line(value: ak::Utf16StringUnits<'_>, offset: usize) -> usize {
 
 /// Deletes the part of the value of `control` that deleting with the input type `input_type` removes, as the user
 /// does.
-pub(crate) fn handle_delete(main_thread: &mut MainThread<'_>, control: NodeRef, input_type: &ak::Utf16FlyString) {
+pub(crate) fn handle_delete(main_thread: &mut MayRunScript<'_>, control: NodeRef, input_type: &ak::Utf16FlyString) {
     let Some(text_node) = text_node(&control) else {
         return;
     };
@@ -408,7 +411,7 @@ pub(crate) fn handle_delete(main_thread: &mut MainThread<'_>, control: NodeRef, 
 /// What a user edit with the input type `input_type` and the data `data` did to `control`, whose relevant value was
 /// `previous_value` and the data of whose text node `text_node` was `previous_data` before it.
 fn did_edit_text_node(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     control: NodeRef,
     text_node: NodeRef,
     input_type: &ak::Utf16FlyString,
@@ -469,7 +472,7 @@ pub(crate) fn will_fire_user_edit_input_event(main_thread: &mut MainThread<'_>, 
 }
 
 /// Finishes a user edit of the text control `control` after its input event fired.
-fn did_fire_user_edit_input_event(main_thread: &mut MainThread<'_>, control: NodeRef) {
+fn did_fire_user_edit_input_event(main_thread: &mut MayRunScript<'_>, control: NodeRef) {
     let document = control.document();
     let services = page::editing_services(document);
     // OPTIMIZATION: Neither service does anything while the page can neither check spelling nor suggest text.
@@ -486,7 +489,7 @@ fn did_fire_user_edit_input_event(main_thread: &mut MainThread<'_>, control: Nod
 /// Applies `command`, one that makes sense for plain text, with `value`, to the text control `control`, as
 /// execCommand() does where a text control has the focus.
 pub(crate) fn edit_text_control(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     control: NodeRef,
     command: EditingCommand,
     value: &ak::Utf16String,
@@ -539,7 +542,7 @@ const TEXT_AFFINITY_UPSTREAM: u8 = 1;
 /// Moves the selection end of `control` to `offset`, with the affinity `affinity`, a TEXT_AFFINITY_*, and its start
 /// along with it where `collapse` says so.
 pub(crate) fn move_selection_end_to(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     control: NodeRef,
     offset: u32,
     affinity: u8,
@@ -593,7 +596,7 @@ fn to_offset(offset: usize) -> u32 {
 /// Moves the selection end of `control` as `movement` says, and its start along with it where `collapse` says so, and
 /// answers whether the control has a text node to move it in.
 fn move_cursor(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     control: NodeRef,
     movement: TextControlCaretMovement,
     collapse: bool,
@@ -658,14 +661,14 @@ fn move_cursor(
 }
 
 /// Responds to a change of the selection of `control` that the user made.
-pub(crate) fn selection_was_changed_by_user(main_thread: &mut MainThread<'_>, control: NodeRef) {
+pub(crate) fn selection_was_changed_by_user(main_thread: &mut MayRunScript<'_>, control: NodeRef) {
     selection_was_changed(main_thread, control, SelectionSource::Ui);
 }
 
 /// Moves the selection end of `control` as `movement` says, along the lines of its text as the layout has them, to at
 /// most `page_distance` away for a move by a page, and its start along with it where `collapse` says so.
 fn move_cursor_on_lines(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     control: NodeRef,
     movement: TextCaretMovement,
     collapse: bool,
@@ -725,7 +728,7 @@ fn affinity_of(downstream: bool) -> u8 {
 /// Moves the selection end of `control` by a grapheme in `direction`, or collapses a selection that is not collapsed
 /// to its edge in `direction` where `collapse` says so.
 fn move_cursor_by_character(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     control: NodeRef,
     direction: SelectionDirection,
     collapse: bool,
@@ -760,7 +763,7 @@ fn move_cursor_by_character(
 /// Moves the selection end of `control` as the user moves its cursor with `movement`, and its start along with it
 /// where `collapse` says so.
 pub(crate) fn move_cursor_for_user(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     control: NodeRef,
     movement: InputEventsTargetMovement,
     collapse: bool,
@@ -816,7 +819,7 @@ pub(crate) fn move_cursor_for_user(
 }
 
 fn move_cursor_without_layout(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     control: NodeRef,
     movement: TextControlCaretMovement,
     collapse: bool,
@@ -828,7 +831,7 @@ fn move_cursor_without_layout(
 
 /// Moves the selection end of `control` by a page, forward where `forward` says so, and its start along with it where
 /// `collapse` says so, as the user does.
-fn move_cursor_by_page(main_thread: &mut MainThread<'_>, control: NodeRef, forward: bool, collapse: bool) {
+fn move_cursor_by_page(main_thread: &mut MayRunScript<'_>, control: NodeRef, forward: bool, collapse: bool) {
     with_temporary_execution_context(main_thread, control, |main_thread| {
         update_layout_if_needed_for_node(main_thread, control, UpdateLayoutReason::CursorLineNavigation);
         let document = control.document();

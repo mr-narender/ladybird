@@ -9,8 +9,9 @@ use core::ptr::NonNull;
 
 use libgc_api::Trace;
 use libjs_abi::SuspendKind;
+use libsnapshot_rust::{Loader, Refusal, Snapshot};
 
-use crate::gc::class::{Class, Finalize, GcCell, define_cell};
+use crate::gc::class::{Class, Finalize, GcCell, cast_ref, define_cell, downcast_ref};
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::interpreter::execution_context::OwnedExecutionContext;
 use crate::interpreter::vm::Vm;
@@ -24,8 +25,10 @@ use crate::runtime::completion::{Completion, CompletionType, Must, Throw, ThrowC
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::iterator::BuiltinIteratorStep;
+use crate::runtime::iterator_helper::IteratorHelper;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
+use crate::snapshot::expect;
+use crate::snapshot::frames::check_paused_function;
 
 /// GeneratorObject::IterationResult: what resuming a generator produced.
 #[derive(Clone, Copy, Debug)]
@@ -51,7 +54,7 @@ impl IterationResult {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Trace)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Trace, Snapshot)]
 pub enum GeneratorState {
     SuspendedStart,
     SuspendedYield,
@@ -59,19 +62,33 @@ pub enum GeneratorState {
     Completed,
 }
 
-/// The virtual GeneratorObject::execute(), which IteratorHelper overrides.
-pub type GeneratorExecuteFunction = fn(&GeneratorObject, &Vm, Completion) -> ThrowCompletionOr<IterationResult>;
+#[derive(Clone, Copy, PartialEq, Eq, Trace, Snapshot)]
+pub enum GeneratorBrand {
+    Empty,
+    IteratorHelper,
+}
+
+impl GeneratorBrand {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Empty => "<empty>",
+            Self::IteratorHelper => "Iterator Helper",
+        }
+    }
+}
 
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "Generator", after = GeneratorObject::check_loaded)]
 pub struct GeneratorObject {
     base: Object,
     #[gc(owned = "the context is the generator's own, which only its finalizer frees, once the generator is dead")]
+    #[snapshot("[[GeneratorContext]]")]
     execution_context: GcRefCell<Option<OwnedExecutionContext>>,
+    #[snapshot("[[GeneratorState]]")]
     generator_state: Cell<GeneratorState>,
-    generator_brand: Option<&'static str>,
-    #[gc(untraced)]
-    execute: GeneratorExecuteFunction,
+    #[snapshot("[[GeneratorBrand]]")]
+    generator_brand: GeneratorBrand,
 }
 
 define_cell!(GeneratorObject, Object, extends: [Object], finalize: finalize);
@@ -83,6 +100,23 @@ impl Finalize for GeneratorObject {
 }
 
 impl GeneratorObject {
+    /// Calls `with` with the context of the function, if it did not complete yet.
+    pub(crate) fn with_paused_function(&self, with: impl FnOnce(&ExecutionContext)) {
+        if let Some(context) = &*self.execution_context.borrow() {
+            with(context);
+        }
+    }
+
+    fn check_loaded(&self, loader: &mut Loader<'_>) -> Result<(), Refusal> {
+        let is_iterator_helper = downcast_ref::<Object, IteratorHelper>(self).is_some();
+        expect(
+            is_iterator_helper == (self.generator_brand == GeneratorBrand::IteratorHelper),
+            "a generator has the brand of another one",
+        )?;
+        let is_suspended = self.generator_state.get() != GeneratorState::Completed;
+        check_paused_function(self.execution_context.borrow().as_deref(), is_suspended, loader)
+    }
+
     pub fn create(
         vm: &Vm,
         realm: Gc<Realm>,
@@ -104,8 +138,7 @@ impl GeneratorObject {
                 realm,
                 Some(generating_function_prototype_object),
                 execution_context,
-                None,
-                GeneratorObject::execute,
+                GeneratorBrand::Empty,
             )
         })
     }
@@ -117,46 +150,14 @@ impl GeneratorObject {
         realm: Gc<Realm>,
         prototype: Option<Gc<Object>>,
         execution_context: OwnedExecutionContext,
-        generator_brand: Option<&'static str>,
-        execute: GeneratorExecuteFunction,
+        generator_brand: GeneratorBrand,
     ) -> GeneratorObject {
         GeneratorObject {
             base: Object::new_with_prototype(vm, class, realm, prototype, MayInterfereWithIndexedPropertyAccess::No),
             execution_context: GcRefCell::new(Some(execution_context)),
             generator_state: Cell::new(GeneratorState::SuspendedStart),
             generator_brand,
-            execute,
         }
-    }
-
-    /// The generator that `iterator` is, if `next_method` is %GeneratorPrototype%.next of the current realm.
-    /// IteratorStep can then step it without calling next.
-    pub fn with_builtin_next_of_current_realm(
-        vm: &Vm,
-        iterator: Gc<Object>,
-        next_method: Value,
-    ) -> Option<Gc<GeneratorObject>> {
-        let realm = vm.current_realm()?;
-        if next_method != Value::from_object(realm.generator_prototype_next_function()) {
-            return None;
-        }
-        iterator.downcast::<GeneratorObject>()
-    }
-
-    /// The step of IteratorStep for a generator whose next method is %GeneratorPrototype%.next.
-    pub fn builtin_step(&self, vm: &Vm) -> ThrowCompletionOr<BuiltinIteratorStep> {
-        // 27.5.1.2 Generator.prototype.next ( value ), https://tc39.es/ecma262/#sec-generator.prototype.next
-        // 1. Return ? GeneratorResume(this value, value, empty).
-        // NB: IteratorStep calls next without arguments, so value is undefined.
-        let iteration_result = self.resume(vm, Value::UNDEFINED, None)?;
-
-        if iteration_result.done {
-            return Ok(BuiltinIteratorStep::Done);
-        }
-        if iteration_result.value_is_iterator_result {
-            return Ok(BuiltinIteratorStep::IteratorResult(iteration_result.value.as_object()));
-        }
-        Ok(BuiltinIteratorStep::Value(iteration_result.value))
     }
 
     /// [[GeneratorContext]]. It lives out of line until the generator completes or is finalized, so the pointer stays
@@ -181,7 +182,8 @@ impl GeneratorObject {
     /// resumed. Any execution state associated with generator can be discarded at this point.
     /// NB: Freeing the context right away, rather than when the generator is finalized, lets the next generator reuse
     ///     its memory while it is still in the cache.
-    fn discard_execution_context(&self) {
+    pub(super) fn complete(&self) {
+        self.generator_state.set(GeneratorState::Completed);
         drop(self.execution_context.replace(None));
     }
 
@@ -189,12 +191,9 @@ impl GeneratorObject {
         self.generator_state.get()
     }
 
-    pub fn set_generator_state(&self, generator_state: GeneratorState) {
-        self.generator_state.set(generator_state);
-    }
-
     // 27.5.3.2 GeneratorValidate ( generator, generatorBrand ), https://tc39.es/ecma262/#sec-generatorvalidate
-    fn validate(&self, vm: &Vm, generator_brand: Option<&str>) -> ThrowCompletionOr<GeneratorState> {
+    #[inline]
+    fn validate(&self, vm: &Vm, generator_brand: GeneratorBrand) -> ThrowCompletionOr<GeneratorState> {
         // 1. Perform ? RequireInternalSlot(generator, [[GeneratorState]]).
         // 2. Perform ? RequireInternalSlot(generator, [[GeneratorBrand]]).
         // NOTE: Already done by the caller of resume or resume_abrupt, as they wouldn't have a GeneratorObject otherwise.
@@ -204,10 +203,7 @@ impl GeneratorObject {
             return vm.throw_completion(
                 ErrorKind::TypeError,
                 ErrorType::GeneratorBrandMismatch,
-                &[
-                    &self.generator_brand.unwrap_or("<empty>"),
-                    &generator_brand.unwrap_or("<empty>"),
-                ],
+                &[&self.generator_brand.name(), &generator_brand.name()],
             );
         }
 
@@ -226,38 +222,11 @@ impl GeneratorObject {
         Ok(state)
     }
 
-    fn execute(&self, vm: &Vm, completion: Completion) -> ThrowCompletionOr<IterationResult> {
-        // Loosely based on step 4 of https://tc39.es/ecma262/#sec-generatorstart mixed with https://tc39.es/ecma262/#sec-generatoryield at the end.
-
-        let result_value = vm.resume_suspended_bytecode(completion);
-
-        vm.pop_execution_context();
-
-        let value = match result_value {
-            // Uncaught exceptions disable the generator.
-            Err(exception) => {
-                self.generator_state.set(GeneratorState::Completed);
-                self.discard_execution_context();
-                return Err(Throw::new(exception));
-            }
-            Ok(value) => value,
-        };
-
-        // SAFETY: The generator still owns its context until it completes below.
-        let execution_context = unsafe { self.generator_context().as_ref() };
-        let done = !execution_context.is_suspended();
-        let value_is_iterator_result =
-            !done && execution_context.suspend_kind.get() == SuspendKind::YieldIteratorResult;
-
-        self.generator_state.set(if done {
-            GeneratorState::Completed
-        } else {
-            GeneratorState::SuspendedYield
-        });
-        if done {
-            self.discard_execution_context();
-        }
-
+    fn execute(vm: &Vm, completion: Completion) -> ThrowCompletionOr<IterationResult> {
+        let value = vm.resume_suspended_bytecode(completion).map_err(Throw::new)?;
+        let context = vm.running_execution_context_ref();
+        let done = !context.is_suspended();
+        let value_is_iterator_result = !done && context.suspend_kind.get() == SuspendKind::YieldIteratorResult;
         Ok(IterationResult::new_with_value_is_iterator_result(
             value,
             done,
@@ -266,7 +235,8 @@ impl GeneratorObject {
     }
 
     // 27.5.3.3 GeneratorResume ( gen, value, genBrand ), https://tc39.es/ecma262/#sec-generatorresume
-    pub fn resume(&self, vm: &Vm, value: Value, generator_brand: Option<&str>) -> ThrowCompletionOr<IterationResult> {
+    #[inline]
+    pub fn resume(&self, vm: &Vm, value: Value, generator_brand: GeneratorBrand) -> ThrowCompletionOr<IterationResult> {
         // 1. Let state be ? GeneratorValidate(gen, genBrand).
         let state = self.validate(vm, generator_brand)?;
 
@@ -289,7 +259,7 @@ impl GeneratorObject {
         &self,
         vm: &Vm,
         abrupt_completion: Completion,
-        generator_brand: Option<&str>,
+        generator_brand: GeneratorBrand,
     ) -> ThrowCompletionOr<IterationResult> {
         // 1. Let state be ? GeneratorValidate(gen, genBrand).
         let mut state = self.validate(vm, generator_brand)?;
@@ -297,11 +267,9 @@ impl GeneratorObject {
         // 2. If state is suspended-start, then
         if state == GeneratorState::SuspendedStart {
             // a. Set gen.[[GeneratorState]] to completed.
-            self.generator_state.set(GeneratorState::Completed);
-
             // b. NOTE: Once a generator enters the completed state it never leaves it and its associated execution
             //    context is never resumed. Any execution state associated with gen can be discarded at this point.
-            self.discard_execution_context();
+            self.complete();
 
             // c. Set state to completed.
             state = GeneratorState::Completed;
@@ -344,7 +312,22 @@ impl GeneratorObject {
 
         // 4. Resume the suspended evaluation of context passing completionRecord as the result of the operation that
         //    suspended it. Let result be the Completion Record passed by the resumed computation.
-        let result = (self.execute)(self, vm, completion);
+        let result = match self.generator_brand {
+            GeneratorBrand::Empty => Self::execute(vm, completion),
+            GeneratorBrand::IteratorHelper => {
+                let helper: &IteratorHelper = cast_ref(self);
+                helper.execute(vm, completion)
+            }
+        };
+        vm.pop_execution_context();
+
+        // NB: Both kinds of generator stay executing through any iterator close. Only a yield keeps
+        //     the context alive. Returning or throwing completes the generator.
+        if matches!(result, Ok(IterationResult { done: false, .. })) {
+            self.generator_state.set(GeneratorState::SuspendedYield);
+        } else {
+            self.complete();
+        }
 
         // 5. Assert: When we reach this step, context has already been removed from the execution context stack and
         //    callerContext is the running execution context again.

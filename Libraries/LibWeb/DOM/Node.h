@@ -21,11 +21,9 @@
 #include <LibGC/DeferGC.h>
 #include <LibGC/Weak.h>
 #include <LibWeb/DOM/EventTarget.h>
-#include <LibWeb/DOM/FragmentSerializationMode.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/TraversalDecision.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/DOM/NodeType.h>
 
 namespace Web::DOM {
@@ -53,39 +51,10 @@ struct RustNodeObjectHooks;
 // Nothing else refers to that file, so the linker would leave it out of a program that links LibWeb statically.
 void register_rust_node_object_hooks();
 
-// The DOMException that libweb_rust's answer `validity` says to throw, if any.
-WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity);
-
-// Puts the exception that a step of a DOM algorithm in libweb_rust threw into the slot that the caller of the algorithm
-// handed it, which holds none, see HookException in Rust/src/dom/hooks.rs.
-void store_hook_exception(RustFFI::HookException&, WebIDL::Exception);
-
-// Takes the exception out of the slot, which holds one.
-WEB_API WebIDL::Exception take_hook_exception(RustFFI::HookException&);
-
-// Whether the steps of a DOM algorithm completed normally. Otherwise, puts what they threw into the slot, for the Rust
-// bindings to throw in the current realm.
-template<typename T>
-bool completed_normally(RustFFI::HookException& exception, WebIDL::ExceptionOr<T>& result)
-{
-    if (!result.is_exception())
-        return true;
-    store_hook_exception(exception, result.release_error());
-    return false;
-}
-
-template<typename T>
-bool completed_normally(RustFFI::HookException& exception, WebIDL::ExceptionOr<T>&& result)
-{
-    return completed_normally(exception, result);
-}
-
 class WEB_API Node : public EventTarget {
     GC_CELL(Node, EventTarget);
 
 public:
-    ParentNode* parent_or_shadow_host();
-    ParentNode const* parent_or_shadow_host() const { return const_cast<Node*>(this)->parent_or_shadow_host(); }
     ParentNode* flat_tree_parent();
     ParentNode const* flat_tree_parent() const { return const_cast<Node*>(this)->flat_tree_parent(); }
     Element* flat_tree_parent_element();
@@ -96,7 +65,6 @@ public:
     NodeType type() const { return m_core.node_type; }
     bool is_element() const { return type() == NodeType::ELEMENT_NODE; }
     bool is_text() const { return type() == NodeType::TEXT_NODE || type() == NodeType::CDATA_SECTION_NODE; }
-    bool is_document() const { return type() == NodeType::DOCUMENT_NODE; }
     bool is_comment() const { return type() == NodeType::COMMENT_NODE; }
     bool is_attribute() const { return type() == NodeType::ATTRIBUTE_NODE; }
     bool is_shadow_root() const { return fast_is<ShadowRoot>(); }
@@ -112,67 +80,25 @@ public:
     bool is_html_area_element() const { return fast_is<HTML::HTMLAreaElement>(); }
     bool is_html_iframe_element() const { return fast_is<HTML::HTMLIFrameElement>(); }
 
-    WebIDL::ExceptionOr<GC::Ref<Node>> pre_insert(GC::Ref<Node>, GC::Ptr<Node>);
-    WebIDL::ExceptionOr<GC::Ref<Node>> pre_remove(GC::Ref<Node>);
+    void append_child(Node&);
 
-    WebIDL::ExceptionOr<GC::Ref<Node>> append_child(GC::Ref<Node>);
-    WebIDL::ExceptionOr<GC::Ref<Node>> remove_child(GC::Ref<Node>);
-
-    void insert_before(GC::Ref<Node> node, GC::Ptr<Node> child, bool suppress_observers = false);
     void remove(bool suppress_observers = false);
-
-    enum DocumentPosition : u16 {
-        DOCUMENT_POSITION_EQUAL = 0,
-        DOCUMENT_POSITION_DISCONNECTED = 1,
-        DOCUMENT_POSITION_PRECEDING = 2,
-        DOCUMENT_POSITION_FOLLOWING = 4,
-        DOCUMENT_POSITION_CONTAINS = 8,
-        DOCUMENT_POSITION_CONTAINED_BY = 16,
-        DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32,
-    };
-
-    WebIDL::ExceptionOr<GC::Ref<Node>> replace_child(GC::Ref<Node> node, GC::Ref<Node> child);
-
-    WebIDL::ExceptionOr<GC::Ref<Node>> clone_node(GC::Ptr<Document> document = nullptr, bool subtree = false, GC::Ptr<Node> parent = nullptr, GC::Ptr<HTML::CustomElementRegistry> fallback_registry = nullptr) const;
 
     Utf16String node_name() const;
 
-    WebIDL::ExceptionOr<void> set_text_content(Optional<Utf16String> const&);
-
-    Optional<Utf16String> node_value() const;
+    void set_text_content(Utf16String const&);
 
     GC::Ptr<HTML::LocalNavigable> navigable() const;
 
     Document& document() { return *m_core.document; }
     Document const& document() const { return *m_core.document; }
 
-    // AD-HOC: Version counters of the tree this node is in, for caches that depend on tree structure or contents.
-    //         The DOM tree version moves whenever a node is inserted into or removed from the tree, or an element
-    //         attribute in it changes; the character data version whenever CharacterData in it is modified.
-    //         A connected node's tree is its document; a disconnected node's is the tree under its root. Counting
-    //         per tree keeps a document's churn from invalidating caches keyed on disconnected trees, and vice versa.
-    //         Every bump takes a stamp no other tree has had, so a version remembered from one tree is never
-    //         mistaken for the version of another.
-    u64 dom_tree_version() const;
-
-    GC::Ptr<Document> owner_document() const;
-
     Element const* enclosing_link_element() const;
-
-    Node& shadow_including_root();
-    Node const& shadow_including_root() const
-    {
-        return const_cast<Node*>(this)->shadow_including_root();
-    }
 
     Node& root() { return *m_core.root; }
     Node const& root() const { return *m_core.root; }
 
     bool is_connected() const { return m_core.flags & RustFFI::NODE_IS_CONNECTED; }
-
-    // The node's identity in its document's style engine, which only an element, a text node, a shadow root or a
-    // document takes.
-    [[nodiscard]] CSS::StyleNodeID style_node_id() const { return m_core.style_node_id; }
 
     // Whether this subtree waits to take its place in the style engine's tree, and whether a shadow-including
     // descendant's subtree does. See CSS::take_in_pending_style_arrivals().
@@ -206,12 +132,6 @@ public:
     // Does what a removal does to the layout nodes of this subtree that stay until the parent's layout is rebuilt,
     // while the StyleNodeIDs they are found through are still current.
 
-    // The number of animations associated with this node's shadow-including inclusive subtree. A
-    // synchronous read of layout geometry has to catch up the style of a throttled animation that
-    // could change what it sees, and this count answers "there is none in here" for a whole subtree
-    // at once, so a read far away from the page's animations never looks at an animation.
-    [[nodiscard]] u32 associated_animation_count_in_subtree() const { return m_associated_animation_count_in_subtree; }
-
     // Whether the node is of class T, or of a class that descends from it, which its class id tells. See
     // DOM/NodeClassId.h.
     template<typename T>
@@ -236,14 +156,8 @@ public:
     bool is_scripting_enabled() const;
     bool is_scripting_disabled() const;
 
-    bool is_shadow_including_inclusive_descendant_of(Node const&) const;
-    bool is_shadow_including_inclusive_ancestor_of(Node const&) const;
-
     [[nodiscard]] UniqueNodeID unique_id() const;
     static Node* from_unique_id(UniqueNodeID);
-
-    // NB: Empty if the steps threw.
-    Optional<Utf16String> serialize_fragment(HTML::RequireWellFormed, FragmentSerializationMode = FragmentSerializationMode::Inner) const;
 
     size_t length() const;
 
@@ -257,47 +171,8 @@ public:
 
     // https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_name
 
-    Optional<Utf16String> locate_a_namespace(Optional<Utf16View> prefix) const;
-    bool is_default_namespace(Optional<Utf16View> namespace_) const;
-
-    GC::Ptr<ShadowRoot> containing_shadow_root();
-    GC::Ptr<ShadowRoot const> containing_shadow_root() const
-    {
-        return const_cast<Node*>(this)->containing_shadow_root();
-    }
-
 protected:
-    struct RareData {
-        AK_ALLOC_WITH_KMALLOC;
-
-        virtual ~RareData();
-        virtual void visit_edges(Cell::Visitor&);
-        virtual size_t external_memory_size() const;
-
-        // https://dom.spec.whatwg.org/#registered-observer-list
-        // NB: libweb_rust owns and traces the list, at RustFFI::RARE_DATA_REGISTERED_OBSERVER_LIST_OFFSET, see
-        //     Rust/src/dom/mutation_observers.rs.
-        RustFFI::RegisteredObserverList registered_observer_list {};
-
-        // The state Rust keeps for the node, such as the collections it keeps and its form owner.
-        // NB: libweb_rust owns and traces the extras, at RustFFI::RARE_DATA_EXTRAS_OFFSET, see
-        //     Rust/src/dom/rare_extras.rs.
-        RustFFI::RareExtrasField rust_extras {};
-
-        GC::Member<Bindings::RustInterfaceCell> child_nodes;
-        GC::Member<Bindings::RustInterfaceCell> children;
-    };
-
     explicit Node(RustMadePrefix);
-
-    virtual OwnPtr<RareData> create_rare_data() const;
-    RareData& ensure_rare_data() const;
-    RareData* rare_data() { return m_rare_data; }
-    RareData const* rare_data() const { return m_rare_data; }
-
-    virtual void visit_edges(Cell::Visitor&) override;
-    virtual void finalize() override;
-    virtual size_t external_memory_size() const override;
 
     // The tree state of the node, whose layout libweb_rust defines (see Rust/src/dom/node_core.rs), which reads it in
     // place.
@@ -306,6 +181,7 @@ protected:
         RustFFI::NodeCore m_core;
     };
 
+    // The number of animations associated with this node's shadow-including inclusive subtree.
     // NB: libweb_rust keeps the count, see Rust/src/dom/links.rs.
     u32 m_associated_animation_count_in_subtree { 0 };
     // The slot of the node directory that names the node by its unique id, or 0 before anything asked for the id.
@@ -316,15 +192,9 @@ private:
     friend class RustDOMHooks;
     friend struct RustNodeObjectHooks;
 
-    // Visits the cells the members in the opaque slots of the node's prefixes hold (see Rust/src/dom/prefix.rs), for
-    // libweb_rust, which traces the rest of the nodes whose objects it defines.
-    void visit_cxx_slot_edges(Cell::Visitor&);
-
-    mutable OwnPtr<RareData> m_rare_data;
+    // The state that few nodes have, or null, which only libweb_rust reads and writes, see Rust/src/dom/rare_data.rs.
+    void* m_rare_data { nullptr };
 };
-
-WEB_API Utf16String document_type_public_id(DocumentType const&);
-WEB_API Utf16String document_type_system_id(DocumentType const&);
 
 static_assert(Node::parent_node_offset().value == offsetof(RustFFI::NodePrefix, core) + offsetof(RustFFI::NodeCore, parent));
 // NB: libweb_rust reads the class id and the wrapper preservation flags of an event target from the WrappablePrefix the

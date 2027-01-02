@@ -7,6 +7,7 @@
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
 use crate::gc::class::{Finalize, GcCell, define_cell};
@@ -27,9 +28,9 @@ use crate::runtime::function_object::FunctionObject;
 use crate::runtime::generator_object::IterationResult as HelperIterationResult;
 use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::iterator::{
-    IterationResult, Iterator, IteratorHint, IteratorRecord, PrimitiveHandling, get_iterator, get_iterator_direct,
-    get_iterator_flattenable, iterator_close, iterator_close_all, iterator_step, iterator_step_value,
-    try_or_close_iterators,
+    Iterator, IteratorHint, IteratorRecord, IteratorRecordImpl, PrimitiveHandling, get_iterator_direct,
+    get_iterator_flattenable, get_iterator_impl, iterator_close, iterator_close_all, iterator_step,
+    iterator_step_value, try_or_close_iterators,
 };
 use crate::runtime::iterator_helper::{IteratorHelper, IteratorHelperClosure};
 use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
@@ -185,7 +186,7 @@ impl IteratorConstructor {
         let zip_iterator = ZipIterator::create(vm, realm, mode);
 
         // 10. Let inputIter be ? GetIterator(iterables, SYNC).
-        let input_iterator = get_iterator(vm, iterables, IteratorHint::Sync)?;
+        let input_iterator = get_iterator_impl(vm, iterables, IteratorHint::Sync)?;
 
         // 11. Let next be NOT-STARTED.
         // 12. Repeat, while next is not DONE,
@@ -244,7 +245,7 @@ impl IteratorConstructor {
                     let padding_iterator = try_or_close_iterators!(
                         vm,
                         &zip_iterator.open_iterators(vm),
-                        get_iterator(vm, Value::from_object(padding_option), IteratorHint::Sync)
+                        get_iterator_impl(vm, Value::from_object(padding_option), IteratorHint::Sync)
                     );
 
                     // iii. Let usingIterator be true.
@@ -417,20 +418,26 @@ impl IteratorConstructor {
 }
 
 /// An iterable that Iterator.concat opens once the iteration reaches it.
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 struct ConcatIterable {
+    #[snapshot("[[OpenMethod]]")]
     open_method: Gc<FunctionObject>, // [[OpenMethod]]
-    iterable: Gc<Object>,            // [[Iterable]]
+    #[snapshot("[[Iterable]]")]
+    iterable: Gc<Object>, // [[Iterable]]
 }
 
 /// The state of the closure of Iterator.concat: the iterables it captures and the iterator it is reading.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "ConcatIterator")]
 pub struct ConcatIterator {
     header: CellHeader,
+    #[snapshot("iterables")]
     iterables: GcRefCell<Vec<ConcatIterable>>,
     #[gc(untraced)]
+    #[snapshot("index")]
     index: Cell<usize>,
+    #[snapshot("innerIterator")]
     inner_iterator: RecordedCell<Option<Gc<IteratorRecord>>>,
 }
 
@@ -496,7 +503,8 @@ impl ConcatIterator {
             let iterator_record = get_iterator_direct(vm, iter.as_object())?;
 
             // iv. Let innerAlive be true.
-            self.inner_iterator.set(Some(iterator_record));
+            self.inner_iterator
+                .set(Some(IteratorRecord::create(vm, iterator_record)));
 
             // v. Repeat, while innerAlive is true,
             return self.inner_next(vm, iterator);
@@ -530,7 +538,7 @@ impl ConcatIterator {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum ZipMode {
     Shortest,
     Longest,
@@ -538,24 +546,35 @@ pub enum ZipMode {
 }
 
 /// The finishResults closures of Iterator.zip and Iterator.zipKeyed, with what they capture.
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 enum ZipFinishResults {
     CreateArrayFromList,
-    CreateObjectFromKeys { iterator_count: usize },
+    CreateObjectFromKeys {
+        #[snapshot("iterCount")]
+        iterator_count: usize,
+    },
 }
 
 /// The state of IteratorZip: the iterators it zips, which of them are still open, and what pads them.
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "ZipIterator")]
 pub struct ZipIterator {
     header: CellHeader,
+    #[snapshot("realm")]
     realm: Gc<Realm>,
     #[gc(untraced)]
+    #[snapshot("mode")]
     mode: ZipMode,
+    #[snapshot("iters")]
     iterators: GcRefCell<Vec<Option<Gc<IteratorRecord>>>>,
+    #[snapshot("number of openIters")]
     open_iterator_count: Cell<usize>,
+    #[snapshot("keys")]
     keys: GcRefCell<Vec<PropertyKey>>,
+    #[snapshot("padding")]
     padding: GcRefCell<Vec<Value>>,
+    #[snapshot("finishResults")]
     finish_results: RecordedCell<Option<ZipFinishResults>>,
 }
 
@@ -683,7 +702,7 @@ impl ZipIterator {
                                         // iv. Set open to ! open.
 
                                         // v. If open is DONE, then
-                                        if matches!(open, IterationResult::Done) {
+                                        if !open {
                                             // i. Remove iters[k] from openIters.
                                             self.finish_iterator(vm, k);
                                         }
@@ -756,7 +775,8 @@ impl ZipIterator {
         self.finish_results.set(Some(finish_results));
     }
 
-    fn append_iterator(&self, vm: &Vm, iterator: Gc<IteratorRecord>) {
+    fn append_iterator(&self, vm: &Vm, iterator: IteratorRecordImpl) {
+        let iterator = IteratorRecord::create(vm, iterator);
         self.iterators.borrow_mut(vm).push(Some(iterator));
         self.open_iterator_count.set(self.open_iterator_count.get() + 1);
     }

@@ -42,8 +42,9 @@ mod intrinsic_sizing;
 pub(crate) mod layout_changes;
 mod layout_node_arena;
 pub(crate) use layout_node_arena::main_thread_entries::{
-    release_rendering_while_hidden, render_state_node_is_live, render_state_refresh_line_and_letter_styles,
-    render_state_reinherit_display_contents_text, tear_down_layout_tree, tear_down_layout_tree_and_release_frames,
+    forget_finalized_document, release_rendering_while_hidden, render_state_node_is_live,
+    render_state_refresh_line_and_letter_styles, render_state_reinherit_display_contents_text, tear_down_layout_tree,
+    tear_down_layout_tree_and_release_frames,
 };
 pub(crate) use layout_node_arena::set_node_needs_compositor_animation_frame;
 mod layout_pass;
@@ -106,7 +107,8 @@ use crate::layout::layout_node_arena::IntrinsicSizeCacheKey;
 use crate::layout::layout_node_arena::IntrinsicSizeCacheKind;
 pub(crate) use crate::layout::layout_node_arena::MainThreadFfiEntry as ArenaMainThreadFfiEntry;
 pub(crate) use crate::layout::layout_node_arena::{
-    HostStyle, LayoutNodeArena, PublishedBoundRows, RowsVersion, SLOTS_PER_CHUNK, SampleKind, StyleRelayout,
+    AnchorTreeScopes, HostStyle, LayoutNodeArena, PublishedBoundRows, RowsVersion, SLOTS_PER_CHUNK, SampleKind,
+    StyleRelayout,
 };
 use crate::layout::node_data::NodeData;
 use crate::layout::node_data::NodeFlag;
@@ -137,7 +139,9 @@ use std::cell::RefCell;
 use std::cell::RefMut;
 use std::ffi::c_void;
 pub(crate) use style_values::StyleValues;
-pub(crate) use tree_builder::{code_point_category_facts, node_kind_for_element_box_kind, skips_contents};
+pub(crate) use tree_builder::{
+    code_point_category_facts, content_image_replaces_element, node_kind_for_element_box_kind, skips_contents,
+};
 pub(crate) use update_layout::{
     ClockRound, ClockRoundDeclined, FirstLayoutRoundFlight, FlownRound, SealedRound, awaits_layout_in_skipped_contents,
     committed_box_rect_holds, committed_box_size_holds, document_host_update_layout_is_running, document_of,

@@ -14,11 +14,17 @@ use std::collections::HashMap;
 use ak::Utf16String;
 use libcrypto_rust::{ShaHashKind, hmac_sign};
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, NativeFunction, PropertyKey, Trace,
-    Value, Vm,
+    CellRoot, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, NativeClosure,
+    NativeFunction, PropertyKey, ThrowCompletionOr, Trace, Value, Vm,
 };
+use libscreencapture_rust::ipc_types::{
+    ScreenCapture_DisplayCaptureDenial as DisplayCaptureDenial,
+    ScreenCapture_DisplayCaptureOutcome as DisplayCaptureOutcome, ScreenCapture_SelectionOptions as SelectionOptions,
+};
+use libscreencapture_rust::stream::{OpenFailure, StreamConfiguration, SurfaceKind};
 use libweb_rust::crypto::crypto::generate_random_uuid;
 
+use super::display_capture_source::DisplayCaptureSource;
 use super::display_media_stream_options::{DisplayMediaStreamOptions, MonitorTypeSurfacesEnum};
 use super::media_device_info::{MediaDeviceInfo, MediaDeviceKind};
 use super::media_stream::MediaStream;
@@ -27,7 +33,7 @@ use super::media_stream_constraints::{
     MediaStreamConstraints, MediaTrackConstraintSet, MediaTrackConstraints, MediaTrackSettings,
     MediaTrackSupportedConstraints,
 };
-use super::media_stream_track::{AnyMediaStreamTrack, DisplayCaptureSurface, MediaStreamTrack, MediaStreamTrackKind};
+use super::media_stream_track::{AnyMediaStreamTrack, MediaStreamTrack, MediaStreamTrackKind};
 use crate::bindings::callback::CallbackInterface;
 use crate::bindings::conversions::DOMStringOrDOMStringSequence;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
@@ -36,11 +42,12 @@ use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{
     InterfaceCell, Ref, Wrappable, Wrapped, allocate, cell_into_abi, with_temporary_execution_context_and_callbacks,
 };
-use crate::bindings::promise::{OnceSteps, TaskSource, deferred_invoke, queue_a_global_task};
+use crate::bindings::promise::{OnceSteps, TaskSource, WaitingSteps, deferred_invoke, queue_a_global_task};
 use crate::bindings::world::{BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::event::Event;
 use crate::html::visibility_state::VisibilityState;
+use crate::ipc_types::web_content_client::messages::DidRequestMediaDeviceSalt;
 use crate::permissions::permissions::PermissionName;
 use crate::permissions_api::permission_status::PermissionState;
 use crate::permissions_api::permissions::{DeviceIsNamed, permission_state, request_permission_to_use};
@@ -66,17 +73,6 @@ struct StreamRequest {
     frame_rate: u32,
 }
 
-/// Web::MediaCapture::DisplayMediaRequest.
-#[repr(C)]
-#[derive(Clone, Copy, Trace)]
-struct DisplayMediaRequest {
-    offers_monitors: bool,
-    shows_cursor: bool,
-    max_width: u32,
-    max_height: u32,
-    max_frame_rate: f64,
-}
-
 /// Web::MediaCapture::DeviceAccess.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,29 +82,6 @@ enum DeviceAccess {
     NotPermitted,
     NotReadable,
     Failed,
-}
-
-/// ScreenCapture::DisplayCaptureDenial.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-#[allow(dead_code, reason = "C++ makes the values")]
-enum DisplayCaptureDenial {
-    CancelledByUser,
-    NotAllowed,
-    NotAvailable,
-    AnotherRequestPending,
-    Failed,
-}
-
-/// Web::MediaCapture::DisplayCaptureVideoSource::StartFailure.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-#[allow(dead_code, reason = "C++ makes the values")]
-enum DisplayCaptureStartFailure {
-    SessionEnded,
-    TooManyStreams,
-    Failed,
-    ServerGone,
 }
 
 unsafe extern "C" {
@@ -127,11 +100,6 @@ unsafe extern "C" {
         kind: MediaDeviceKind,
         devices: *mut c_void,
         on_device: unsafe extern "C" fn(*mut c_void, DeviceAbi),
-    );
-    fn web_media_devices_request_device_id_salt(
-        window: *mut c_void,
-        salt: *mut c_void,
-        on_salt: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
     );
 
     fn web_media_devices_tie_track(
@@ -156,26 +124,6 @@ unsafe extern "C" {
         on_opened: unsafe extern "C" fn(*mut c_void, DeviceAccess, *mut c_void, StreamRequest),
     );
     fn web_media_devices_set_camera_source(track_media: *mut c_void, source: *mut c_void);
-
-    fn web_media_devices_request_display_capture(
-        window: *mut c_void,
-        request: &DisplayMediaRequest,
-        selection: *mut c_void,
-        on_granted: unsafe extern "C" fn(*mut c_void, u64, DisplayCaptureSurface, bool),
-        on_denied: unsafe extern "C" fn(*mut c_void, DisplayCaptureDenial),
-    );
-    fn web_media_devices_start_display_capture(
-        window: *mut c_void,
-        session_id: u64,
-        surface: DisplayCaptureSurface,
-        request: &DisplayMediaRequest,
-        track_media: *mut c_void,
-        capture: *mut c_void,
-        on_started: unsafe extern "C" fn(*mut c_void, *mut c_void),
-        on_failed: unsafe extern "C" fn(*mut c_void, DisplayCaptureStartFailure),
-    ) -> usize;
-    fn web_media_devices_apply_display_capture_settings(source: *mut c_void, track: *mut c_void);
-    fn web_media_devices_did_fail_to_start_display_capture(window: *mut c_void, session_id: u64);
 }
 
 #[derive(Clone, Copy, Default)]
@@ -244,14 +192,14 @@ impl ConstrainRange {
         self.min.is_some() || self.exact.is_some()
     }
 
-    // What the frames of a display are scaled down to, but never up, or zero for no limit: the smaller of the maximum
+    // What the frames of a display are scaled down to, but never up, if anything: the smaller of the maximum
     // and the value that the constraint would like, which a bare value is, no lower than the floor value.
-    fn display_capture_limit(self) -> f64 {
+    fn display_capture_limit(self) -> Option<f64> {
         [self.max, self.ideal]
             .into_iter()
             .flatten()
             .reduce(f64::min)
-            .map_or(0.0, |limit| limit.max(DISPLAY_CAPTURE_FLOOR_VALUE))
+            .map(|limit| limit.max(DISPLAY_CAPTURE_FLOOR_VALUE))
     }
 }
 
@@ -566,22 +514,18 @@ fn exception_for_denial(denial: DisplayCaptureDenial) -> Exception {
 }
 
 // https://w3c.github.io/mediacapture-screen-share/#dom-mediadevices-getdisplaymedia
-fn exception_for_start_failure(failure: DisplayCaptureStartFailure) -> Exception {
+fn exception_for_start_failure(failure: OpenFailure) -> Exception {
     match failure {
         // 13.3 If the user grants permission but a hardware error such as an OS/program/webpage lock prevents access,
         //      queue a task on the user interaction task source to reject p with a new DOMException object whose name
         //      attribute has the value NotReadableError, and abort these steps.
-        DisplayCaptureStartFailure::Failed => Exception::dom("NotReadableError", "The display could not be captured"),
+        OpenFailure::Failed => Exception::dom("NotReadableError", "The display could not be captured"),
         // 13.3 If the result is "granted" but device access fails for any reason other than those listed above, queue a
         //      task on the user interaction task source to reject p with a new DOMException object whose name attribute
         //      has the value AbortError, and abort these steps.
-        DisplayCaptureStartFailure::SessionEnded => {
-            Exception::dom("AbortError", "The capture of the display ended before it started")
-        }
-        DisplayCaptureStartFailure::TooManyStreams => {
-            Exception::dom("AbortError", "The display is captured too many times")
-        }
-        DisplayCaptureStartFailure::ServerGone => Exception::dom("AbortError", "The screen capture server went away"),
+        OpenFailure::SessionEnded => Exception::dom("AbortError", "The capture of the display ended before it started"),
+        OpenFailure::TooManyStreams => Exception::dom("AbortError", "The display is captured too many times"),
+        OpenFailure::ServerGone => Exception::dom("AbortError", "The screen capture server went away"),
     }
 }
 
@@ -630,7 +574,8 @@ impl EmbedderValue for CameraOpening {
 struct DisplaySelection {
     media_devices: Ref<MediaDevices>,
     promise: StoredPromise,
-    request: DisplayMediaRequest,
+    #[gc(untraced)]
+    configuration: StreamConfiguration,
 }
 
 static DISPLAY_SELECTION_CLASS: EmbedderClass<DisplaySelection> = EmbedderClass::new("DisplaySelection");
@@ -640,7 +585,7 @@ impl EmbedderValue for DisplaySelection {
 }
 
 #[derive(Trace)]
-struct DisplayOpening {
+pub(super) struct DisplayOpening {
     media_devices: Ref<MediaDevices>,
     promise: StoredPromise,
     session_id: u64,
@@ -679,44 +624,25 @@ unsafe extern "C" fn on_camera_opened(
     MediaDevices::finish_opening_camera(Vm::of_this_thread(), &opening, access, source, settings);
 }
 
-unsafe extern "C" fn on_display_granted(
-    selection: *mut c_void,
-    session_id: u64,
-    surface: DisplayCaptureSurface,
-    shows_cursor: bool,
-) {
-    // SAFETY: LibWeb kept the cell alive.
-    let selection = unsafe { embedder_cell_from_abi::<DisplaySelection>(selection) };
-    let request = DisplayMediaRequest {
-        shows_cursor,
-        ..selection.request
-    };
-    MediaDevices::start_display_capture(
-        selection.media_devices,
-        Vm::of_this_thread(),
-        selection.promise,
-        session_id,
-        surface,
-        request,
-    );
-}
-
-unsafe extern "C" fn on_display_denied(selection: *mut c_void, denial: DisplayCaptureDenial) {
-    // SAFETY: LibWeb kept the cell alive.
-    let selection = unsafe { embedder_cell_from_abi::<DisplaySelection>(selection) };
-    reject(Vm::of_this_thread(), selection.promise, exception_for_denial(denial));
-}
-
-unsafe extern "C" fn on_display_capture_started(opening: *mut c_void, source: *mut c_void) {
-    // SAFETY: LibWeb kept the cell alive.
-    let opening = unsafe { embedder_cell_from_abi::<DisplayOpening>(opening) };
-    MediaDevices::finish_display_capture(Vm::of_this_thread(), &opening, Ok(source));
-}
-
-unsafe extern "C" fn on_display_capture_failed(opening: *mut c_void, failure: DisplayCaptureStartFailure) {
-    // SAFETY: LibWeb kept the cell alive.
-    let opening = unsafe { embedder_cell_from_abi::<DisplayOpening>(opening) };
-    MediaDevices::finish_display_capture(Vm::of_this_thread(), &opening, Err(failure));
+fn on_display_selected(selection: &DisplaySelection, outcome: DisplayCaptureOutcome) {
+    let vm = Vm::of_this_thread();
+    match outcome {
+        DisplayCaptureOutcome::Granted(grant) => {
+            let configuration = StreamConfiguration {
+                show_cursor: grant.shows_cursor,
+                ..selection.configuration.clone()
+            };
+            MediaDevices::start_display_capture(
+                selection.media_devices,
+                vm,
+                selection.promise,
+                grant.session_id,
+                grant.kind,
+                &configuration,
+            );
+        }
+        DisplayCaptureOutcome::Denied(denial) => reject(vm, selection.promise, exception_for_denial(denial)),
+    }
 }
 
 fn reject(vm: &Vm, promise: StoredPromise, exception: Exception) {
@@ -802,6 +728,20 @@ fn take_list<'vm, T: Trace + Clone + 'static>(vm: &'vm Vm, list: &GcRefCell<Vec<
     taken
 }
 
+/// Goes on with the requests that waited for the document to be visible or in focus.
+#[derive(Trace)]
+struct ExposeDeviceInformation {
+    devices: Ref<MediaDevices>,
+}
+
+impl NativeClosure for ExposeDeviceInformation {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        MediaDevices::process_pending_enumerate_devices_requests(self.devices, vm);
+        MediaDevices::process_pending_get_user_media_requests(self.devices, vm);
+        Ok(Value::UNDEFINED)
+    }
+}
+
 impl MediaDevices {
     pub(crate) fn create(vm: &Vm, window: CppWindow) -> Ref<Self> {
         let media_devices = allocate(vm, |_| Self {
@@ -822,7 +762,6 @@ impl MediaDevices {
             audio_device_list_listener: Cell::new(0),
             camera_list_listener: Cell::new(0),
         });
-        media_devices.event_target.set_owner(media_devices);
 
         let cell = cell_into_abi(media_devices);
         // SAFETY: The MediaDevices is live, and removes the listeners when it is finalized.
@@ -842,18 +781,12 @@ impl MediaDevices {
     }
 
     fn listen_for_request_state_changes(this: Ref<Self>, vm: &Vm) {
-        let function = NativeFunction::create(
+        let function = NativeFunction::create_closure(
             vm,
-            this,
-            |vm, this: &Ref<Self>| {
-                Self::process_pending_enumerate_devices_requests(*this, vm);
-                Self::process_pending_get_user_media_requests(*this, vm);
-                Ok(Value::UNDEFINED)
-            },
+            ExposeDeviceInformation { devices: this },
             0,
             const { &PropertyKey::from_constant_string("") },
             Some(this.window.realm()),
-            None,
             None,
         );
         let listener = CallbackInterface::create(vm, function.upcast(), &this.settings_object());
@@ -1082,15 +1015,15 @@ impl MediaDevices {
     }
 
     fn device_id_salt(&self) -> Vec<u8> {
-        unsafe extern "C" fn on_salt(salt: *mut c_void, bytes: ak::Span<'_, u8>) {
-            // SAFETY: salt is the vector below, and LibWeb lends the bytes for the call.
-            unsafe { (*salt.cast::<Vec<u8>>()).extend_from_slice(bytes.as_slice()) };
-        }
-        let mut salt: Vec<u8> = Vec::new();
-        // SAFETY: The Window is live, and the vector outlives the call.
-        unsafe { web_media_devices_request_device_id_salt(self.window.as_ptr(), (&raw mut salt).cast(), on_salt) };
-        if !salt.is_empty() {
-            return salt;
+        let page_client = self.window.page_client();
+        let response = page_client.ask_browser(DidRequestMediaDeviceSalt {
+            page_id: page_client.id(),
+            environment_id: self.window.relevant_settings_object().id().into(),
+        });
+        if let Some(response) = response
+            && !response.salt.0.is_empty()
+        {
+            return response.salt.0;
         }
         self.fallback_device_id_salt
             .get_or_init(generate_salt)
@@ -1662,9 +1595,12 @@ impl MediaDevices {
                         //         AudioServer of the grant, so finalSet is gathered from a list fetched after it.
                         let steps = OnceSteps::new(
                             vm,
-                            captures.clone(),
-                            |vm, (this, promise, stream, device_id_constraint, video_request)| {
-                                Self::open_microphone(this, vm, promise, stream, device_id_constraint, video_request);
+                            MicrophoneListReady {
+                                devices: captures.0,
+                                promise: captures.1,
+                                stream: captures.2,
+                                device_id_constraint: captures.3.clone(),
+                                video_request: captures.4.clone(),
                             },
                         );
                         this.run_with_fresh_audio_device_list(vm, steps);
@@ -1841,132 +1777,15 @@ impl MediaDevices {
 
         // AD-HOC: The cameras are the CameraServer's to list, and it is first asked when a page wants one.
         web_media_devices_ensure_watching_cameras();
-        let captures = (this, promise, stream, video_request);
-        let steps = OnceSteps::new(vm, captures, |vm, (this, promise, stream, video_request)| {
-            // 11.3.1 For each possible configuration of each possible source device of media of type kind, conceive a
-            //        candidate as a placeholder for an eventual MediaStreamTrack holding a source device and configured
-            //        with a settings dictionary comprised of its specific settings. Call this set of candidates the
-            //        candidateSet.
-            //        If candidateSet is the empty set, jump to the step labeled NotFound Failure below.
-            let candidate_set = devices_of_kind(MediaDeviceKind::Videoinput);
-            if candidate_set.is_empty() {
-                // FIXME: 11.13.1 If getUserMedia specific failure is allowed given requestedMediaTypes returns false,
-                //                jump to the step labeled Permission Failure below.
-
-                // 11.13.2 Reject p with a new DOMException object whose name attribute has the value "NotFoundError".
-                Self::fail_get_user_media(
-                    vm,
-                    promise,
-                    stream,
-                    Exception::dom("NotFoundError", "No cameras available"),
-                );
-                return;
-            }
-
-            // 11.3.2 If the value of the kind entry of constraints is true, set CS to the empty constraint set (no
-            //        constraint). Otherwise, continue with CS set to the value of the kind entry of constraints.
-            // 11.3.3 Remove any constrainable property inside of CS that are not defined for MediaStreamTrack objects
-            //        of type kind. This means that audio-only constraints inside of "video" and video-only constraints
-            //        inside of "audio" are simply ignored rather than causing OverconstrainedError.
-            // FIXME: 11.3.4 If CS contains a member that is a required constraint and whose name is not in the list of
-            //               allowed required constraints for device selection, then reject p with a TypeError, and
-            //               abort these steps.
-            // 11.3.5 Run the SelectSettings algorithm on each candidate in candidateSet with CS as the constraint set.
-            //        If the algorithm returns undefined, remove the candidate from candidateSet. This eliminates
-            //        devices unable to satisfy the constraints, by verifying that at least one settings dictionary
-            //        exists that satisfies the constraints.
-            //        If candidateSet is the empty set, let failedConstraint be any required constraint whose fitness
-            //        distance was infinity for all settings dictionaries examined while executing the SelectSettings
-            //        algorithm, or "" if there isn't one, and jump to the step labeled Constraint Failure below.
-            // FIXME: Check the required constraints other than deviceId.
-            if !this.may_have_required_device(&candidate_set, video_request.device_id_constraint.as_ref()) {
-                // FIXME: 11.14.1 If getUserMedia specific failure is allowed given requestedMediaTypes returns false,
-                //                jump to the step labeled Permission Failure below.
-                // FIXME: 11.14.2 Let message be either undefined or an informative human-readable message, let
-                //                constraint be failedConstraint if device information can be exposed is true, or ""
-                //                otherwise.
-                // FIXME: 11.14.3 Reject p with a new OverconstrainedError created by calling
-                //                OverconstrainedError(constraint, message).
-                Self::fail_get_user_media(
-                    vm,
-                    promise,
-                    stream,
-                    Exception::dom("NotFoundError", "Requested camera not found"),
-                );
-                return;
-            }
-
-            // 11.3.6 Read the current permission state for all candidate devices in candidateSet that are not attached
-            //        to a live MediaStreamTrack in the current Document. Remove from candidateSet any candidate whose
-            //        device's permission state is "denied". If candidateSet is now empty, indicating that all devices
-            //        of this type are in state "denied", jump to the step labeled PermissionFailure below.
-            let settings = this.settings_object();
-            if permission_state(PermissionName::Camera, &settings) == PermissionState::Denied {
-                Self::fail_get_user_media(
-                    vm,
-                    promise,
-                    stream,
-                    Exception::dom("NotAllowedError", "Permission denied"),
-                );
-                return;
-            }
-
-            // FIXME: 11.3.7 Optionally, e.g., based on a previously-established user preference, for security reasons,
-            //               or due to platform limitations, jump to the step labeled Permission Failure below.
-
-            // 11.5.1 Request permission to use a PermissionDescriptor with its name member set to the permission name
-            //        associated with kind (e.g. "camera" for "video", "microphone" for "audio"), while considering all
-            //        devices attached to a live and same-permission MediaStreamTrack in the current Document to have
-            //        permission status "granted", resulting in a set of provided media.
-            // AD-HOC: A page that names no camera leaves the choice of one to the user, who is offered it with the prompt; the
-            //         camera chosen is the default one of the list fetched once the permission is granted.
-            let device_is_named = if video_request.device_id_constraint.is_some() {
-                DeviceIsNamed::Yes
-            } else {
-                DeviceIsNamed::No
-            };
-            request_permission_to_use(
-                vm,
-                PermissionName::Camera,
-                &settings,
-                device_is_named,
-                (this, promise, stream, video_request),
-                |vm, captures, permission| {
-                    let (this, promise, stream, _) = &captures;
-
-                    // AD-HOC: The prompt may outlive the document, and capture must not start for one the user has left.
-                    if !this.window.associated_document().is_fully_active() {
-                        Self::fail_get_user_media(
-                            vm,
-                            *promise,
-                            *stream,
-                            Exception::dom("InvalidStateError", "Document is not fully active"),
-                        );
-                        return;
-                    }
-
-                    // 11.5.2 If the result of the request is "denied", jump to the step labeled Permission Failure below.
-                    if permission == PermissionState::Denied {
-                        // 11.15 Permission Failure: Reject p with a new DOMException object whose name attribute has the value
-                        //       "NotAllowedError".
-                        Self::fail_get_user_media(
-                            vm,
-                            *promise,
-                            *stream,
-                            Exception::dom("NotAllowedError", "Permission denied"),
-                        );
-                        return;
-                    }
-
-                    // AD-HOC: The cameras' names and ids reach this process only once the Browser has told its CameraServer of
-                    //         the grant, so finalSet is gathered from a list fetched after it.
-                    let steps = OnceSteps::new(vm, captures.clone(), |vm, (this, promise, stream, video_request)| {
-                        Self::open_camera(this, vm, promise, stream, video_request);
-                    });
-                    this.run_with_camera_list(vm, DeviceListAge::Fresh, steps);
-                },
-            );
-        });
+        let steps = OnceSteps::new(
+            vm,
+            CameraListReady {
+                devices: this,
+                promise,
+                stream,
+                video_request,
+            },
+        );
         this.run_with_camera_list(vm, DeviceListAge::Any, steps);
     }
 
@@ -2426,13 +2245,17 @@ impl MediaDevices {
             BooleanOrMediaTrackConstraints::MediaTrackConstraints(constraints) => &constraints.parent,
             BooleanOrMediaTrackConstraints::Boolean(_) => &no_constraints,
         };
-        let request = DisplayMediaRequest {
-            offers_monitors: options.monitor_type_surfaces != Some(MonitorTypeSurfacesEnum::Exclude),
-            shows_cursor: ideal_values(video.cursor.as_ref())
+        let offer_monitors = options.monitor_type_surfaces != Some(MonitorTypeSurfacesEnum::Exclude);
+        let configuration = StreamConfiguration {
+            show_cursor: ideal_values(video.cursor.as_ref())
                 .next()
                 .is_none_or(|cursor| *cursor != "never"),
-            max_width: constrain_range(video.width.as_ref()).display_capture_limit() as u32,
-            max_height: constrain_range(video.height.as_ref()).display_capture_limit() as u32,
+            max_width: constrain_range(video.width.as_ref())
+                .display_capture_limit()
+                .map(|limit| limit as u32),
+            max_height: constrain_range(video.height.as_ref())
+                .display_capture_limit()
+                .map(|limit| limit as u32),
             max_frame_rate: constrain_range(video.frame_rate.as_ref()).display_capture_limit(),
         };
 
@@ -2440,7 +2263,7 @@ impl MediaDevices {
         let mut preferred_surfaces = ideal_values(video.display_surface.as_ref()).peekable();
         let prefers_only_monitors =
             preferred_surfaces.peek().is_some() && preferred_surfaces.all(|surface| *surface == "monitor");
-        if !request.offers_monitors && prefers_only_monitors {
+        if !offer_monitors && prefers_only_monitors {
             return Err(Exception::type_error(
                 "A request that leaves out monitors cannot prefer one",
             ));
@@ -2487,21 +2310,23 @@ impl MediaDevices {
         //      "display-capture", resulting in a set of provided media.
         // NB: The browser has the user select a display, which is the consent to capture it, and checks again that the
         //     document may capture one.
+        let show_cursor = configuration.show_cursor;
         let selection = DISPLAY_SELECTION_CLASS.allocate(cx.vm(), |_| DisplaySelection {
             media_devices: *this,
             promise,
-            request,
+            configuration,
         });
-        // SAFETY: The Window and the cell are live, and the request is lent for the call.
-        unsafe {
-            web_media_devices_request_display_capture(
-                this.window.as_ptr(),
-                &request,
-                selection.as_ptr().cast(),
-                on_display_granted,
-                on_display_denied,
-            );
-        }
+        let selection = CellRoot::new(selection);
+        let options = SelectionOptions {
+            offer_monitors,
+            offer_windows: true,
+        };
+        this.window.page_client().request_display_capture(
+            &this.window.associated_document(),
+            options,
+            show_cursor,
+            move |outcome| on_display_selected(&selection.cell(), outcome),
+        );
 
         // 14. Return p.
         Ok(())
@@ -2513,8 +2338,8 @@ impl MediaDevices {
         vm: &Vm,
         promise: StoredPromise,
         session_id: u64,
-        surface: DisplayCaptureSurface,
-        request: DisplayMediaRequest,
+        surface: SurfaceKind,
+        configuration: &StreamConfiguration,
     ) {
         // AD-HOC: The user may have left the document while selecting a display. The browser ends the session as the
         //         document goes away.
@@ -2535,8 +2360,8 @@ impl MediaDevices {
         // NB: The label says what kind of display the track is of, and never what the user selected, such as the title of
         //     a window.
         let label = match surface {
-            DisplayCaptureSurface::Monitor => "Monitor",
-            DisplayCaptureSurface::Window => "Window",
+            SurfaceKind::Monitor => "Monitor",
+            SurfaceKind::Window => "Window",
         };
         let track = MediaStreamTrack::create(vm, MediaStreamTrackKind::Video, Utf16String::from_utf8(label), false);
         Self::tie_track(this, track, CaptureDeviceKind::Display, None);
@@ -2547,31 +2372,25 @@ impl MediaDevices {
             session_id,
             track,
         });
-        // SAFETY: The Window, the track's media and the cell are live, and the request is lent for the call.
-        let error = unsafe {
-            web_media_devices_start_display_capture(
-                this.window.as_ptr(),
+        let opened = DisplayCaptureSource::open(vm, &this.window, session_id, surface, configuration, &track, opening);
+        if opened.is_err() {
+            this.reject_granted_display_capture(
+                vm,
+                promise,
                 session_id,
-                surface,
-                &request,
-                track.media().as_ptr(),
-                opening.as_ptr().cast(),
-                on_display_capture_started,
-                on_display_capture_failed,
-            )
-        };
-        if error != 0 {
-            // SAFETY: LibWeb hands over the message.
-            let message = unsafe { Utf16String::from_raw_owned(error) };
-            this.reject_granted_display_capture(vm, promise, session_id, Exception::Dom("AbortError", message));
+                Exception::dom(
+                    "AbortError",
+                    "The screen capture server would not take the stream configuration",
+                ),
+            );
         }
     }
 
     // https://w3c.github.io/mediacapture-screen-share/#dom-mediadevices-getdisplaymedia
-    fn finish_display_capture(
+    pub(super) fn finish_display_capture(
         vm: &Vm,
         opening: &DisplayOpening,
-        source: Result<*mut c_void, DisplayCaptureStartFailure>,
+        source: Result<&DisplayCaptureSource, OpenFailure>,
     ) {
         let this = opening.media_devices;
         let (promise, session_id, track) = (opening.promise, opening.session_id, opening.track);
@@ -2601,8 +2420,7 @@ impl MediaDevices {
         let stream = MediaStream::create(vm);
 
         // 13.5.2 Add track to stream's track set.
-        // SAFETY: The source and the track are live.
-        unsafe { web_media_devices_apply_display_capture_settings(source, cell_into_abi(track)) };
+        source.apply_settings_to(&track);
         stream.add_track_steps(vm, AnyMediaStreamTrack::MediaStreamTrack(track));
 
         // 13.5.3 Tie track source to MediaDevices with source and mediaDevices.
@@ -2634,8 +2452,8 @@ impl MediaDevices {
 
     // NB: The browser keeps a granted session live until it hears that the page is done with it.
     fn reject_granted_display_capture(&self, vm: &Vm, promise: StoredPromise, session_id: u64, exception: Exception) {
-        // SAFETY: The Window is live.
-        unsafe { web_media_devices_did_fail_to_start_display_capture(self.window.as_ptr(), session_id) };
+        let client = self.window.page_client();
+        client.page_did_fail_to_start_display_capture(session_id);
         reject(vm, promise, exception);
     }
 }
@@ -2690,4 +2508,197 @@ pub extern "C" fn web_rust_media_devices_track_source_ended(media_devices: &Inte
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_media_devices_system_focus_changed(media_devices: &InterfaceCell) {
     MediaDevices::system_focus_changed(media_devices.object(), Vm::of_this_thread());
+}
+
+/// When the list of microphone devices is available for getUserMedia(), https://w3c.github.io/mediacapture-main/#dom-mediadevices-getusermedia
+#[derive(Clone, Trace)]
+struct MicrophoneListReady {
+    devices: Ref<MediaDevices>,
+    promise: StoredPromise,
+    stream: Ref<MediaStream>,
+    device_id_constraint: Option<DeviceIdConstraint>,
+    video_request: Option<VideoRequest>,
+}
+
+impl WaitingSteps for MicrophoneListReady {
+    fn run(self, vm: &Vm) {
+        let Self {
+            devices: this,
+            promise,
+            stream,
+            device_id_constraint,
+            video_request,
+        } = self;
+        MediaDevices::open_microphone(this, vm, promise, stream, device_id_constraint, video_request);
+    }
+}
+
+/// When the list of camera devices is available for getUserMedia(), https://w3c.github.io/mediacapture-main/#dom-mediadevices-getusermedia
+#[derive(Clone, Trace)]
+struct CameraListReady {
+    devices: Ref<MediaDevices>,
+    promise: StoredPromise,
+    stream: Ref<MediaStream>,
+    video_request: VideoRequest,
+}
+
+impl WaitingSteps for CameraListReady {
+    fn run(self, vm: &Vm) {
+        let Self {
+            devices: this,
+            promise,
+            stream,
+            video_request,
+        } = self;
+        // 11.3.1 For each possible configuration of each possible source device of media of type kind, conceive a
+        //        candidate as a placeholder for an eventual MediaStreamTrack holding a source device and configured
+        //        with a settings dictionary comprised of its specific settings. Call this set of candidates the
+        //        candidateSet.
+        //        If candidateSet is the empty set, jump to the step labeled NotFound Failure below.
+        let candidate_set = devices_of_kind(MediaDeviceKind::Videoinput);
+        if candidate_set.is_empty() {
+            // FIXME: 11.13.1 If getUserMedia specific failure is allowed given requestedMediaTypes returns false,
+            //                jump to the step labeled Permission Failure below.
+
+            // 11.13.2 Reject p with a new DOMException object whose name attribute has the value "NotFoundError".
+            MediaDevices::fail_get_user_media(
+                vm,
+                promise,
+                stream,
+                Exception::dom("NotFoundError", "No cameras available"),
+            );
+            return;
+        }
+
+        // 11.3.2 If the value of the kind entry of constraints is true, set CS to the empty constraint set (no
+        //        constraint). Otherwise, continue with CS set to the value of the kind entry of constraints.
+        // 11.3.3 Remove any constrainable property inside of CS that are not defined for MediaStreamTrack objects
+        //        of type kind. This means that audio-only constraints inside of "video" and video-only constraints
+        //        inside of "audio" are simply ignored rather than causing OverconstrainedError.
+        // FIXME: 11.3.4 If CS contains a member that is a required constraint and whose name is not in the list of
+        //               allowed required constraints for device selection, then reject p with a TypeError, and
+        //               abort these steps.
+        // 11.3.5 Run the SelectSettings algorithm on each candidate in candidateSet with CS as the constraint set.
+        //        If the algorithm returns undefined, remove the candidate from candidateSet. This eliminates
+        //        devices unable to satisfy the constraints, by verifying that at least one settings dictionary
+        //        exists that satisfies the constraints.
+        //        If candidateSet is the empty set, let failedConstraint be any required constraint whose fitness
+        //        distance was infinity for all settings dictionaries examined while executing the SelectSettings
+        //        algorithm, or "" if there isn't one, and jump to the step labeled Constraint Failure below.
+        // FIXME: Check the required constraints other than deviceId.
+        if !this.may_have_required_device(&candidate_set, video_request.device_id_constraint.as_ref()) {
+            // FIXME: 11.14.1 If getUserMedia specific failure is allowed given requestedMediaTypes returns false,
+            //                jump to the step labeled Permission Failure below.
+            // FIXME: 11.14.2 Let message be either undefined or an informative human-readable message, let
+            //                constraint be failedConstraint if device information can be exposed is true, or ""
+            //                otherwise.
+            // FIXME: 11.14.3 Reject p with a new OverconstrainedError created by calling
+            //                OverconstrainedError(constraint, message).
+            MediaDevices::fail_get_user_media(
+                vm,
+                promise,
+                stream,
+                Exception::dom("NotFoundError", "Requested camera not found"),
+            );
+            return;
+        }
+
+        // 11.3.6 Read the current permission state for all candidate devices in candidateSet that are not attached
+        //        to a live MediaStreamTrack in the current Document. Remove from candidateSet any candidate whose
+        //        device's permission state is "denied". If candidateSet is now empty, indicating that all devices
+        //        of this type are in state "denied", jump to the step labeled PermissionFailure below.
+        let settings = this.settings_object();
+        if permission_state(PermissionName::Camera, &settings) == PermissionState::Denied {
+            MediaDevices::fail_get_user_media(
+                vm,
+                promise,
+                stream,
+                Exception::dom("NotAllowedError", "Permission denied"),
+            );
+            return;
+        }
+
+        // FIXME: 11.3.7 Optionally, e.g., based on a previously-established user preference, for security reasons,
+        //               or due to platform limitations, jump to the step labeled Permission Failure below.
+
+        // 11.5.1 Request permission to use a PermissionDescriptor with its name member set to the permission name
+        //        associated with kind (e.g. "camera" for "video", "microphone" for "audio"), while considering all
+        //        devices attached to a live and same-permission MediaStreamTrack in the current Document to have
+        //        permission status "granted", resulting in a set of provided media.
+        // AD-HOC: A page that names no camera leaves the choice of one to the user, who is offered it with the prompt; the
+        //         camera chosen is the default one of the list fetched once the permission is granted.
+        let device_is_named = if video_request.device_id_constraint.is_some() {
+            DeviceIsNamed::Yes
+        } else {
+            DeviceIsNamed::No
+        };
+        request_permission_to_use(
+            vm,
+            PermissionName::Camera,
+            &settings,
+            device_is_named,
+            (this, promise, stream, video_request),
+            |vm, captures, permission| {
+                let (this, promise, stream, _) = &captures;
+
+                // AD-HOC: The prompt may outlive the document, and capture must not start for one the user has left.
+                if !this.window.associated_document().is_fully_active() {
+                    MediaDevices::fail_get_user_media(
+                        vm,
+                        *promise,
+                        *stream,
+                        Exception::dom("InvalidStateError", "Document is not fully active"),
+                    );
+                    return;
+                }
+
+                // 11.5.2 If the result of the request is "denied", jump to the step labeled Permission Failure below.
+                if permission == PermissionState::Denied {
+                    // 11.15 Permission Failure: Reject p with a new DOMException object whose name attribute has the value
+                    //       "NotAllowedError".
+                    MediaDevices::fail_get_user_media(
+                        vm,
+                        *promise,
+                        *stream,
+                        Exception::dom("NotAllowedError", "Permission denied"),
+                    );
+                    return;
+                }
+
+                // AD-HOC: The cameras' names and ids reach this process only once the Browser has told its CameraServer of
+                //         the grant, so finalSet is gathered from a list fetched after it.
+                let steps = OnceSteps::new(
+                    vm,
+                    FreshCameraListReady {
+                        devices: captures.0,
+                        promise: captures.1,
+                        stream: captures.2,
+                        video_request: captures.3.clone(),
+                    },
+                );
+                this.run_with_camera_list(vm, DeviceListAge::Fresh, steps);
+            },
+        );
+    }
+}
+
+/// When the updated list of camera devices is available for getUserMedia(), https://w3c.github.io/mediacapture-main/#dom-mediadevices-getusermedia
+#[derive(Clone, Trace)]
+struct FreshCameraListReady {
+    devices: Ref<MediaDevices>,
+    promise: StoredPromise,
+    stream: Ref<MediaStream>,
+    video_request: VideoRequest,
+}
+
+impl WaitingSteps for FreshCameraListReady {
+    fn run(self, vm: &Vm) {
+        let Self {
+            devices: this,
+            promise,
+            stream,
+            video_request,
+        } = self;
+        MediaDevices::open_camera(this, vm, promise, stream, video_request);
+    }
 }

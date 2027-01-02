@@ -17,6 +17,7 @@ use ak::Utf16String;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Realm, RecordedCell, Trace, Vm,
 };
+use libsnapshot_rust::SnapshotInParts;
 
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::interface::{
@@ -34,24 +35,30 @@ use crate::performance_timeline::performance_entry::{
 use crate::performance_timeline::performance_entry_tuple::PerformanceEntryTuple;
 use crate::performance_timeline::performance_observer::PerformanceObserver;
 use crate::performance_timeline::performance_observer_entry_list::PerformanceObserverEntryList;
+use crate::resource_timing::performance_resource_timing::{PerformanceResourceTiming, SavedResourceTiming};
 
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 pub(crate) struct PerformanceTimeline {
+    #[snapshot(made_again = "with the window")]
     realm: Gc<Realm>,
 
     // https://w3c.github.io/hr-time/#dom-windoworworkerglobalscope-performance
+    #[snapshot(refused = "the performance object of the window")]
     performance: RecordedCell<Option<Ref<Performance>>>,
 
     // https://w3c.github.io/performance-timeline/#performance-timeline
     // Each global object has:
     // - a performance observer task queued flag
+    #[snapshot(waits_for = "a PerformanceObserver that is to be told something")]
     performance_observer_task_queued: Cell<bool>,
 
     // - a list of registered performance observer objects that is initially empty
+    #[snapshot(refused = "a PerformanceObserver")]
     registered_performance_observer_objects: GcRefCell<Vec<Ref<PerformanceObserver>>>,
 
     // https://w3c.github.io/performance-timeline/#dfn-performance-entry-buffer-map
     // a performance entry buffer map map, keyed on a DOMString, representing the entry type to which the buffer belongs. The map's value is the following tuple:
+    #[snapshot(in_parts)]
     performance_entry_buffer_map: GcRefCell<Vec<PerformanceEntryTuple>>,
 
     // https://w3c.github.io/resource-timing/#sec-extensions-performance-interface
@@ -60,16 +67,19 @@ pub(crate) struct PerformanceTimeline {
     // A resource timing buffer size limit which should initially be 250 or greater.
     // The recommended minimum number of PerformanceResourceTiming objects is 250, though this may be changed by the
     // user agent. setResourceTimingBufferSize can be called to request a change to this limit.
+    #[snapshot(made_again = "the performance object, which sets it, is refused")]
     resource_timing_buffer_size_limit: Cell<u32>,
 
     // https://w3c.github.io/resource-timing/#dfn-resource-timing-buffer-full-event-pending-flag
     // A resource timing buffer full event pending flag which is initially false.
+    #[snapshot(waits_for = "a resourcetimingbufferfull event")]
     resource_timing_buffer_full_event_pending: Cell<bool>,
 
     // https://w3c.github.io/resource-timing/#dfn-resource-timing-secondary-buffer-current-size
     // A resource timing secondary buffer current size which is initially 0.
     // https://w3c.github.io/resource-timing/#dfn-resource-timing-secondary-buffer
     // A resource timing secondary buffer to store PerformanceResourceTiming objects that is initially empty.
+    #[snapshot(refused = "more performance entries than the page has room for")]
     resource_timing_secondary_buffer: GcRefCell<VecDeque<AnyPerformanceEntry>>,
 }
 
@@ -465,6 +475,25 @@ impl PerformanceTimeline {
         self.resource_timing_secondary_buffer
             .borrow_mut(vm)
             .push_back(*new_entry);
+    }
+
+    pub(crate) fn saved_resource_timings(&self) -> Vec<SavedResourceTiming> {
+        let map = self.performance_entry_buffer_map.borrow();
+        let entries = map.iter().flat_map(|tuple| &tuple.performance_entry_buffer);
+        entries
+            .filter_map(|entry| match entry {
+                AnyPerformanceEntry::PerformanceResourceTiming(entry) => Some(entry.saved()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Gives a loaded page the entries, which its observers have heard of.
+    pub(crate) fn restore_resource_timings(&self, vm: &Vm, resource_timings: Vec<SavedResourceTiming>) {
+        for resource_timing in resource_timings {
+            let entry = PerformanceResourceTiming::from_saved(resource_timing).allocate(vm);
+            self.add_performance_entry(vm, &entry, false);
+        }
     }
 
     // https://w3c.github.io/resource-timing/#dfn-can-add-resource-timing-entry

@@ -7,34 +7,12 @@
 
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/RustFFI.h>
-#include <LibIPC/Decoder.h>
-#include <LibIPC/Encoder.h>
 #include <LibURL/PublicSuffixData.h>
 #include <LibURL/URL.h>
 
 namespace HTTP::Cookie {
 
 static constexpr auto LAX_ALLOWING_UNSAFE_MAXIMUM_COOKIE_AGE = AK::Duration::from_seconds(120);
-
-static String time_to_string(UnixDateTime const& time)
-{
-    return MUST(time.to_string("%Y-%m-%d %H:%M:%S %Z"sv));
-}
-
-String Cookie::creation_time_to_string() const
-{
-    return time_to_string(creation_time);
-}
-
-String Cookie::last_access_time_to_string() const
-{
-    return time_to_string(last_access_time);
-}
-
-String Cookie::expiry_time_to_string() const
-{
-    return time_to_string(expiry_time);
-}
 
 StringView same_site_to_string(SameSite same_site)
 {
@@ -185,97 +163,4 @@ SameSiteContext non_http_same_site_context(PartitionContext const& context)
     return { .status = context.has_cross_site_ancestor ? SameSiteStatus::CrossSite : SameSiteStatus::SameSite };
 }
 
-}
-
-template<>
-ErrorOr<void> IPC::encode(Encoder& encoder, HTTP::Cookie::Cookie const& cookie)
-{
-    TRY(encoder.encode(cookie.name));
-    TRY(encoder.encode(cookie.value));
-    TRY(encoder.encode(cookie.domain));
-    TRY(encoder.encode(cookie.path));
-    TRY(encoder.encode(cookie.creation_time));
-    TRY(encoder.encode(cookie.expiry_time));
-    TRY(encoder.encode(cookie.host_only));
-    TRY(encoder.encode(cookie.http_only));
-    TRY(encoder.encode(cookie.last_access_time));
-    TRY(encoder.encode(cookie.persistent));
-    TRY(encoder.encode(cookie.secure));
-    TRY(encoder.encode(cookie.same_site));
-    TRY(encoder.encode(cookie.partition_key));
-
-    return {};
-}
-
-template<>
-ErrorOr<HTTP::Cookie::Cookie> IPC::decode(Decoder& decoder)
-{
-    auto name = TRY(decoder.decode<String>());
-    auto value = TRY(decoder.decode<String>());
-    auto domain = TRY(decoder.decode<String>());
-    auto path = TRY(decoder.decode<String>());
-    auto creation_time = TRY(decoder.decode<UnixDateTime>());
-    auto expiry_time = TRY(decoder.decode<UnixDateTime>());
-    auto host_only = TRY(decoder.decode<bool>());
-    auto http_only = TRY(decoder.decode<bool>());
-    auto last_access_time = TRY(decoder.decode<UnixDateTime>());
-    auto persistent = TRY(decoder.decode<bool>());
-    auto secure = TRY(decoder.decode<bool>());
-    auto same_site = TRY(decoder.decode<HTTP::Cookie::SameSite>());
-    auto partition_key = TRY(decoder.decode<Utf16String>());
-
-    return HTTP::Cookie::Cookie { move(name), move(value), same_site, creation_time, last_access_time, expiry_time, move(domain), move(path), secure, http_only, host_only, persistent, move(partition_key) };
-}
-
-template<>
-ErrorOr<void> IPC::encode(Encoder& encoder, HTTP::Cookie::SameSiteContext const& context)
-{
-    TRY(encoder.encode(context.status));
-    TRY(encoder.encode(context.is_top_level_navigation));
-    TRY(encoder.encode(context.is_safe_method));
-    return {};
-}
-
-template<>
-ErrorOr<HTTP::Cookie::SameSiteContext> IPC::decode(Decoder& decoder)
-{
-    return HTTP::Cookie::SameSiteContext {
-        .status = TRY(decoder.decode<HTTP::Cookie::SameSiteStatus>()),
-        .is_top_level_navigation = TRY(decoder.decode<bool>()),
-        .is_safe_method = TRY(decoder.decode<bool>()),
-    };
-}
-
-template<>
-ErrorOr<void> IPC::encode(Encoder& encoder, HTTP::Cookie::PartitionContext const& context)
-{
-    TRY(encoder.encode(context.top_level_site));
-    TRY(encoder.encode(context.has_cross_site_ancestor));
-    return {};
-}
-
-template<>
-ErrorOr<HTTP::Cookie::PartitionContext> IPC::decode(Decoder& decoder)
-{
-    auto top_level_site = TRY(decoder.decode<Utf16String>());
-    auto has_cross_site_ancestor = TRY(decoder.decode<bool>());
-    return HTTP::Cookie::PartitionContext { move(top_level_site), has_cross_site_ancestor };
-}
-
-template<>
-ErrorOr<void> IPC::encode(Encoder& encoder, HTTP::Cookie::VersionedCookie const& cookie)
-{
-    TRY(encoder.encode(cookie.cookie_version));
-    TRY(encoder.encode(cookie.cookie));
-
-    return {};
-}
-
-template<>
-ErrorOr<HTTP::Cookie::VersionedCookie> IPC::decode(Decoder& decoder)
-{
-    auto cookie_version = TRY(decoder.decode<Optional<Core::SharedVersion>>());
-    auto cookie = TRY(decoder.decode<String>());
-
-    return HTTP::Cookie::VersionedCookie { cookie_version, move(cookie) };
 }

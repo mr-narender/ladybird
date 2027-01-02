@@ -14,7 +14,6 @@
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
 
 namespace Web::DOM {
 
@@ -28,8 +27,8 @@ inline u16 event_type_summary_bit(Utf16FlyString const& type)
     return static_cast<u16>(1u << ((static_cast<u64>(type.raw_identity()) * 0x9E3779B97F4A7C15ull) >> 60));
 }
 
-class WEB_API EventTarget : public Bindings::GCAllocatedWrappable {
-    GC_CELL(EventTarget, Bindings::GCAllocatedWrappable);
+class WEB_API EventTarget : public Bindings::Wrappable {
+    GC_CELL(EventTarget, Bindings::Wrappable);
     GC_DECLARE_ALLOCATOR(EventTarget);
 
 public:
@@ -46,15 +45,12 @@ public:
 
     bool dispatch_event(Event&);
 
-    void erase_all_event_listeners_and_handlers();
-
     bool has_event_listener(Utf16FlyString const& type) const;
     // Whether the target has a listener of the type whose removed is false and whose passive is not true.
     Vector<Utf16FlyString> event_types_of_event_listeners() const;
     // https://dom.spec.whatwg.org/#eventtarget-event-listener-list
     size_t event_listener_count() const;
     Utf16FlyString event_listener_type_at(size_t index) const;
-    bool has_blocking_keyboard_event_listener() const;
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:concept-element-attributes-change-ext
     // NB: For an attribute without a namespace. libweb_rust runs the steps for the event handler content attributes of

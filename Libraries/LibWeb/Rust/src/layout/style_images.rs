@@ -32,13 +32,14 @@ use crate::dom::node::NodeCell;
 use crate::dom::weak_node::WeakNode;
 use crate::html::decoded_image::{DecodedImageDataRef, WeakDecodedImageData};
 use crate::html::image_hooks::{self, ImageClient, ImageUpdate};
+use crate::layout::paint_timing::BoxShowingImage;
 use crate::layout::replaced_sizing::{SizeWithAspectRatio, run_default_sizing_algorithm};
 use crate::layout::tree_update_marks::{FfiBoxMarks, render_state_mark_row_box};
 use crate::painting::host::{FfiLayerImageList, FfiNaturalSize};
 use crate::painting::image_content::ImageContent;
 use crate::painting::layer_image_paint_facts::{LayerImagePaintFacts, LayerImagePaintFactsEntry};
 use crate::painting::paint_changes::{queue_paint_facts_of_node, set_layer_image_paint_facts};
-use crate::painting::style_queries::{comma_items, handle_value, is_abstract_image};
+use crate::painting::style_queries::{comma_items, is_abstract_image};
 use crate::render_state::DocumentHost;
 
 crate::stage::main_thread_ffi_entries!();
@@ -122,6 +123,53 @@ impl StyleImage {
     }
 }
 
+/// The element that paint timing attributes the images of a box to.
+pub(crate) struct PaintTimingElement {
+    element: WeakNode,
+    shown_by: BoxShowingImage,
+}
+
+impl PaintTimingElement {
+    /// The element of the box that stands for `node`, if any, or that `generator` generated for the kind of
+    /// pseudo-element `generated_for`.
+    pub(super) fn of_box(node: Option<NodeRef>, generator: Option<NodeRef>, generated_for: u8) -> Option<Self> {
+        let of = |element, generated_for| Self {
+            element: WeakNode::new(element),
+            shown_by: BoxShowingImage {
+                generated_for,
+                generated_image_row: None,
+            },
+        };
+        match node.filter(|node| node.is_element()) {
+            Some(element) => Some(of(element, 0)),
+            None => generator.map(|generator| of(generator, generated_for)),
+        }
+    }
+
+    /// The same element, for the image of its generated content that `row` shows.
+    pub(super) fn for_generated_content(mut self, row: NodeSlotId) -> Self {
+        self.shown_by.generated_image_row = Some(row);
+        self
+    }
+
+    /// Tells paint timing that the image of `url` that the box shows became completely available.
+    pub(super) fn process_an_image_that_finished_loading(
+        &self,
+        main_thread: &mut MainThread<'_>,
+        url: &str,
+        image_data: Option<DecodedImageDataRef>,
+    ) {
+        if let Some(element) = self.element.get() {
+            (image_hooks::hooks(main_thread).process_an_image_that_finished_loading)(
+                element.cell(),
+                self.shown_by,
+                ak::Utf16String::from_utf8(url),
+                image_data,
+            );
+        }
+    }
+}
+
 /// The images the style of a box asks for.
 pub(crate) struct StyleImages {
     /// The host of the box's document, which outlives the box's row.
@@ -132,7 +180,7 @@ pub(crate) struct StyleImages {
     images: SmallVec<[StyleImage; 1]>,
     /// https://w3c.github.io/paint-timing/#associated-background-image-requests
     /// NB: The element whose associated background image requests have the background images.
-    background_image_element: Option<WeakNode>,
+    background_image_element: Option<PaintTimingElement>,
     /// The client set of the images, or none for images that name no resource.
     client_set: OnceCell<ImageClientSet>,
 }
@@ -312,19 +360,16 @@ impl ImageClient for StyleImages {
         // available, run the algorithm to process an image that finished loading with element and image request as
         // inputs.
         if let Some(url) = update.url_for_paint_timing
-            && let Some(element) = self.background_image_element.as_ref().and_then(WeakNode::get)
+            && let Some(element) = &self.background_image_element
         {
-            (image_hooks::hooks(&mut main_thread).process_an_image_that_finished_loading)(
-                element.cell(),
-                ak::Utf16String::from_utf8(url),
-                update.image_data,
-            );
+            element.process_an_image_that_finished_loading(&mut main_thread, url, update.image_data);
         }
     }
 }
 
 /// Attaches the image resources that `style`, the style of the box `slot` of `kind`, asks for, and has the box paint
-/// what `node`, the node it stands for, if any, shows. `generator` is the element that generated the box, if one did.
+/// what `node`, the node it stands for, if any, shows. Paint timing hears of its background images as those of
+/// `background_image_element`, if any.
 pub(crate) fn attach_style_resources(
     main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
@@ -332,10 +377,9 @@ pub(crate) fn attach_style_resources(
     kind: NodeKind,
     style: Option<ComputedValuesView<'_>>,
     node: Option<NodeRef>,
-    generator: Option<NodeRef>,
+    background_image_element: Option<PaintTimingElement>,
 ) {
     let style = style.filter(|style| style.holds_image_values());
-    let background_image_element = node.filter(|node| node.is_element()).or(generator);
     attach_style_images(main_thread, host, slot, style, background_image_element);
     queue_paint_facts_of_node(main_thread, host, slot, kind, node);
 }
@@ -349,7 +393,7 @@ fn attach_style_images(
     host: &DocumentHost,
     slot: NodeSlotId,
     style: Option<ComputedValuesView<'_>>,
-    background_image_element: Option<NodeRef>,
+    background_image_element: Option<PaintTimingElement>,
 ) {
     let host_tables = host.host_tables();
     let Some(style) = style else {
@@ -381,7 +425,7 @@ fn attach_style_images(
         (StyleImageList::Background, &style.background().background_image),
         (StyleImageList::Mask, &style.mask().mask_image),
     ] {
-        if let Some(value) = handle_value(handle) {
+        if let Some(value) = handle.optional_data() {
             for (index, item) in comma_items(value).into_iter().enumerate() {
                 add_image(list, index, item);
             }
@@ -391,23 +435,22 @@ fn attach_style_images(
         (StyleImageList::BorderImageSource, &style.border().border_image_source),
         (StyleImageList::MaskBorderSource, &style.mask().mask_border_source),
     ] {
-        if let Some(value) = handle_value(handle) {
+        if let Some(value) = handle.optional_data() {
             add_image(list, 0, value);
         }
     }
     for (index, cursor) in style.inherited_ui().cursor.as_slice().iter().enumerate() {
         if cursor.is_cursor_value
-            && let Some(StyleValueData::Cursor(payload)) = handle_value(&cursor.cursor)
+            && let Some(StyleValueData::Cursor(payload)) = cursor.cursor.optional_data()
         {
             add_image(StyleImageList::Cursor, index, payload.image.data());
         }
     }
-    if let Some(value) = handle_value(&style.inherited_list().list_style_image) {
+    if let Some(value) = style.inherited_list().list_style_image.optional_data() {
         add_image(StyleImageList::ListStyleImage, 0, value);
     }
     // TODO: Observe other <image> accepting properties once we support them.
 
-    let background_image_element = background_image_element.map(WeakNode::new);
     // OPTIMIZATION: A style whose images name no image resources, as gradients do not, needs no client set.
     let names_resources = urls.iter().any(Option::is_some);
     let style_images = Box::new(StyleImages {

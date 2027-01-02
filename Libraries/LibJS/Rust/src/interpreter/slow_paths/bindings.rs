@@ -922,6 +922,27 @@ pub fn create_lexical_environment(
     SlowPathControl::continue_at(pc + op::CreateLexicalEnvironment::LENGTH)
 }
 
+pub fn create_function_environment(
+    vm: &Vm,
+    pc: u32,
+    instruction: &op::CreateFunctionEnvironment,
+    values: &mut op::CreateFunctionEnvironmentValues,
+) -> SlowPathControl {
+    let context = vm.running_execution_context_ref();
+    let outer = running_lexical_environment(vm);
+    let environment: Gc<DeclarativeEnvironment> = if instruction.this_value.get().is_some() {
+        FunctionEnvironment::create_for_running_frame(vm, outer, values.this_value, instruction.layout).upcast()
+    } else {
+        let shape = vm.current_executable().environment_shape(instruction.layout);
+        DeclarativeEnvironment::create_with_shape(vm, Some(outer), shape)
+    };
+    values.outer = Value::from_environment(outer);
+    values.dst = Value::from_environment(environment);
+    feedback::record_value(vm, instruction.value_feedback, values.dst);
+    context.lexical_environment.set(Some(environment.upcast()));
+    SlowPathControl::continue_at(pc + op::CreateFunctionEnvironment::LENGTH)
+}
+
 pub fn create_private_environment(vm: &Vm, pc: u32) -> SlowPathControl {
     let running_execution_context = vm.running_execution_context_ref();
     let outer_private_environment = running_execution_context.private_environment();

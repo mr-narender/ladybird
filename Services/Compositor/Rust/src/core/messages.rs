@@ -7,6 +7,7 @@
 //! The stubs of the messages of WebContent and of a presentation that reach the scroll and input logic: what their
 //! sender may ask for, and the answer a synchronous one gets.
 
+use super::placeholder_canvases::PlaceholderCanvasCommit;
 use super::presenting::PresentationCapabilities;
 use super::{CompositorCore, ContextOwnerCheckResult};
 use crate::async_scroll_update_outbox::FIRST_OPERATION_ID_THE_MAIN_THREAD_REQUESTS;
@@ -36,11 +37,11 @@ use libcompositing_rust::ipc_types::compositor_control_server::messages::{
     BindPresentationResponse, CommitSynchronizedResize, CommitSynchronizedResizeResponse, ConnectRenderClock,
     ConnectVideoPresentation, ConnectWebContent, Crash, CreateContext, CreateContextResponse,
     CreatePresentationConnection, CreatePresentationConnectionResponse, CreateRemoteLayer, CreateRemoteLayerResponse,
-    DestroyRemoteLayer, DidRefreshDisplay, NestContext, ParentContextForTesting, ParentContextForTestingResponse,
-    SetContextPresentsFromCpuMemory, SetContextScalesFramesToFit, SetContextVisibility, SetDisplayMetadata,
-    SetFontService, SetRemoteLayerFit, SetRemoteLayerOfContext, SetUiOverlays, SetWindowServerMayShowHighDynamicRange,
-    ShowContextInRemoteLayer, TakeScreenshot, TakeScreenshotResponse, WaitForEarlierMessages,
-    WaitForEarlierMessagesResponse,
+    DestroyRemoteLayer, DidRefreshDisplay, DisconnectWebContent, NestContext, ParentContextForTesting,
+    ParentContextForTestingResponse, SetContextPresentsFromCpuMemory, SetContextScalesFramesToFit,
+    SetContextVisibility, SetDisplayMetadata, SetFontService, SetRemoteLayerFit, SetRemoteLayerOfContext,
+    SetUiOverlays, SetWindowServerMayShowHighDynamicRange, ShowContextInRemoteLayer, TakeScreenshot,
+    TakeScreenshotResponse, WaitForEarlierMessages, WaitForEarlierMessagesResponse,
 };
 use libcompositing_rust::ipc_types::compositor_presentation_client::messages::DidNotDispatchInputEvent;
 use libcompositing_rust::ipc_types::compositor_presentation_server::messages::{
@@ -1080,37 +1081,32 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         &mut self,
         message: AllocatePlaceholderCanvas,
     ) -> Result<AllocatePlaceholderCanvasResponse, Misbehavior> {
-        let (canvas_id, secret) = self.core.allocate_placeholder_canvas(self.client_id, message.size);
-        Ok(AllocatePlaceholderCanvasResponse { canvas_id, secret })
+        let canvas_id = self
+            .core
+            .allocate_placeholder_canvas(
+                self.client_id,
+                message.token,
+                message.size,
+                message.origin_clean,
+                self.now,
+            )
+            .map_err(Misbehavior)?;
+        Ok(AllocatePlaceholderCanvasResponse { canvas_id })
     }
 
     fn release_placeholder_canvas(&mut self, message: ReleasePlaceholderCanvas) -> Result<(), Misbehavior> {
-        self.core.release_placeholder_canvas(self.client_id, message.canvas_id);
+        self.core.release_placeholder_canvas(self.client_id, message.token);
         Ok(())
     }
 
     fn commit_placeholder_canvas(&mut self, message: CommitPlaceholderCanvas) -> Result<(), Misbehavior> {
-        let frame = match message.source_canvas_id {
-            Some(source_canvas_id) => {
-                let Some(surface) = self
-                    .core
-                    .raster()
-                    .surface_shown_by_canvas(self.client_id, source_canvas_id)
-                else {
-                    return Ok(());
-                };
-                Some(surface)
-            }
-            None => None,
+        let commit = PlaceholderCanvasCommit {
+            client: self.client_id,
+            source_canvas_id: message.source_canvas_id,
+            size: message.size,
+            is_origin_clean: message.origin_clean,
         };
-        self.core.commit_placeholder_canvas(
-            message.canvas_id,
-            message.secret,
-            frame.as_ref(),
-            message.size,
-            message.origin_clean,
-            self.now,
-        );
+        self.core.commit_placeholder_canvas(message.token, commit, self.now);
         Ok(())
     }
 
@@ -1616,7 +1612,7 @@ impl compositor_presentation_server::Handler for MessagesFromPresentation<'_> {
         }
         if self.sender_gives_input_to(message.context_id, message.event.id) {
             self.core
-                .handle_and_dispatch_pinch_event(message.context_id, message.event);
+                .handle_and_dispatch_pinch_event(message.context_id, message.event, self.now);
         }
         Ok(())
     }
@@ -1698,6 +1694,12 @@ impl compositor_control_server::Handler for MessagesFromControl<'_> {
     fn connect_web_content(&mut self, message: ConnectWebContent) -> Result<(), Misbehavior> {
         let client = client_of_connection(message.web_content_connection_id);
         self.core.connect_web_content(client, message.client);
+        Ok(())
+    }
+
+    fn disconnect_web_content(&mut self, message: DisconnectWebContent) -> Result<(), Misbehavior> {
+        let client = client_of_connection(message.web_content_connection_id);
+        self.core.disconnect_web_content(client, self.now);
         Ok(())
     }
 

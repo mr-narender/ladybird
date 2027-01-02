@@ -20,7 +20,7 @@ use crate::runtime::completion::{Completion, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::iterator::{get_iterator_from_method, iterator_close, iterator_step_value};
+use crate::runtime::iterator::{get_iterator_from_method_impl, iterator_close, iterator_step_value};
 use crate::runtime::keyed_collections::canonicalize_keyed_collection_key;
 use crate::runtime::native_function::{RawNativeFunction, raw_native};
 use crate::runtime::object::{
@@ -95,7 +95,7 @@ impl SetPrototype {
         function
     }
 
-    fn of_realm(vm: &Vm, realm: Gc<Realm>) -> Gc<SetPrototype> {
+    pub(super) fn of_realm(vm: &Vm, realm: Gc<Realm>) -> Gc<SetPrototype> {
         realm
             .intrinsics()
             .set_prototype(vm)
@@ -240,7 +240,7 @@ impl SetPrototype {
         else {
             // a. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
             let keys_iterator =
-                get_iterator_from_method(vm, Value::from_object(other_record.set_object), other_record.keys)?;
+                get_iterator_from_method_impl(vm, Value::from_object(other_record.set_object), other_record.keys)?;
 
             // b. Let next be NOT-STARTED.
             // c. Repeat, while next is not DONE,
@@ -300,22 +300,16 @@ impl SetPrototype {
         // 5. Let numEntries be the number of elements in entries.
         // 6. Let index be 0.
         // 7. Repeat, while index < numEntries,
-        let iterator = set.begin();
-        while !iterator.is_end() {
-            let value = iterator.current();
-
+        for value in set.values() {
             // a. Let e be entries[index].
             // b. Set index to index + 1.
             // c. If e is not empty, then
-            // NOTE: This is handled in Map::IteratorImpl.
 
             // i. Perform ? Call(callbackfn, thisArg, « e, e, S »).
             call(vm, callback_fn, this_arg, &[value, value, Value::from_object(set)])?;
 
             // ii. NOTE: The number of elements in entries may have increased during execution of callbackfn.
             // iii. Set numEntries to the number of elements in entries.
-            // NOTE: This is handled in Map::IteratorImpl.
-            iterator.advance();
         }
 
         // 8. Return undefined.
@@ -358,11 +352,8 @@ impl SetPrototype {
             // a. Let thisSize be the number of elements in O.[[SetData]].
             // b. Let index be 0.
             // c. Repeat, while index < thisSize,
-            let iterator = set.begin();
-            while !iterator.is_end() {
+            for e in set.values() {
                 // i. Let e be O.[[SetData]][index].
-                let e = iterator.current();
-
                 // ii. Set index to index + 1.
                 // iii. If e is not empty, then
                 //     1. Let inOther be ToBoolean(? Call(otherRec.[[Has]], otherRec.[[SetObject]], « e »)).
@@ -382,14 +373,13 @@ impl SetPrototype {
 
                 //     3. NOTE: The number of elements in O.[[SetData]] may have increased during execution of otherRec.[[Has]].
                 //     4. Set thisSize to the number of elements in O.[[SetData]].
-                iterator.advance();
             }
         }
         // 6. Else,
         else {
             // a. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
             let keys_iterator =
-                get_iterator_from_method(vm, Value::from_object(other_record.set_object), other_record.keys)?;
+                get_iterator_from_method_impl(vm, Value::from_object(other_record.set_object), other_record.keys)?;
 
             // b. Let next be NOT-STARTED.
             // c. Repeat, while next is not DONE,
@@ -436,11 +426,8 @@ impl SetPrototype {
             // a. Let thisSize be the number of elements in O.[[SetData]].
             // b. Let index be 0.
             // c. Repeat, while index < thisSize,
-            let iterator = set.begin();
-            while !iterator.is_end() {
+            for e in set.values() {
                 // i. Let e be O.[[SetData]][index].
-                let e = iterator.current();
-
                 // ii. Set index to index + 1.
                 // iii. If e is not empty, then
                 //     1. Let inOther be ToBoolean(? Call(otherRec.[[Has]], otherRec.[[SetObject]], « e »)).
@@ -455,14 +442,13 @@ impl SetPrototype {
 
                 //     3. NOTE: The number of elements in O.[[SetData]] may have increased during execution of otherRec.[[Has]].
                 //     4. Set thisSize to the number of elements in O.[[SetData]].
-                iterator.advance();
             }
         }
         // 5. Else,
         else {
             // a. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
             let keys_iterator =
-                get_iterator_from_method(vm, Value::from_object(other_record.set_object), other_record.keys)?;
+                get_iterator_from_method_impl(vm, Value::from_object(other_record.set_object), other_record.keys)?;
 
             // b. Let next be NOT-STARTED.
             // c. Repeat, while next is not DONE,
@@ -502,11 +488,8 @@ impl SetPrototype {
         // 5. Let thisSize be the number of elements in O.[[SetData]].
         // 6. Let index be 0.
         // 7. Repeat, while index < thisSize,
-        let iterator = set.begin();
-        while !iterator.is_end() {
+        for e in set.values() {
             // a. Let e be O.[[SetData]][index].
-            let e = iterator.current();
-
             // b. Set index to index + 1.
             // c. If e is not empty, then
             //     i. Let inOther be ToBoolean(? Call(otherRec.[[Has]], otherRec.[[SetObject]], « e »)).
@@ -521,7 +504,6 @@ impl SetPrototype {
 
             //     iii. NOTE: The number of elements in O.[[SetData]] may have increased during execution of otherRec.[[Has]].
             //     iv. Set thisSize to the number of elements in O.[[SetData]].
-            iterator.advance();
         }
 
         // 8. Return true.
@@ -544,7 +526,7 @@ impl SetPrototype {
 
         // 5. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
         let keys_iterator =
-            get_iterator_from_method(vm, Value::from_object(other_record.set_object), other_record.keys)?;
+            get_iterator_from_method_impl(vm, Value::from_object(other_record.set_object), other_record.keys)?;
 
         // 6. Let next be NOT-STARTED.
         // 7. Repeat, while next is not DONE,
@@ -591,7 +573,7 @@ impl SetPrototype {
 
         // 4. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
         let keys_iterator =
-            get_iterator_from_method(vm, Value::from_object(other_record.set_object), other_record.keys)?;
+            get_iterator_from_method_impl(vm, Value::from_object(other_record.set_object), other_record.keys)?;
 
         // 5. Let resultSetData be a copy of O.[[SetData]].
         let result = set.copy(vm);
@@ -642,7 +624,7 @@ impl SetPrototype {
 
         // 4. Let keysIter be ? GetIteratorFromMethod(otherRec.[[SetObject]], otherRec.[[Keys]]).
         let keys_iterator =
-            get_iterator_from_method(vm, Value::from_object(other_record.set_object), other_record.keys)?;
+            get_iterator_from_method_impl(vm, Value::from_object(other_record.set_object), other_record.keys)?;
 
         // 5. Let resultSetData be a copy of O.[[SetData]].
         let result = set.copy(vm);

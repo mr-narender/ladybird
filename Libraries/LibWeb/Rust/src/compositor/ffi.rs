@@ -13,7 +13,9 @@ use crate::painting::drawn_image::{EncodedImage, EncodedImageHandle};
 use ak::Span;
 use libcompositing_rust::display_list::commands::{CanvasId, CompositorContextId, ImageFrameResourceId};
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::*;
-use libcompositing_rust::ipc_types::{Compositing_ScreenshotRequestId, Compositing_WindowResizingInProgress};
+use libcompositing_rust::ipc_types::{
+    Compositing_PlaceholderCanvasToken, Compositing_ScreenshotRequestId, Compositing_WindowResizingInProgress,
+};
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::{IntPoint, IntSize};
 use libipc_rust::cpp_connection::encode_for_cpp;
@@ -25,6 +27,8 @@ use std::rc::Rc;
 /// What a connection calls: the functions that take a pointer with the `Web::Compositor::CompositorConnectionClient`
 /// that it was made for, and the others for the documents of the thread. An event goes as the bytes that C++ decodes it
 /// from.
+///
+/// Only a ScriptHook can run script, or update style or layout.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FfiCompositorConnectionHost {
@@ -48,16 +52,19 @@ pub struct FfiCompositorConnectionHost {
         display_interval_milliseconds: f64,
         frame_time_kind: u8,
     ),
-    pub animated_content_moved_under_pointer: extern "C" fn(context_id: u64, frame_time_nanoseconds: i64),
     pub overlay_scrollbar_visibility_changed:
         extern "C" fn(node_id: i64, node_kind: u8, pseudo_element_type: u8, vertical: bool, hidden: bool),
     /// Paints the contexts, and hands over their frames before it returns.
+    /// NB: This updates the rendering of the contexts first, whose steps can run script. The event loop calls it for a
+    ///     message of the connection, where no code holds a token.
     pub paint_contexts_for_screenshot: extern "C" fn(context_ids: Span<'_, u64>),
     pub did_lose_webgl_context: extern "C" fn(canvas_id: u64),
-    pub placeholder_canvas_committed: extern "C" fn(canvas_id: u64, size: IntSize, origin_clean: bool),
+    pub placeholder_canvas_committed: extern "C" fn(token_high: u64, token_low: u64, size: IntSize, origin_clean: bool),
 }
 
 /// What C++ has an answer handed to, once at most. It is destroyed without one if the connection goes away first.
+///
+/// Only a ScriptHook can run script, or update style or layout.
 #[repr(C)]
 pub struct FfiAnswerReceiver {
     pub receiver: *mut c_void,
@@ -315,15 +322,17 @@ pub extern "C" fn compositor_connection_stop_canvas_capture(connection: &Composi
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_connection_commit_placeholder_canvas(
     connection: &CompositorConnection,
-    canvas_id: u64,
-    secret: u64,
+    token_high: u64,
+    token_low: u64,
     source_canvas_id: Option<&u64>,
     size: IntSize,
     origin_clean: bool,
 ) {
     connection.post(CommitPlaceholderCanvas {
-        canvas_id: CanvasId(canvas_id),
-        secret,
+        token: Compositing_PlaceholderCanvasToken {
+            high: token_high,
+            low: token_low,
+        },
         source_canvas_id: source_canvas_id.copied().map(CanvasId),
         size,
         origin_clean,

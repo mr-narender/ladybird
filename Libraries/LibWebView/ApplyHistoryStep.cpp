@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibWebView/Application.h>
 #include <LibWebView/ApplyHistoryStep.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalDocument.h>
@@ -206,9 +207,6 @@ void ApplyHistoryStep::record_writes_before_switch(ChangingNavigable& changing_n
         return;
     for (auto& write : writes)
         write.steps(Core::Promise<Empty>::construct());
-
-    // The switch gave the document the history object length from before the writes.
-    m_nonchanging_navigables_that_still_need_updates.append(changing_navigable.id);
 }
 
 // The process running the job applied its continuation.
@@ -233,21 +231,35 @@ void ApplyHistoryStep::after_document_populated(ChangingNavigable& changing_navi
     changing_navigable_continuation.update_only = update_only;
 
     if (!update_only && changing_navigable_continuation.populated_document) {
+        auto& updates = changing_navigable_continuation.history_entry_updates;
         if (auto loader = changing_navigable_continuation.population_loader())
-            changing_navigable_continuation.history_entry_updates = loader->history_entry_updates();
-        if (auto const& reload_url = changing_navigable_continuation.reload_url; reload_url.has_value()) {
-            auto& updates = changing_navigable_continuation.history_entry_updates;
-            if (!updates.url.has_value())
-                updates.url = *reload_url;
+            updates = loader->history_entry_updates();
+        if (changing_navigable_continuation.reload_url.has_value())
             updates.clear_classic_history_api_state = true;
-        }
         auto const& target_document = *changing_navigable_continuation.populated_document;
         auto const& old_origin = changing_navigable_continuation.target_entry->document_state->origin;
+        // NB: A page that comes back from its file goes on, although it has another opaque origin in its new process.
+        auto const is_of_another_origin = target_document.origin() != old_origin && !target_document.is_of_saved_page();
 
         // 2. If targetEntry's document's origin is not same origin with oldOrigin, then set targetEntry's classic history
         //    API state to StructuredSerializeForStorage(null).
-        if (target_document.origin() != old_origin)
-            changing_navigable_continuation.history_entry_updates.clear_classic_history_api_state = true;
+        if (is_of_another_origin)
+            updates.clear_classic_history_api_state = true;
+
+        // AD-HOC: Entries that share a document state share its document, so a document of another origin gets a document
+        //         state of its own, as one that a redirect led to does.
+        // NB: A document with an opaque origin gets a new one each time it loads.
+        auto both_origins_are_opaque = old_origin.has_value() && old_origin->is_opaque() && target_document.origin().is_opaque();
+        if (is_of_another_origin
+            && !both_origins_are_opaque
+            && changing_navigable_continuation.population_loader()
+            && !updates.replacement_document_state.has_value()) {
+            auto document_state = changing_navigable_continuation.target_entry->document_state->descriptor();
+            document_state.id = Application::the().allocate_ui_process_cross_process_id();
+            document_state.reload_pending = false;
+            document_state.reload_bypasses_cache = false;
+            updates.replacement_document_state = move(document_state);
+        }
 
         // 3. If all of the following are true:
         //     - navigable's parent is null;
@@ -257,8 +269,8 @@ void ApplyHistoryStep::after_document_populated(ChangingNavigable& changing_navi
         //    then set targetEntry's document state's navigable target name to the empty string.
         if (!changing_navigable_continuation.navigable().parent()
             && !(target_document.browsing_context().is_auxiliary() && target_document.browsing_context().opener_browsing_context())
-            && target_document.origin() != old_origin) {
-            changing_navigable_continuation.history_entry_updates.clear_navigable_target_name = true;
+            && is_of_another_origin) {
+            updates.clear_navigable_target_name = true;
         }
     }
 
@@ -458,14 +470,9 @@ void ApplyHistoryStep::process_changing_navigable_continuations()
         if (auto* target_entry = m_session_history.get_the_target_history_entry(navigable, target_step())) {
             NonnullRefPtr claimed_target_entry = changing_navigable_continuation.target_entry;
             if (is_in_claimed_slot(changing_navigable_continuation, *target_entry)) {
-                // A push during a reload leaves the document it pushed from, whose URL the reload loaded. The entry that
-                // it pushed takes that URL, for the address to be that of the page, and not the state for its own URL.
-                if (target_entry->navigation_api_key != claimed_target_entry->navigation_api_key) {
-                    auto& updates = changing_navigable_continuation.history_entry_updates;
-                    if (!updates.url.has_value())
-                        updates.url = claimed_target_entry->url;
-                    updates.clear_classic_history_api_state = true;
-                }
+                // A reload doesn't preserve the state of an entry pushed while it was loading.
+                if (target_entry->navigation_api_key != claimed_target_entry->navigation_api_key)
+                    changing_navigable_continuation.history_entry_updates.clear_classic_history_api_state = true;
                 // NB: The job follows a replacement, so that the entry recorded as the navigable's active one is the
                 //     entry as the session history has it.
                 changing_navigable_continuation.target_entry = *target_entry;
@@ -483,14 +490,14 @@ void ApplyHistoryStep::process_changing_navigable_continuations()
 
         // 7. Let (scriptHistoryLength, scriptHistoryIndex) be the result of getting the history object length and
         //    index given traversable and targetStep.
-        auto history_object_length_and_index = m_session_history.get_the_history_object_length_and_index(target_step());
+        auto history_object_length_and_index = m_session_history.get_the_history_object_length_and_index(target_step(), *changing_navigable_continuation.target_entry, changing_navigable_continuation.history_entry_updates);
 
         // 8. Append navigable to navigablesThatMustWaitBeforeHandlingSyncNavigation.
         m_navigables_that_must_wait_before_handling_sync_navigation.set(changing_navigable_continuation.id);
 
         // 9. Let entriesForNavigationAPI be the result of getting session history entries for the navigation API
         //    given navigable and targetStep.
-        auto entries_for_navigation_api = m_session_history.get_session_history_entries_for_the_navigation_api(navigable, target_step());
+        auto entries_for_navigation_api = m_session_history.get_session_history_entries_for_the_navigation_api(navigable, target_step(), changing_navigable_continuation.history_entry_updates);
         if (!entries_for_navigation_api.has_value()) {
             // AD-HOC: The canonical mirror is reconciling the navigable, so its continuation cannot be applied.
             end_changing_navigable_job(changing_navigable_continuation);
@@ -609,6 +616,13 @@ void ApplyHistoryStep::update_nonchanging_navigables()
     // 17. Let (scriptHistoryLength, scriptHistoryIndex) be the result of getting the history object length and index
     //     given traversable and targetStep.
     auto history_object_length_and_index = m_session_history.get_the_history_object_length_and_index(target_step());
+
+    // AD-HOC: A navigable that has switched needs an update too if the history has changed since.
+    for (auto const& changing_navigable : m_changing_navigables) {
+        auto const& continuation = changing_navigable->continuation;
+        if (continuation.has_value() && continuation->history_object_length_and_index != history_object_length_and_index)
+            m_nonchanging_navigables_that_still_need_updates.append(changing_navigable->id);
+    }
 
     // 18. For each navigable of nonchangingNavigablesThatStillNeedUpdates, queue a global task on the navigation and
     //     traversal task source given navigable's active window to run the steps:

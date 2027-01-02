@@ -76,8 +76,7 @@ fn straight_line_code() {
         b1:
           v14 InitializeFrame temps r1, r2
           v11 CallSlowPath (#10, r0) -> r0
-          v12 EmptyToUndefined (r0) -> r1
-          moves r1 -> r0
+          v12 EmptyToUndefined (r0) -> r0
           v13 Return (r0)
         spill slots: 0
         ",
@@ -298,28 +297,14 @@ fn swapping_loop_phis_go_through_a_temp_slot() {
         b2:
           v12 Phi -> r0
           v13 Phi -> r1
-          v14 BranchTruthy (r0)
+          v14 Branch (r0)
         b3:
+          moves r0 -> s0, r1 -> r0, s0 -> r1
           v15 Jump
         b4:
-          v16 Jump
-        b5:
-          moves r0 -> r1
-          v17 ToBoolean (r1) -> r0
-          v18 Branch (r0)
-        b6:
-          moves s0 -> r0, s1 -> r1
-          v19 Jump
-        b7:
-          moves s1 -> r1
-          v20 Jump
-        b8:
-          moves r0 -> s2, r1 -> r0, s2 -> r1
-          v21 Jump
-        b9:
           moves r1 -> r0
-          v23 Return (r0)
-        spill slots: 3
+          v17 Return (r0)
+        spill slots: 1
         ",
     );
 }
@@ -340,8 +325,10 @@ fn loop_phis_share_spill_slots_with_their_inputs() {
             increment(r(6)),
             Instruction::JumpFalse {
                 condition: l(0),
-                target: label(12),
+                target: label(13),
             },
+            // All three loop variables are live across this call.
+            add(r(5), l(0), l(1)),
             increment(l(0)),
             increment(l(1)),
             increment(r(6)),

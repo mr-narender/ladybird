@@ -111,7 +111,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let none = layout.indexed_storage_kind_none;
         let packed = layout.indexed_storage_kind_packed;
         let holey = layout.indexed_storage_kind_holey;
-        if (none, packed, holey) == (0, 1, 2) {
+        if (packed, none, holey) == (0, 1, 2) {
             let storage = Address::new(array, layout.object_indexed_storage_kind as i32);
             self.masm.branch8_memory_imm(Condition::Above, &storage, holey, exit);
         } else {
@@ -149,12 +149,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// cannot find the element on a prototype, or if it can with `invert`.
     pub(in crate::codegen) fn emit_branch_on_no_inherited_elements(
         &mut self,
-        node: NodeId,
         object: Gpr,
+        prototype: Gpr,
         target: Label,
         invert: bool,
     ) {
-        let prototype = self.temp(node, 0);
         let other = self.masm.new_label();
         let fail = if invert { target } else { other };
         let success = if invert { other } else { target };
@@ -166,7 +165,15 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.runtime.layout.object_flag_has_magical_length,
             plain,
         );
-        self.branch_unless_plain_prototype(object, self.runtime.array_prototype, prototype, fail);
+        self.branch_unless_prototype(object, self.runtime.array_prototype, fail);
+        if let Some(set) = self.runtime.default_array_prototype_chain_watchpoint_set {
+            // Check the watchpoint only on a miss. Depending on it would discard the code on
+            // unrelated prototype changes even if the array never had a hole.
+            self.move_cell(prototype, set);
+            self.branch_on_prototype_chain_validity(Condition::NonZero, prototype, success);
+        }
+        self.move_cell(prototype, self.runtime.array_prototype);
+        self.branch_unless_plain_indexed_object(prototype, fail);
         self.masm.jump(check_object_prototype);
 
         self.masm.bind(plain);
@@ -230,29 +237,17 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// `LoadElementsCapacity`: the capacity of packed or holey indexed
     /// storage, and 0 without storage.
     pub(in crate::codegen) fn emit_load_elements_capacity(&mut self, node: NodeId) {
-        let (object, output, elements) = (self.input(node, 0), self.output(node), self.temp(node, 0));
+        let (object, output) = (self.input(node, 0), self.output(node));
         let layout = self.runtime.layout;
-        let none = self.masm.new_label();
         let done = self.masm.new_label();
+        // Without storage the pointer is already the zero-extended capacity of zero.
         self.masm
-            .load64(elements, &Address::new(object, layout.object_indexed_elements as i32));
-        self.masm.branch_test64(Condition::Zero, elements, u64::MAX, none);
+            .load64(output, &Address::new(object, layout.object_indexed_elements as i32));
+        self.masm.branch_test64(Condition::Zero, output, u64::MAX, done);
         // NB: The runtime allocates no storage whose capacity is not an int32.
         self.masm
-            .load32(output, &Address::new(elements, layout.indexed_elements_capacity));
+            .load32(output, &Address::new(output, layout.indexed_elements_capacity));
         self.masm.bind(done);
-        self.deferred_missing_elements.push((node, none, done));
-    }
-
-    /// The capacities of objects without storage, which few arrays that code
-    /// reads elements of are.
-    pub(super) fn emit_deferred_missing_elements(&mut self) {
-        for (node, none, done) in self.deferred_missing_elements.take() {
-            self.annotate(super::CodeAnnotation::Deferred(node));
-            self.masm.bind(none);
-            self.masm.move_imm32(self.output(node), 0);
-            self.masm.jump(done);
-        }
     }
 
     /// `AppendElement`: stores the value at the index of the object's

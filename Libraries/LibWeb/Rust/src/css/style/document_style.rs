@@ -35,9 +35,11 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DocumentReadyState, PageDarkness};
 use crate::dom::node_directory::{node_from_unique_id, unique_id};
 use crate::dom::node_ref::NodeRef;
+use crate::dom::page_snapshot::saved_document::DocumentHead;
 use crate::fast_hash::{FastMap, FastSet};
 use crate::html::body::LinkColors;
 use crate::html::navigable_container::is_top_level_document;
+use crate::html::offset_parent::flat_tree_parent_element;
 use crate::layout::host_reads::read_arena;
 use crate::layout::viewport_propagation::root_background_source;
 use crate::painting::force_dark::canvas_is_already_dark;
@@ -47,15 +49,21 @@ use crate::painting::record::paint::background_resolution::canvas_background_col
 use crate::painting::style_queries::system_color;
 use crate::render_state::BegunRead;
 use crate::stage::MainThread;
+use crate::stage::MainThreadToken;
+use crate::stage::MayRunScript;
 use ak::Utf16FlyString;
 use libgfx_rust::Color;
+use libsnapshot_rust::{SnapshotInParts, Writer};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::Arc;
 
 /// Runs `steps`, which must run no script.
-pub(super) fn without_script<R>(main_thread: &mut MainThread<'_>, steps: impl FnOnce(&mut MainThread<'_>) -> R) -> R {
+pub(super) fn without_script<R>(
+    main_thread: &mut MayRunScript<'_>,
+    steps: impl FnOnce(&mut MayRunScript<'_>) -> R,
+) -> R {
     let hooks = microtask_hooks(main_thread);
     (hooks.forbid_script)();
     let result = steps(main_thread);
@@ -66,51 +74,81 @@ pub(super) fn without_script<R>(main_thread: &mut MainThread<'_>, steps: impl Fn
 /// Elements by their unique IDs, which do not keep them alive.
 pub(super) type WeakElementIds = RefCell<FastSet<i64>>;
 
+#[derive(SnapshotInParts)]
 pub(crate) struct DocumentStyle {
     /// https://drafts.css-houdini.org/css-properties-values-api/#dom-window-registeredpropertyset-slot
+    #[snapshot(refused = "CSS.registerProperty()")]
     pub(crate) registered_property_set: RefCell<FastMap<Utf16FlyString, CustomPropertyRegistration>>,
+    #[snapshot(made_again = "from the style sheets")]
     pub(crate) registered_properties_from_css_property_rules:
         RefCell<FastMap<Utf16FlyString, CustomPropertyRegistration>>,
+    #[snapshot(made_again = "tells the states of one page from each other")]
     pub(crate) custom_property_registration_generation: Cell<u64>,
+    #[snapshot(made_again = "from the style sheets")]
     pub(crate) custom_property_registry: RefCell<Arc<CustomPropertyRegistry>>,
+    #[snapshot(made_again = "as style runs again")]
     pub(crate) custom_property_registry_is_current: Cell<bool>,
+    #[snapshot(made_again = "as style runs again")]
     pub(crate) custom_property_environments_need_republishing: Cell<bool>,
 
     /// https://html.spec.whatwg.org/multipage/semantics.html#meta-color-scheme
+    #[snapshot(made_again = "from the meta elements")]
     supported_color_schemes: RefCell<Option<Vec<Utf16FlyString>>>,
+    #[snapshot(made_again = "from the meta elements")]
     supported_color_schemes_are_only: Cell<bool>,
+    #[snapshot(in_part = DocumentHead::script_has_matched_dark_color_scheme)]
     script_matched_dark_color_scheme: Cell<bool>,
+    #[snapshot(made_again = "tells the states of one page from each other")]
     dark_color_scheme_query_generation: Cell<u64>,
+    #[snapshot(made_again = "from the style sheets")]
     style_sheets_match_dark_color_scheme: Cell<Option<bool>>,
 
     /// How far the viewport may move before a media rule of the document answers otherwise.
+    #[snapshot(made_again = "as style runs again")]
     pub(super) steady_viewport_for_media_rules: Cell<SteadyViewport>,
     /// The same for its MediaQueryLists and the media attributes of its elements.
+    #[snapshot(made_again = "as style runs again")]
     pub(super) steady_viewport_for_media_query_lists: Cell<SteadyViewport>,
     /// The elements to restyle as the viewport changes that the engine does not know to read it.
+    #[snapshot(made_again = "as style runs again")]
     pub(super) elements_with_viewport_dependent_style: WeakElementIds,
 
     /// The colors that the link, alink and vlink attributes of the document's body elements give its links.
+    #[snapshot(refused = "a body element that gives the links a color")]
     pub(crate) link_colors: Cell<LinkColors>,
 
+    #[snapshot(made_again = "as style runs again")]
     pub(crate) inline_style_blocks: RefCell<InlineStyleBlocks>,
+    #[snapshot(made_again = "as style runs again")]
     elements_with_dirty_style_attributes: WeakElementIds,
+    #[snapshot(made_again = "as style runs again")]
     elements_with_dirty_svg_presentation_attribute_style: WeakElementIds,
     /// The elements whose style attributes a style update left out, as nothing of the engine read them.
+    #[snapshot(made_again = "as style runs again")]
     elements_with_unreported_style_attributes: WeakElementIds,
 
+    #[snapshot(made_again = "as style runs again")]
     style_stabilization_epoch_depth: Cell<u64>,
+    #[snapshot(made_again = "as style runs again")]
     style_stabilization_pass_count: Cell<u64>,
     /// https://drafts.csswg.org/css-transitions-2/#current-transition-generation
+    #[snapshot(made_again = "tells the states of one page from each other")]
     transition_generation: Cell<u64>,
     /// Moves on whenever the timelines an element declares by name, or the timeline names it scopes, may have changed.
+    #[snapshot(made_again = "tells the states of one page from each other")]
     timeline_declarations_generation: Cell<u64>,
+    #[snapshot(made_again = "as style runs again")]
     style_stabilization_has_style_reactions: Cell<bool>,
+    #[snapshot(made_again = "as style runs again")]
     animated_custom_property_changes_in_stabilization_epoch: RefCell<FastMap<u32, u64>>,
+    #[snapshot(made_again = "as style runs again")]
     animated_custom_property_moves_in_stabilization_epoch: Cell<u64>,
+    #[snapshot(made_again = "as style runs again")]
     size_container_moves_in_stabilization_epoch: RefCell<FastMap<StyleNodeID, u64>>,
 
+    #[snapshot(made_again = "counts for tests and tools")]
     pub(super) style_update_statistics: Cell<StyleUpdateStatistics>,
+    #[snapshot(made_again = "from the lists of the browser")]
     pub(crate) content_blocker: ContentBlockerState,
 }
 
@@ -186,13 +224,21 @@ impl DocumentStyleField {
     }
 }
 
+impl SnapshotInParts for DocumentStyleField {
+    fn refuse_what_files_lack(&self, writer: &mut Writer<'_>) {
+        if let Some(style) = self.get() {
+            style.refuse_what_files_lack(writer);
+        }
+    }
+}
+
 pub(super) fn style_of(document: &NodeRef) -> &DocumentStyle {
     document.document_core().style().ensure()
 }
 
 // NB: The codes are those of PreferredColorScheme.
-const DARK: u8 = 1;
-const LIGHT: u8 = 2;
+pub(crate) const DARK: u8 = 1;
+pub(crate) const LIGHT: u8 = 2;
 
 /// Sets the color schemes `document` supports, if it says which, and restyles what depends on them where they changed.
 pub(crate) fn set_supported_color_schemes(document: NodeRef, schemes: Option<Vec<Utf16FlyString>>, only: bool) {
@@ -272,7 +318,7 @@ fn canvas_color(document: NodeRef, read: &BegunRead, preferred: u8) -> Color {
     system_color(keyword::CANVAS, canvas_color_scheme(document, read, preferred) == DARK)
 }
 
-fn canvas_color_scheme(document: NodeRef, read: &BegunRead, preferred: u8) -> u8 {
+pub(crate) fn canvas_color_scheme(document: NodeRef, read: &BegunRead, preferred: u8) -> u8 {
     let supported = style_of(&document).supported_color_schemes.borrow();
     match read_html_element_ui(document, read, |ui| {
         (ui.color_scheme, ui.color_schemes.as_slice().is_empty())
@@ -368,7 +414,7 @@ pub(super) fn supported_color_scheme_codes(document: NodeRef) -> Option<SmallVec
 
 fn has_matching_dark_color_scheme_query(document: NodeRef) -> bool {
     let style = style_of(&document);
-    if style.script_matched_dark_color_scheme.get() {
+    if script_has_matched_dark_color_scheme(document) {
         return true;
     }
     let generation = document.document_core().style_sheet_set_generation();
@@ -395,6 +441,15 @@ fn has_matching_dark_color_scheme_query(document: NodeRef) -> bool {
     style.dark_color_scheme_query_generation.set(generation);
     style.style_sheets_match_dark_color_scheme.set(Some(matched));
     matched
+}
+
+/// Whether script has asked for a dark color scheme that the page matched.
+pub(crate) fn script_has_matched_dark_color_scheme(document: NodeRef) -> bool {
+    style_of(&document).script_matched_dark_color_scheme.get()
+}
+
+pub(crate) fn set_script_has_matched_dark_color_scheme(document: NodeRef, has_matched: bool) {
+    style_of(&document).script_matched_dark_color_scheme.set(has_matched);
 }
 
 /// Forgets whether a style sheet of `document` matched a dark color scheme, and answers whether that was known.
@@ -444,9 +499,9 @@ pub(crate) fn mark_style_attribute_dirty(main_thread: &mut MainThread<'_>, eleme
 }
 
 /// Notes that the presentation attributes of the SVG element `element` changed what they declare.
-pub(crate) fn presentation_attribute_style_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn presentation_attribute_style_changed(main_thread: &mut MayRunScript<'_>, element: NodeRef) {
     let document = element.document();
-    flush_deferred_style_change_event(document);
+    flush_deferred_style_change_event(main_thread, document);
     if element.is_connected() {
         insert_element(
             main_thread,
@@ -457,14 +512,14 @@ pub(crate) fn presentation_attribute_style_changed(main_thread: &mut MainThread<
 }
 
 /// Visits the live elements among `ids` that are still connected in `document`.
-pub(super) fn visit_connected_elements(
-    main_thread: &mut MainThread<'_>,
+pub(super) fn visit_connected_elements<'host, T: MainThreadToken<'host>>(
+    main_thread: &mut T,
     document: NodeRef,
     ids: FastSet<i64>,
-    visit: &mut dyn FnMut(&mut MainThread<'_>, NodeRef),
+    visit: &mut dyn FnMut(&mut T, NodeRef),
 ) {
     for id in ids {
-        if let Some(element) = node_from_unique_id(main_thread, id)
+        if let Some(element) = node_from_unique_id(main_thread.main_thread(), id)
             && element.is_connected()
             && element.document() == document
         {
@@ -481,17 +536,17 @@ fn style_attribute_is_known_unread(document: NodeRef) -> bool {
     host_atoms::attribute_is_known_unread(host, name)
 }
 
-fn flush_dirty_svg_presentation_attribute_styles(main_thread: &mut MainThread<'_>, document: NodeRef) {
+fn flush_dirty_svg_presentation_attribute_styles(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     let elements = style_of(&document)
         .elements_with_dirty_svg_presentation_attribute_style
         .take();
     visit_connected_elements(main_thread, document, elements, &mut |main_thread, element| {
-        flush_deferred_style_change_event(document);
+        flush_deferred_style_change_event(main_thread, document);
         publish_presentational_hints(main_thread, element);
     });
 }
 
-pub(crate) fn synchronize_dirty_style_attributes(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn synchronize_dirty_style_attributes(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     flush_dirty_svg_presentation_attribute_styles(main_thread, document);
     // OPTIMIZATION: A style update synchronizes the style attribute of an element whose declarations script changed only
     //               for the selectors and attr()s of the style engine. Where none reads the attribute, it is
@@ -601,14 +656,14 @@ pub(crate) fn begin_style_stabilization_epoch(main_thread: &mut MainThread<'_>, 
     note_rendering_trace_event("style stabilization epoch");
 }
 
-pub(crate) fn end_style_stabilization_epoch(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn end_style_stabilization_epoch(main_thread: &mut MayRunScript<'_>, document: NodeRef) {
     let style = style_of(&document);
     let depth = style.style_stabilization_epoch_depth.get();
     assert!(depth > 0);
     if depth == 1 {
         // Transition actions are committed while the epoch is still active so cancellation events join the provisional
         // event queue and are published by the same observation barrier below.
-        commit_transition_stabilization_epoch(document, host_of(document));
+        commit_transition_stabilization_epoch(main_thread, document, host_of(document));
     }
     style.style_stabilization_epoch_depth.set(depth - 1);
     if depth == 1 {
@@ -678,7 +733,7 @@ pub(super) fn note_animated_custom_properties_moved_in_stabilization_epoch(docum
 
 /// Whether the dependents of a size container whose box moved are computed again, as they are for its first few moves in
 /// a style stabilization epoch.
-pub(crate) fn note_size_container_moved_in_stabilization_epoch(document: NodeRef, style_node: StyleNodeID) -> bool {
+pub(crate) fn note_size_container_moved_in_stabilization_epoch(element: NodeRef, style_node: StyleNodeID) -> bool {
     // Inline-size containment keeps a container's content out of its intrinsic inline size, but the content can still
     // move its inline size through its block size: a grid item with a preferred aspect ratio stretched in its row has
     // its column sized from the row again, and the row grows to fit the content. Content sized in container-relative
@@ -686,16 +741,34 @@ pub(crate) fn note_size_container_moved_in_stabilization_epoch(document: NodeRef
     // dependents keep the style they computed against its box from the moves before.
     const MOVES_OF_A_SIZE_CONTAINER_IN_AN_EPOCH: u64 = 8;
 
+    let document = element.document();
     if !is_in_style_stabilization_epoch(document) {
         return true;
     }
     let mut moves = style_of(&document)
         .size_container_moves_in_stabilization_epoch
         .borrow_mut();
-    let moves = moves.entry(style_node).or_default();
-    *moves += 1;
-    if *moves == MOVES_OF_A_SIZE_CONTAINER_IN_AN_EPOCH + 1 {
+    let moves_of_container = moves.entry(style_node).or_default();
+    *moves_of_container += 1;
+    let moves_of_container = *moves_of_container;
+    if moves_of_container <= MOVES_OF_A_SIZE_CONTAINER_IN_AN_EPOCH {
+        return true;
+    }
+
+    // NB: Nested containers settle from the outermost one inward, and each one that settles can move all of those inside
+    //     of it. So a container gets one more move for each container around it that moved.
+    let containers_around_that_moved = std::iter::successors(flat_tree_parent_element(element), |&ancestor| {
+        flat_tree_parent_element(ancestor)
+    })
+    .filter(|ancestor| {
+        ancestor
+            .style_node_id()
+            .is_some_and(|style_node| moves.contains_key(&style_node))
+    })
+    .count() as u64;
+    let move_limit = MOVES_OF_A_SIZE_CONTAINER_IN_AN_EPOCH + containers_around_that_moved;
+    if moves_of_container == move_limit + 1 {
         note_rendering_trace_event("size container move guard");
     }
-    *moves <= MOVES_OF_A_SIZE_CONTAINER_IN_AN_EPOCH
+    moves_of_container <= move_limit
 }

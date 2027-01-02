@@ -108,7 +108,7 @@ public:
     bool is_waiting_for_beforeunload(WebContentPage const&, Web::HTML::CrossProcessId check_id) const;
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#checking-if-unloading-is-canceled
-    void check_if_unloading_is_canceled(CanonicalNavigable&, Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult)> on_complete, Optional<Utf16String> navigation_id = {});
+    Optional<Web::HTML::CrossProcessId> check_if_unloading_is_canceled(CanonicalNavigable&, Function<void(Web::HTML::CheckIfUnloadingIsCanceledResult)> on_complete, Optional<Utf16String> navigation_id = {});
     // Whether a document of the tab is checking if unloading is canceled, for a navigation, a history step or a close.
     bool is_checking_if_unloading_is_canceled() const { return !m_pending_beforeunload_checks.is_empty(); }
     using DialogReply = Variant<IPC::Reply<>, IPC::Reply<bool>, IPC::Reply<Optional<Utf16String>>>;
@@ -116,9 +116,11 @@ public:
     bool has_open_dialog() const { return m_dialog.has_value(); }
     void open_dialog(WebContentPage&, Web::PendingDialog, Utf16String const&, DialogReply, Optional<Web::HTML::CrossProcessId> check_id = {});
     void close_dialog(Web::PendingDialog, bool accepted = false, Optional<Utf16String> const& response = {}, Optional<Web::HTML::CrossProcessId> check_id = {});
+    void close_top_level_traversable(bool prompt_to_unload);
     void definitely_close_top_level_traversable(bool prompt_to_unload);
     Vector<Web::HTML::CrossProcessId> active_document_ids() const;
     void request_close_preflight(Function<void(bool)>);
+    void drop_close_checks();
     void run_webdriver_commands_waiting_for_a_document();
     // The history populations of the navigable whose navigation params the UI process fetches see each change of its
     // ongoing navigation.
@@ -166,6 +168,7 @@ public:
     bool has_page_standing_in_for_lost_document() const { return m_page_standing_in_for_lost_document; }
     void did_activate_document_in(Badge<CanonicalNavigable>, WebContentPage& host);
     void remove_child_navigables_of(CanonicalNavigable&, CanonicalDocument const&);
+    void activate_next_document_of_lost_page(WebContentPage&);
     void did_lose_page(WebContentPage&, WebContentProcessLost);
 
     TraversableSessionHistory const& session_history() const { return m_session_history; }
@@ -294,7 +297,10 @@ private:
     Optional<Utf16String> reload_navigation_id(Web::HTML::CrossProcessId operation_id) const;
 
     Optional<i32> browser_ui_target_step() const;
-    void run_browser_ui_traversal_at_queue_position(Function<Optional<i32>()> select_target_step, Function<void()> on_ready, NonnullRefPtr<Core::Promise<Empty>>);
+    // Selects the step that a press on Back or Forward leads to from the step that the press before it leads to.
+    using TargetStepSelector = Function<Optional<i32>(i32 used_step)>;
+    void append_browser_ui_traversal_steps(TargetStepSelector, Function<void()> on_ready);
+    void run_browser_ui_traversal_at_queue_position(TargetStepSelector const&, Function<void()> on_ready, NonnullRefPtr<Core::Promise<Empty>>);
     void supersede_running_traversal(i32 target_step, Function<void()> on_ready);
     void abandon_traversal_load();
 
@@ -324,6 +330,8 @@ private:
     // The traversal or reload under way, from the browser's UI or a script, if any. It can be loading outside the queue.
     // Or the last press on Back or Forward, waiting for its first turn, whose step the next press counts from.
     HistoryOperation* m_running_traversal { nullptr };
+    // Presses on Back and Forward whose steps are still waiting in the queue, in the order of the queue.
+    OrderedHashMap<u64, TargetStepSelector> m_queued_presses;
     RefPtr<WebContentPage> m_page_standing_in_for_lost_document;
 
     // Pages that hold this tab, and host none of it, in a process holding part of a tab of its group.
@@ -350,6 +358,8 @@ private:
         bool is_for_close() const { return close_preflight || (!navigation_id.has_value() && !target_entry); }
     };
     HashMap<Web::HTML::CrossProcessId, PendingBeforeunloadCheck> m_pending_beforeunload_checks;
+    Optional<Web::HTML::CrossProcessId> m_close_check_id;
+    bool is_close_under_way() const;
     Optional<Web::HTML::CrossProcessId> check_if_unloading_is_canceled(Vector<Web::HTML::CrossProcessId>, PendingBeforeunloadCheck, ApplyHistoryStep const* traversal = nullptr);
     bool answer_beforeunload_prompt(Web::HTML::CrossProcessId, bool accepted);
     void did_receive_beforeunload_check_result(Web::HTML::CrossProcessId check_id, size_t next_group, Web::HTML::CheckIfUnloadingIsCanceledResult, Web::HTML::UnloadPromptShown);

@@ -13,7 +13,6 @@
 
 use ak::Utf16StringUnits;
 
-use super::body;
 use super::microsyntaxes::code_units;
 use super::microsyntaxes::is_ascii_digit;
 use super::microsyntaxes::parse_integer;
@@ -34,6 +33,7 @@ use crate::dom::strings::BorrowedString;
 use crate::layout::layout_changes::LayoutChange;
 use crate::render_state::ArenaChange;
 use crate::stage::MainThread;
+use crate::stage::MayRunScript;
 use ak::character_types::is_ascii_space;
 
 /// `input` without the ASCII whitespace at its start and end, as AK's trim_ascii_whitespace() has it.
@@ -361,7 +361,7 @@ fn layout_data_changed(main_thread: &MainThread<'_>, element: NodeRef) {
 
 /// The attribute change steps of a frameset element, for its layout data and the event handlers of its window.
 pub(crate) fn attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     _old_value: Option<BorrowedString>,
@@ -371,7 +371,7 @@ pub(crate) fn attribute_change_steps(
         return;
     };
     // NB: These match the local name of the attribute, whatever its namespace.
-    if body::WINDOW_EVENT_HANDLER_CONTENT_ATTRIBUTES.contains(&local_name) {
+    if event_handlers::WINDOW_EVENT_HANDLER_CONTENT_ATTRIBUTES.contains(&local_name) {
         let value = changed_attribute_value(main_thread, element, name, |value| value.raw());
         event_handlers::element_event_handler_attribute_changed(
             main_thread,
@@ -402,7 +402,7 @@ pub(crate) fn attribute_change_steps(
 
 /// The children changed steps of a frameset element.
 pub(crate) fn children_changed_steps(
-    main_thread: &mut MainThread<'_>,
+    main_thread: &mut MayRunScript<'_>,
     element: NodeRef,
     _: ChildrenChangeKind,
     _: Option<NodeRef>,

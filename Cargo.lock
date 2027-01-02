@@ -1318,6 +1318,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuzz_xml"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_allocator",
+ "libxml_rust",
+ "rustc-demangle",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2104,6 +2114,7 @@ dependencies = [
  "ladybird_test_links",
  "libc",
  "libcrypto_rust",
+ "libipc_rust",
  "liburl_rust",
  "rustc-demangle",
 ]
@@ -2227,6 +2238,7 @@ dependencies = [
  "libjs_runtime_macros",
  "libregex_compiler",
  "libregex_rust",
+ "libsnapshot_rust",
  "libunicode_rust",
  "num-bigint 0.5.1",
  "num-integer",
@@ -2329,11 +2341,34 @@ name = "libscreencapture_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
- "cbindgen",
  "ladybird_build_support",
  "libcore_rust",
  "libipc_rust",
  "libmedia_rust",
+]
+
+[[package]]
+name = "libsnapshot_rust"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "flate2",
+ "ladybird_test_links",
+ "libcrypto_rust",
+ "libgc_api",
+ "libsnapshot_rust_macros",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.12",
+]
+
+[[package]]
+name = "libsnapshot_rust_macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -2434,6 +2469,7 @@ dependencies = [
  "foldhash",
  "indexmap",
  "ladybird_allocator",
+ "ladybird_build_support",
  "ladybird_test_links",
  "liballocator",
  "libaudio_rust",
@@ -2451,6 +2487,7 @@ dependencies = [
  "libmedia_rust",
  "libmediaclient_rust",
  "libscreencapture_rust",
+ "libsnapshot_rust",
  "libtextcodec_rust",
  "libunicode_rust",
  "liburl_rust",
@@ -2528,6 +2565,7 @@ dependencies = [
  "libmediaclient_rust",
  "libregex_compiler",
  "libregex_rust",
+ "libsnapshot_rust",
  "libtextcodec_rust",
  "liburl_rust",
  "libweb_css_parser",
@@ -2623,12 +2661,6 @@ dependencies = [
 [[package]]
 name = "libxml_rust"
 version = "0.1.0"
-dependencies = [
- "ak",
- "ladybird_allocator",
- "ladybird_build_support",
- "rustc-demangle",
-]
 
 [[package]]
 name = "linux-raw-sys"

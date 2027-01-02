@@ -270,6 +270,12 @@ pub enum FfiRecordingStart {
     Recorded,
 }
 
+#[repr(C)]
+pub struct FfiPresentationChanges {
+    pub presented_other_scroll_offsets: bool,
+    pub hover_may_be_stale: bool,
+}
+
 /// How a recording in flight landed.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -300,6 +306,11 @@ pub extern "C" fn document_host_has_boxes_with_auto_content_visibility(host: &Do
         .boxes_with_auto_content_visibility
         .borrow()
         .is_empty()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_last_layout_had_default_anchors(host: &DocumentHost) -> bool {
+    host.last_layout_had_default_anchors()
 }
 
 /// Where the first piece of the inline box `inline_paintable` has its padding edge, if the box is one that is in pieces.

@@ -269,13 +269,42 @@ bool ConnectionBase::send_raw_sync_request(MessageBuffer& request, u32 response_
     auto response = wait_for_response_impl(response_endpoint_magic, request_id.value(), MayCancel::Yes);
     if (!response)
         return false;
-    auto outcome = static_cast<RawMessage&>(*response).hand_to_rust(hand_over_response);
-    if (outcome.misbehavior.has_value()) {
-        dbgln("IPC::ConnectionBase ({:p}) got a response it cannot use ({}), disconnecting.", this, *outcome.misbehavior);
-        shutdown();
-        return false;
-    }
-    return true;
+    return hand_response_to_rust(*response, hand_over_response);
+}
+
+void ConnectionBase::send_raw_request(MessageBuffer& request, i32 response_message_id, ReplyCallback<FfiRawMessage> on_reply)
+{
+    auto terms = on_reply.terms();
+    auto hand_over_reply = [this, on_reply = move(on_reply)](ReplyOr<NonnullOwnPtr<Message>> response) {
+        if (response.is_error()) {
+            on_reply.deliver(response.release_error());
+            return;
+        }
+        // NB: The callback can let go of the connection.
+        NonnullRefPtr protector { *this };
+        (void)hand_response_to_rust(*response.value(), [&](FfiRawMessage message) { on_reply.deliver(message); });
+    };
+    send_request(request, response_message_id, { move(hand_over_reply), move(terms) });
+}
+
+// Answers whether Rust could use the response. If not, the connection ends.
+bool ConnectionBase::hand_response_to_rust(Message& response, Function<void(FfiRawMessage)> const& hand_over_response)
+{
+    auto outcome = static_cast<RawMessage&>(response).hand_to_rust(hand_over_response);
+    if (!outcome.misbehavior.has_value())
+        return true;
+    dbgln("IPC::ConnectionBase ({:p}) got a response it cannot use ({}), disconnecting.", this, *outcome.misbehavior);
+    shutdown();
+    return false;
+}
+
+void ConnectionBase::post_message_from_rust(void* connection, ReadonlyBytes bytes, ReadonlySpan<RawAttachment> attachments)
+{
+    auto& self = *static_cast<ConnectionBase*>(connection);
+    VERIFY(self.m_owner_thread_id.is_current_thread());
+    auto message = adopt_encoded_message(bytes, attachments);
+    // NB: A message is lost once the peer is gone, as any other.
+    (void)self.post_message(message);
 }
 
 bool ConnectionBase::send_sync_request_from_rust(void* connection, ReadonlyBytes bytes, ReadonlySpan<RawAttachment> attachments, u32 response_endpoint_magic, i32 response_message_id, void* response_sink, void (*take_response)(void* response_sink, FfiRawMessage))
@@ -308,6 +337,7 @@ FfiConnection ConnectionBase::to_ffi_with_one_reference()
     ref();
     return {
         .connection_with_one_reference = this,
+        .post_message = post_message_from_rust,
         .send_sync_request = send_sync_request_from_rust,
         .ref = ref_from_rust,
         .unref = unref_from_rust,
@@ -432,7 +462,7 @@ void ConnectionBase::wait_for_transport_to_become_readable(Optional<MonotonicTim
     m_transport->wait_until_readable(deadline);
 }
 
-ConnectionBase::PeerEOF ConnectionBase::drain_messages_from_peer()
+ConnectionBase::PeerEOF ConnectionBase::drain_messages_from_peer(WaitsForResponse waits_for_response)
 {
     VERIFY(m_owner_thread_id.is_current_thread());
     if (m_died)
@@ -465,7 +495,8 @@ ConnectionBase::PeerEOF ConnectionBase::drain_messages_from_peer()
         return PeerEOF::Yes;
     }
 
-    if (!m_unprocessed_messages.is_empty()) {
+    // NB: A wait for a response schedules this itself, for what is left once it took the response.
+    if (!m_unprocessed_messages.is_empty() && (waits_for_response == WaitsForResponse::No || schedule_shutdown == Transport::ShouldShutdown::Yes)) {
         deferred_invoke([this] {
             handle_messages();
         });
@@ -518,6 +549,13 @@ OwnPtr<IPC::Message> ConnectionBase::wait_for_matching_message(Function<bool(Mes
         if (canceller)
             canceller->set_transport_waited_on(nullptr);
     };
+    ScopeGuard handle_other_messages_later = [&] {
+        if (!m_unprocessed_messages.is_empty()) {
+            deferred_invoke([this] {
+                handle_messages();
+            });
+        }
+    };
 
     auto take_matching_message = [&]() -> OwnPtr<IPC::Message> {
         // A handler can wait while older messages still await dispatch in its batch, which they're taken out of here.
@@ -548,7 +586,7 @@ OwnPtr<IPC::Message> ConnectionBase::wait_for_matching_message(Function<bool(Mes
         //     taken in everything the peer sent, the response among it.
         if (!is_open()) {
             m_transport->wait_until_incoming_is_current();
-            if (drain_messages_from_peer() == PeerEOF::Yes)
+            if (drain_messages_from_peer(WaitsForResponse::Yes) == PeerEOF::Yes)
                 peer_disconnected_during_wait = true;
             if (canceller && canceller->is_cancelled())
                 return {};
@@ -560,7 +598,7 @@ OwnPtr<IPC::Message> ConnectionBase::wait_for_matching_message(Function<bool(Mes
             return {};
 
         wait_for_transport_to_become_readable(deadline);
-        if (drain_messages_from_peer() == PeerEOF::Yes) {
+        if (drain_messages_from_peer(WaitsForResponse::Yes) == PeerEOF::Yes) {
             peer_disconnected_during_wait = true;
             break;
         }

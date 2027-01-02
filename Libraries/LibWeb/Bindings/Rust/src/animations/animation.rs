@@ -8,14 +8,20 @@
 
 //! Animation, https://www.w3.org/TR/web-animations-1/#the-animation-interface
 
+use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ops::Deref;
 use core::ptr::NonNull;
+use libweb_rust::dom::bindings::OnMainThread;
+use libweb_rust::dom::bindings::ScriptHook;
 
 use ak::Utf16String;
 pub(crate) use libcompositing_rust::animation_timing::{AnimationPlayState, AnimationReplaceState};
 use libcompositing_rust::animation_timing::{TimeValue, TimeValueType};
-use libjs_rust::api::{Gc, MarkedVec, Realm, RecordedCell, ThrowCompletionOr, Trace, Value, Visitor, Vm};
+use libjs_rust::api::{
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, MarkedVec, Realm, RecordedCell, ThrowCompletionOr, Trace, Value,
+    Visitor, Vm,
+};
 use libweb_rust::AnimationRecordRef;
 use libweb_rust::dom::bindings::EventTargetCell;
 use libweb_rust::dom::node::NodeCell;
@@ -41,7 +47,8 @@ use crate::bindings::global_object::realm_window_associated_document;
 use crate::bindings::interface::{
     Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, realm_of_node_document, with_temporary_execution_context,
 };
-use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::promise::{TaskPriority, TaskSource, queue_a_global_task, queue_a_global_task_with_cell};
+use crate::bindings::world::on_main_thread;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, ToWorldValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css_animation::CSSAnimation;
@@ -74,24 +81,24 @@ fn exception_of(exception: AnimationException) -> Exception {
     }
 }
 
-fn run(animation: &AnimationRecordRef, procedure: AnimationProcedure) -> WebIdlResult<()> {
-    animation.run(procedure).map_err(exception_of)
+fn run(cx: impl OnMainThread, animation: &AnimationRecordRef, procedure: AnimationProcedure) -> WebIdlResult<()> {
+    animation.run(cx, procedure).map_err(exception_of)
 }
 
 /// The current time of the timeline of the animation as script observes it, which is unresolved where it has none.
-fn timeline_time_for_observation(animation: &AnimationRecordRef) -> Option<TimeValue> {
-    animation.timeline()?.current_time_for_observation()
+fn timeline_time_for_observation(cx: impl OnMainThread, animation: &AnimationRecordRef) -> Option<TimeValue> {
+    animation.timeline()?.current_time_for_observation(cx)
 }
 
 /// https://www.w3.org/TR/web-animations-1/#animation-current-time
 /// As script observes it.
-pub(crate) fn current_time_for_observation(animation: &AnimationRecordRef) -> Option<TimeValue> {
-    animation.current_time_at(timeline_time_for_observation(animation))
+pub(crate) fn current_time_for_observation(cx: impl OnMainThread, animation: &AnimationRecordRef) -> Option<TimeValue> {
+    animation.current_time_at(timeline_time_for_observation(cx, animation))
 }
 
 /// AD-HOC: What an update of the timing of the associated effect tells the animation.
-pub(crate) fn effect_timing_changed(animation: &AnimationRecordRef) {
-    animation.update_finished_state(true, None);
+pub(crate) fn effect_timing_changed(cx: impl OnMainThread, animation: &AnimationRecordRef) {
+    animation.update_finished_state(cx, true, None);
 }
 
 /// The realm of the node document's relevant global object of `element`, a live `DOM::Element` of the host.
@@ -237,14 +244,6 @@ impl AnyAnimation {
             Self::CSSTransition(animation) => cell_into_abi(animation),
         }
     }
-
-    fn event_target_owner(self) {
-        match self {
-            Self::Animation(animation) => animation.event_target.set_owner(animation),
-            Self::CSSAnimation(animation) => animation.event_target.set_owner(animation),
-            Self::CSSTransition(animation) => animation.event_target.set_owner(animation),
-        }
-    }
 }
 
 impl ToWorldValue for AnyAnimation {
@@ -290,7 +289,6 @@ pub(crate) fn animation_object(vm: &Vm, animation: &AnimationRecordRef) -> AnyAn
             unreachable!("only CSS animations and transitions get their objects lazily")
         }
     };
-    object.event_target_owner();
     animation.set_object_cell(NonNull::new(object.cell()));
     object
 }
@@ -350,17 +348,16 @@ impl Animation {
     ) -> Ref<Self> {
         // 1. Let animation be a new Animation object.
         let animation = allocate(vm, |_| Self::new(realm, AnimationRecordRef::new_script_animation()));
-        animation.event_target.set_owner(animation);
         animation.record.set_object_cell(NonNull::new(cell_into_abi(animation)));
 
         // 2. Run the procedure to set the timeline of an animation on animation passing timeline as the new timeline;
         //    or, if the timeline argument is missing, passing the default document timeline of the Document associated
         //    with the Window that is the current global object.
-        animation.record.set_timeline(timeline);
+        animation.record.set_timeline(on_main_thread(vm), timeline);
 
         // 3. Run the procedure to set the associated effect of an animation on animation passing source as the new
         //    effect.
-        animation.record.set_effect(effect);
+        animation.record.set_effect(on_main_thread(vm), effect);
 
         animation
     }
@@ -387,7 +384,7 @@ impl Animation {
 
     pub(crate) fn set_effect(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         effect: Option<AnyAnimationEffect>,
     ) -> WebIdlResult<()> {
         // Setting this attribute updates the object’s associated effect using the procedure to set the associated
@@ -396,13 +393,14 @@ impl Animation {
         //     sets that one's associated effect too, on that one's timeline. The old effect stays alive while the host
         //     performs what the procedure asks, which recomputes the style of its target.
         let _old_effect: Option<EffectRecordRef> = self.record.effect();
-        self.record.set_effect(effect.as_ref().map(|effect| effect.record()));
+        self.record
+            .set_effect(cx, effect.as_ref().map(|effect| effect.record()));
         Ok(())
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-timeline
     pub(crate) fn timeline(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<AnyAnimationTimeline>> {
-        self.record.update_style_of_owning_element();
+        self.record.update_style_of_owning_element(cx);
         Ok(self
             .record
             .timeline()
@@ -414,7 +412,7 @@ impl Animation {
     // https://drafts.csswg.org/web-animations-2/#setting-the-timeline
     pub(crate) fn set_timeline(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         timeline: Option<AnyAnimationTimeline>,
     ) -> WebIdlResult<()> {
         // AD-HOC: When the timeline of a CSS animation is modified by the author from JS we should no longer apply
@@ -424,7 +422,7 @@ impl Animation {
         }
         // NB: The procedure runs in the record.
         self.record
-            .set_timeline(timeline.as_ref().map(|timeline| timeline.record()));
+            .set_timeline(cx, timeline.as_ref().map(|timeline| timeline.record()));
         Ok(())
     }
 
@@ -497,7 +495,7 @@ impl Animation {
 
     // https://drafts.csswg.org/web-animations-2/#dom-animation-starttime
     pub(crate) fn start_time(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CSSNumberish>> {
-        self.record.update_style_of_owning_element();
+        self.record.update_style_of_owning_element(cx);
         Ok(self
             .record
             .playback()
@@ -511,7 +509,7 @@ impl Animation {
     // https://drafts.csswg.org/web-animations-2/#set-the-start-time
     pub(crate) fn set_start_time(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         new_start_time: Option<CSSNumberish>,
     ) -> WebIdlResult<()> {
         // Setting this attribute updates the start time using the procedure to set the start time of this object to
@@ -525,21 +523,21 @@ impl Animation {
         let new_start_time = self.validate_a_css_numberish_time(new_start_time)?;
 
         // NB: The other steps run in the record.
-        self.record.set_start_time(new_start_time);
+        self.record.set_start_time(cx, new_start_time);
         Ok(())
     }
 
     // https://drafts.csswg.org/web-animations-2/#dom-animation-currenttime
     pub(crate) fn current_time(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CSSNumberish>> {
-        self.record.update_style_of_owning_element();
-        Ok(current_time_for_observation(&self.record).map(|time| time_value_as_css_numberish(cx.vm(), time)))
+        self.record.update_style_of_owning_element(cx);
+        Ok(current_time_for_observation(cx, &self.record).map(|time| time_value_as_css_numberish(cx.vm(), time)))
     }
 
     // https://drafts.csswg.org/web-animations-1/#animation-set-the-current-time
     // https://drafts.csswg.org/web-animations-2/#set-the-current-time
     pub(crate) fn set_current_time(
         &self,
-        _: &BrandedCallContext<'_>,
+        cx: &BrandedCallContext<'_>,
         seek_time: Option<CSSNumberish>,
     ) -> WebIdlResult<()> {
         // AD-HOC: We validate here instead of within silently_set_current_time so we have access to the `TimeValue`
@@ -547,7 +545,7 @@ impl Animation {
         let seek_time = self.validate_a_css_numberish_time(seek_time)?;
 
         // NB: The procedure runs in the record.
-        self.record.set_current_time(seek_time).map_err(exception_of)
+        self.record.set_current_time(cx, seek_time).map_err(exception_of)
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-playbackrate
@@ -555,14 +553,14 @@ impl Animation {
         Ok(self.record.playback_rate())
     }
 
-    pub(crate) fn set_playback_rate(&self, _: &BrandedCallContext<'_>, playback_rate: f64) -> WebIdlResult<()> {
+    pub(crate) fn set_playback_rate(&self, cx: &BrandedCallContext<'_>, playback_rate: f64) -> WebIdlResult<()> {
         // Setting this attribute follows the procedure to set the playback rate of this object to the new value.
-        run(&self.record, AnimationProcedure::SetPlaybackRate(playback_rate))
+        run(cx, &self.record, AnimationProcedure::SetPlaybackRate(playback_rate))
     }
 
     // https://drafts.csswg.org/web-animations-2/#dom-animation-rangestart
     pub(crate) fn range_start(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<TimelineRangeValue> {
-        self.record.update_style_of_owning_element();
+        self.record.update_style_of_owning_element(cx);
         let [start, _] = self.record.range();
         Ok(range_edge_to_bindings(cx.vm(), start, false))
     }
@@ -573,7 +571,7 @@ impl Animation {
 
     // https://drafts.csswg.org/web-animations-2/#dom-animation-rangeend
     pub(crate) fn range_end(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<TimelineRangeValue> {
-        self.record.update_style_of_owning_element();
+        self.record.update_style_of_owning_element(cx);
         let [_, end] = self.record.range();
         Ok(range_edge_to_bindings(cx.vm(), end, true))
     }
@@ -585,7 +583,7 @@ impl Animation {
     fn set_range_edge(&self, cx: &BrandedCallContext<'_>, value: TimelineRangeValue, is_end: bool) -> WebIdlResult<()> {
         let document = realm_window_associated_document(self.realm);
         let edge = parse_timeline_range_edge(cx, document.cell(), value, is_end)?;
-        self.record.set_range_edge(is_end, edge);
+        self.record.set_range_edge(cx, is_end, edge);
         // AD-HOC: Like the timeline, a range edge script sets takes precedence over the animation-range-start or
         //         animation-range-end property from then on, as WPT expects
         //         (scroll-animations/css/animation-range-ignored.html).
@@ -600,11 +598,11 @@ impl Animation {
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-playstate
-    pub(crate) fn play_state(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<AnimationPlayState> {
+    pub(crate) fn play_state(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<AnimationPlayState> {
         // NB: Script observes the play state of an animation with the style of the document of its owning element
         //     computed, at the current time it observes.
-        self.record.update_style_of_owning_document();
-        let current_time = current_time_for_observation(&self.record);
+        self.record.update_style_of_owning_document(cx);
+        let current_time = current_time_for_observation(cx, &self.record);
         Ok(self.record.play_state_at(current_time))
     }
 
@@ -614,8 +612,8 @@ impl Animation {
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-pending
-    pub(crate) fn pending(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
-        self.record.update_style_of_owning_element();
+    pub(crate) fn pending(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+        self.record.update_style_of_owning_element(cx);
         Ok(self.record.pending())
     }
 
@@ -654,17 +652,17 @@ impl Animation {
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-ready
     pub(crate) fn ready<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
-        self.record.update_style_of_owning_element();
+        self.record.update_style_of_owning_element(&*cx);
         Ok(self.current_ready_promise(cx.vm()).load(cx))
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-finished
     pub(crate) fn finished<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
-        self.record.update_style_of_owning_element();
+        self.record.update_style_of_owning_element(&*cx);
         // NB: An animation that script observes finished ahead of the timeline's own current time settles its finished
         //     promise as it reads it, at the time it observes.
         if let Some(timeline) = self.record.timeline() {
-            let observed_timeline_time = timeline_time_for_observation(&self.record);
+            let observed_timeline_time = timeline_time_for_observation(&*cx, &self.record);
             let observed_current_time = self.record.current_time_at(observed_timeline_time);
             let current_time = self.record.current_time_at(timeline.current_time());
             if !self.record.playback().is_finished
@@ -673,7 +671,7 @@ impl Animation {
             {
                 let previous_override = timeline.style_sampling_override();
                 timeline.set_style_sampling_override(Some(observed_timeline_time));
-                self.record.update_finished_state(false, observed_current_time);
+                self.record.update_finished_state(&*cx, false, observed_current_time);
                 timeline.set_style_sampling_override(previous_override);
             }
         }
@@ -788,38 +786,38 @@ impl Animation {
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-cancel
-    pub(crate) fn cancel(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    pub(crate) fn cancel(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // NB: Canceling an animation that is not idle settles its promises and creates its cancel event.
         if self.record.is_idle() {
-            return run(&self.record, AnimationProcedure::Cancel);
+            return run(cx, &self.record, AnimationProcedure::Cancel);
         }
-        with_temporary_execution_context(self.realm, || run(&self.record, AnimationProcedure::Cancel))
+        with_temporary_execution_context(self.realm, || run(cx, &self.record, AnimationProcedure::Cancel))
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-finish
-    pub(crate) fn finish(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    pub(crate) fn finish(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // NB: Finishing an animation can resolve its current ready promise.
-        with_temporary_execution_context(self.realm, || run(&self.record, AnimationProcedure::Finish))
+        with_temporary_execution_context(self.realm, || run(cx, &self.record, AnimationProcedure::Finish))
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-play
-    pub(crate) fn play(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        run(&self.record, AnimationProcedure::Play)
+    pub(crate) fn play(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        run(cx, &self.record, AnimationProcedure::Play)
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-pause
-    pub(crate) fn pause(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        run(&self.record, AnimationProcedure::Pause)
+    pub(crate) fn pause(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        run(cx, &self.record, AnimationProcedure::Pause)
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-updateplaybackrate
-    pub(crate) fn update_playback_rate(&self, _: &BrandedCallContext<'_>, playback_rate: f64) -> WebIdlResult<()> {
-        run(&self.record, AnimationProcedure::UpdatePlaybackRate(playback_rate))
+    pub(crate) fn update_playback_rate(&self, cx: &BrandedCallContext<'_>, playback_rate: f64) -> WebIdlResult<()> {
+        run(cx, &self.record, AnimationProcedure::UpdatePlaybackRate(playback_rate))
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-reverse
-    pub(crate) fn reverse(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        run(&self.record, AnimationProcedure::Reverse)
+    pub(crate) fn reverse(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        run(cx, &self.record, AnimationProcedure::Reverse)
     }
 
     // https://drafts.csswg.org/web-animations-1/#dom-animation-commitstyles
@@ -844,8 +842,8 @@ impl Animation {
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-persist
-    pub(crate) fn persist(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-        run(&self.record, AnimationProcedure::Persist)
+    pub(crate) fn persist(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+        run(cx, &self.record, AnimationProcedure::Persist)
     }
 
     /// The bytes of the object, and those of the object of its associated effect.
@@ -977,24 +975,80 @@ fn relevant_realm(animation: &AnimationRecordRef) -> Gc<Realm> {
     )
 }
 
+/// What the task that runs the finish notification steps of an animation holds until it has run them.
+struct FinishNotification {
+    animation: RefCell<Option<AnimationRecordRef>>,
+    realm: Gc<Realm>,
+}
+
+// SAFETY: Visits the realm, and the cells that keep alive what the record names.
+unsafe impl Trace for FinishNotification {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        visitor.visit(self.realm);
+        if let Some(animation) = self.animation.borrow().as_ref() {
+            animation.visit_host_cells(visitor);
+        }
+    }
+}
+
+static FINISH_NOTIFICATION_CLASS: EmbedderClass<FinishNotification> =
+    EmbedderClass::new("FinishNotification").traced_on_owner_thread_only();
+
+impl EmbedderValue for FinishNotification {
+    const CLASS: &'static EmbedderClass<Self> = &FINISH_NOTIFICATION_CLASS;
+}
+
+/// Runs the finish notification steps of the animation that the cell holds.
+///
+/// # Safety
+///
+/// `cell` must be a live cell of FINISH_NOTIFICATION_CLASS whose steps have not run.
+unsafe extern "C" fn run_finish_notification(cell: *mut c_void) {
+    let cell = NonNull::new(cell.cast::<EmbedderCell<FinishNotification>>()).expect("the task keeps its cell alive");
+    // SAFETY: Guaranteed by the caller.
+    let notification = unsafe { Gc::from_non_null(cell) };
+    let animation = notification.animation.borrow().clone().expect("the steps run once");
+    let vm = Vm::of_this_thread();
+    with_temporary_execution_context(notification.realm, || {
+        animation.run_finish_notification_steps(on_main_thread(vm));
+    });
+    notification.animation.take();
+}
+
+/// An animation in the list of a MarkedVec, whose roots LibGC gathers on the main thread.
+#[derive(Clone)]
+struct RootedAnimation(AnimationRecordRef);
+
+// SAFETY: Visits the cells that keep alive what the record names.
+unsafe impl Trace for RootedAnimation {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.0.visit_host_cells(visitor);
+    }
+}
+
 pub(crate) const HOOKS: AnimationHooks = AnimationHooks {
-    perform_object_effect: |animation, effect| {
+    perform_object_effect: ScriptHook::new(|animation, effect| {
         // NB: Only an animation with an object has promises script can observe, and hears its playback events.
         if let Some(object) = existing_animation_object(animation) {
             object.perform_effect(Vm::of_this_thread(), effect);
         }
-    },
+    }),
     queue_finish_notification_task: |animation| {
         let realm = relevant_realm(animation);
-        let task = queue_a_global_task(
-            Vm::of_this_thread(),
-            realm.global_object(),
-            TaskSource::DOMManipulation,
-            (animation.clone(), realm),
-            |_, (animation, realm)| {
-                with_temporary_execution_context(realm, || animation.run_finish_notification_steps());
-            },
-        );
+        let notification = FINISH_NOTIFICATION_CLASS.allocate(Vm::of_this_thread(), |_| FinishNotification {
+            animation: RefCell::new(Some(animation.clone())),
+            realm,
+        });
+        // SAFETY: The cell is live, and is the one that the steps take.
+        let task = unsafe {
+            queue_a_global_task_with_cell(
+                realm.global_object(),
+                TaskSource::DOMManipulation,
+                TaskPriority::Normal,
+                notification.as_ptr().cast(),
+                run_finish_notification,
+            )
+        };
         animation.set_finish_notification_task(task.host_id());
     },
     with_temporary_execution_context: |animation, steps| {
@@ -1002,7 +1056,9 @@ pub(crate) const HOOKS: AnimationHooks = AnimationHooks {
     },
     with_animation_roots: |steps| {
         let animations = MarkedVec::new(Vm::of_this_thread());
-        steps(AnimationRoots::new(&|animation| animations.push(animation)));
+        steps(AnimationRoots::new(&|animation| {
+            animations.push(RootedAnimation(animation));
+        }));
     },
 };
 

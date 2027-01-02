@@ -17,17 +17,20 @@ use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Object, Realm, Trace, Utf16View, Value, Visitor, Vm,
 };
+use libsnapshot_rust::{Refusal, Snapshot, SnapshotInParts, Writer};
+use libweb_rust::dom::bindings as dom_bindings;
+use libweb_rust::dom::node_core::DocumentReadyState;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{
     CppEnvironmentSettingsObject, relevant_settings_object, settings_object_of_realm,
 };
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
-use crate::bindings::promise::{OnceSteps, pending_steps, run_pending_steps};
+use crate::bindings::promise::{OnceSteps, WaitingSteps, pending_steps, run_pending_steps};
 use crate::bindings::realm_data::realm_data;
-use crate::bindings::world::StoredValue;
+use crate::bindings::world::{StoredValue, on_main_thread};
 use crate::content_security_policy::blocking_algorithms::{
     policies_block_string_compilation, world_allows_compilation,
 };
@@ -41,8 +44,13 @@ use crate::html::microtask_queue::{active_script, timer_nesting_level_of_current
 use crate::html::running_scripts::run_a_classic_script;
 use crate::html::script_fetch_options::ScriptFetchOptions;
 use crate::html::scripts::{create_a_classic_script, javascript_state_of};
+use crate::html::visibility_state::VisibilityState;
+use crate::html::window_environment_settings_object::time_origin;
 use crate::html::window_or_worker_global_scope::TimerHandler;
+use crate::page::media_elements::document_is_playing_audio;
 use crate::platform::timer::CppTimer;
+use crate::snapshot::scripts::ReferenceToClassicScript;
+use crate::snapshot::timers::{SavedTimer, SavedTimers};
 use crate::trusted_types::trusted_type_policy::{
     SCRIPT_SINK_GROUP, TrustedType, TrustedTypeName, TrustedTypeOrString, get_trusted_type_compliant_string,
 };
@@ -56,30 +64,41 @@ unsafe extern "C" {
         cell: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
     );
-
-    /// What the timers of the Window read of its associated Document, a set of the TIMER_DOCUMENT_* bits. Writes the
-    /// origin of the grid of the wake-ups that a hidden document holds its timers back to, when it does.
-    fn web_html_window_timer_document_state(window: *mut c_void, wake_up_grid_origin: *mut f64) -> u8;
 }
-
-// NB: The bits of HTML::TimerDocumentState.
-const TIMER_DOCUMENT_DESTROYED: u8 = 1 << 0;
-const TIMER_DOCUMENT_LOADED: u8 = 1 << 1;
-const TIMER_DOCUMENT_HIDDEN: u8 = 1 << 2;
-const TIMER_DOCUMENT_THROTTLED: u8 = 1 << 3;
 
 /// What the timers of the Window read of its associated Document.
 fn document_state_of(window: &CppWindow) -> DocumentState {
-    let mut wake_up_grid_origin = 0.0;
-    // SAFETY: The Window is live, and the grid origin outlives the call.
-    let state = unsafe { web_html_window_timer_document_state(window.as_ptr(), &raw mut wake_up_grid_origin) };
-    DocumentState {
-        destroyed: state & TIMER_DOCUMENT_DESTROYED != 0,
-        loaded: state & TIMER_DOCUMENT_LOADED != 0,
-        hidden: state & TIMER_DOCUMENT_HIDDEN != 0,
-        throttled: state & TIMER_DOCUMENT_THROTTLED != 0,
-        wake_up_grid_origin,
+    let vm = Vm::of_this_thread();
+    let document = window.associated_document();
+    let mut state = DocumentState {
+        destroyed: document.has_been_destroyed(),
+        loaded: dom_bindings::document_ready_state(on_main_thread(vm), document.cell()) == DocumentReadyState::Complete,
+        ..DocumentState::default()
+    };
+
+    // NB: A document takes its visibility state from its navigable when that activates it. Until then, for example while
+    //     it is still being populated, the state is the default, hidden. So only a fully active document counts as
+    //     hidden here.
+    if !document.is_fully_active() || document.visibility_state() != VisibilityState::Hidden {
+        return state;
     }
+    state.hidden = true;
+
+    // NB: A document playing audio is doing what the user asked of it, as a music player is, so it keeps its timers,
+    //     as it does in other browsers. The background page of an extension keeps its timers as well: it is never
+    //     shown, and the extension does its work there, which pages and the popup of the extension may be waiting for.
+    if document_is_playing_audio(vm, &document) || document.page().is_background_page_of_extension() {
+        return state;
+    }
+    state.throttled = true;
+
+    // NB: The grid is aligned to the time origin of the page's local root document, the same grid for every frame of
+    //     the page, so all of their timers run in one wake-up rather than each frame's in its own.
+    let root_window = document
+        .navigable()
+        .and_then(|navigable| navigable.local_root().active_window());
+    state.wake_up_grid_origin = time_origin(root_window.as_ref().unwrap_or(window));
+    state
 }
 
 /// The unsafe shared current time, https://w3c.github.io/hr-time/#dfn-unsafe-shared-current-time, in milliseconds.
@@ -100,6 +119,23 @@ enum TimerThrottlingClass {
     Immediate,
     Delayed,
     Chained,
+}
+
+impl TimerThrottlingClass {
+    /// The class of a timer that a task of the timer nesting level sets with the timeout.
+    // NB: A hidden document leaves a timer with no delay alone — the page's own yield points, which other browsers
+    //     keep prompt too — and holds every other one back, a timer past nesting level 5 the hardest: a page
+    //     re-arming timers from their own callbacks is just what a hidden page shouldn't stay busy with (see
+    //     throttled_timer_delay()).
+    fn of_new_timer(nesting_level: u32, timeout: i32) -> Self {
+        if nesting_level > 5 {
+            Self::Chained
+        } else if timeout == 0 {
+            Self::Immediate
+        } else {
+            Self::Delayed
+        }
+    }
 }
 
 /// What the timers of a Window read of its associated Document. A global that is not a Window has none, and reads
@@ -152,23 +188,30 @@ impl TimerArguments {
 }
 
 /// The handler of the task of the timer initialization steps, once step 1 has made a string of one that is no Function.
-#[derive(Clone, Trace)]
-enum TaskHandler {
+#[derive(Clone, Trace, Snapshot)]
+pub(crate) enum TaskHandler {
     Function(CallbackFunction),
     String(Utf16String),
 }
 
 /// What step 9 of the timer initialization steps runs the task with.
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 struct TimerTask {
+    #[snapshot(in_part = SavedTimer::handler)]
     handler: TaskHandler,
+    #[snapshot(in_part = SavedTimer::timeout)]
     timeout: i32,
+    #[snapshot(in_part = SavedTimer::arguments)]
     arguments: Option<TimerArgumentsRef>,
     /// The realm of the script of a wrapper world other than the main one that set a timer whose handler is a string,
     /// which runs in that realm, or None.
+    #[snapshot(refused = "a timer of an extension")]
     world_realm: Option<Gc<Realm>>,
+    #[snapshot(in_part = SavedTimer::repeat)]
     repeat: bool,
+    #[snapshot(in_part = SavedTimer::id)]
     id: i32,
+    #[snapshot(in_part = SavedTimer::initiating_script)]
     initiating_script: Option<CppCell>,
 }
 
@@ -190,24 +233,44 @@ enum CompletionStep {
     WaitPart { remaining: u64, steps: OnceSteps },
 }
 
+impl SnapshotInParts for CompletionStep {
+    fn refuse_what_files_lack(&self, writer: &mut Writer<'_>) {
+        match self {
+            Self::QueueTimerTask { task, nesting_level: _ } => task.refuse_what_files_lack(writer),
+            Self::WaitPart { .. } => writer.refuse("a timeout that is not one of setTimeout() or setInterval()"),
+        }
+    }
+}
+
 /// A timer of the map of active timers, on a platform timer.
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 struct Timer {
+    #[snapshot(made_again = "with the window")]
     timers: GlobalTimersRef,
+    #[snapshot(in_part = SavedTimer::id)]
     key: i32,
+    #[snapshot(in_part = SavedTimer::repeat)]
     repeating: bool,
+    #[snapshot(made_again = "with the timer")]
     platform_timer: GcRefCell<Option<CppTimer>>,
+    #[snapshot(in_parts)]
     completion_step: GcRefCell<CompletionStep>,
     #[gc(untraced)]
+    #[snapshot(made_again = "from the nesting level and the timeout")]
     throttling_class: Cell<TimerThrottlingClass>,
     /// When the timer would fire if nothing held it back: a moment on the monotonic clock, in milliseconds.
+    #[snapshot(in_part = SavedTimer::milliseconds_left)]
     deadline: Cell<f64>,
     /// The interval of the platform timer, in milliseconds.
+    #[snapshot(made_again = "from what is left until the deadline")]
     interval: Cell<i32>,
     #[gc(untraced)]
+    #[snapshot(made_again = "from what is left until the deadline")]
     earliest_firing: Cell<MonotonicTime>,
-    /// Whether the platform timer runs.
+    /// Whether the platform timer runs, or the timer came due while its page was frozen and waits for it to go on.
+    #[snapshot(made_again = "every timer without a queued firing is active")]
     active: Cell<bool>,
+    #[snapshot(waits_for = "the task of a timer")]
     has_queued_firing: Cell<bool>,
 }
 
@@ -220,30 +283,43 @@ impl EmbedderValue for Timer {
 type TimerRef = Gc<EmbedderCell<Timer>>;
 
 /// What a global object keeps of its timers.
-#[derive(Trace)]
+#[derive(Trace, SnapshotInParts)]
 pub(crate) struct GlobalTimers {
     /// The relevant realm of the global, whose global object it is.
+    #[snapshot(made_again = "with the window")]
     realm: Gc<Realm>,
+    #[snapshot(made_again = "with the window")]
     window: Option<CppWindow>,
+    #[snapshot(in_part = SavedTimers::next_timer_id)]
     next_timer_id: Cell<i32>,
     /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#map-of-active-timers
+    #[snapshot(in_parts)]
     timers: GcRefCell<HashMap<i32, TimerRef>>,
     /// The keys of the timers of run steps after a timeout for other specifications.
     #[gc(untraced)]
+    #[snapshot(made_again = "each is among the timers, which refuse it")]
     internal_timer_ids: RefCell<HashSet<i32>>,
     /// Never after the earliest deadline of the timers that wait on the platform timer.
+    #[snapshot(made_again = "with the timers")]
     earliest_timer_deadline: Cell<f64>,
     /// The interval between the wake-ups a hidden document holds its delayed timers back to; a test can shorten it.
+    #[snapshot(made_again = "only a test changes it")]
     hidden_document_timer_wake_up_interval: Cell<f64>,
     /// The rarer wake-ups a hidden document holds its chained timers back to once it has been hidden for the grace
     /// period — a minute for a document that had finished loading when it hid, five for one that was still loading,
     /// which are the values of other browsers; a test can shorten all three.
+    #[snapshot(made_again = "only a test changes it")]
     intensive_timer_wake_up_interval: Cell<f64>,
+    #[snapshot(made_again = "only a test changes it")]
     intensive_timer_throttling_grace_period_once_loaded: Cell<f64>,
+    #[snapshot(made_again = "only a test changes it")]
     intensive_timer_throttling_grace_period_while_loading: Cell<f64>,
+    #[snapshot(made_again = "as the loaded page is hidden")]
     intensive_timer_throttling_grace_timer: GcRefCell<Option<CppTimer>>,
+    #[snapshot(made_again = "as the loaded page is hidden")]
     chained_timers_intensively_throttled: Cell<bool>,
     /// When a chained timer last ran while the document was hidden (see throttled_timer_delay()).
+    #[snapshot(made_again = "as the loaded page is hidden")]
     last_chained_timer_wake_up: Cell<Option<f64>>,
 }
 
@@ -402,6 +478,15 @@ fn queue_a_timer_task<C: Trace + Clone + 'static>(
 }
 
 impl GlobalTimers {
+    pub(crate) fn next_timer_id(&self) -> i32 {
+        self.next_timer_id.get()
+    }
+
+    /// For a page that is loaded from a file.
+    pub(crate) fn set_next_timer_id(&self, id: i32) {
+        self.next_timer_id.set(id);
+    }
+
     fn allocate_timer_id(&self) -> i32 {
         // NB: Timer IDs count up from 1, wrapping at the largest i32 and skipping any still in use, since pages clear
         //     "every timer" by counting down from the ID of a new one.
@@ -418,6 +503,13 @@ impl GlobalTimers {
         self.window
             .as_ref()
             .map_or_else(DocumentState::default, document_state_of)
+    }
+
+    fn page_is_frozen(&self) -> bool {
+        self.window
+            .as_ref()
+            .and_then(CppWindow::associated_document_if_any)
+            .is_some_and(|document| document.page().is_frozen())
     }
 
     /// The number of timers of the map of active timers.
@@ -511,17 +603,7 @@ impl GlobalTimersSteps for GlobalTimersRef {
             timeout = 4;
         }
 
-        // NB: A hidden document leaves a timer with no delay alone — the page's own yield points, which other browsers
-        //     keep prompt too — and holds every other one back, a timer past nesting level 5 the hardest: a page
-        //     re-arming timers from their own callbacks is just what a hidden page shouldn't stay busy with (see
-        //     throttled_timer_delay()).
-        let throttling_class = if nesting_level > 5 {
-            TimerThrottlingClass::Chained
-        } else if timeout == 0 {
-            TimerThrottlingClass::Immediate
-        } else {
-            TimerThrottlingClass::Delayed
-        };
+        let throttling_class = TimerThrottlingClass::of_new_timer(nesting_level, timeout);
 
         // 7. Let initiating script be the active script.
         // SAFETY: The active script is a live HTML::Script.
@@ -816,12 +898,8 @@ impl GlobalTimers {
                 this.intensive_timer_throttling_grace_period_while_loading.get()
             };
             let mut grace_timer = this.intensive_timer_throttling_grace_timer.borrow_mut(vm);
-            let grace_timer = grace_timer.get_or_insert_with(|| {
-                CppTimer::create_restartable(this, |_, timers| {
-                    timers.chained_timers_intensively_throttled.set(true);
-                    timers.realign_timers();
-                })
-            });
+            let grace_timer =
+                grace_timer.get_or_insert_with(|| CppTimer::create_restartable(ThrottleChainedTimers { timers: this }));
             grace_timer.restart(Duration::from_milliseconds(i64::from(timer_delay_from(grace_period))));
         } else if let Some(grace_timer) = this.intensive_timer_throttling_grace_timer.borrow().as_ref() {
             grace_timer.stop();
@@ -856,9 +934,9 @@ impl Timer {
             has_queued_firing: Cell::new(false),
         });
         let platform_timer = if repeating {
-            CppTimer::create_repeating(timer, platform_timer_fired)
+            CppTimer::create_repeating(ActiveTimer { timer })
         } else {
-            CppTimer::create_restartable(timer, platform_timer_fired)
+            CppTimer::create_restartable(ActiveTimer { timer })
         };
         *timer.platform_timer.borrow_mut(vm) = Some(platform_timer);
         timer
@@ -922,6 +1000,15 @@ impl TimerSteps for TimerRef {
     /// Runs what the timer runs when it fires.
     fn run_completion_step(self, vm: &Vm) {
         let timers = self.timers;
+        if timers.page_is_frozen() {
+            // NB: The timer counts as one on the clock, so that realign_timers() starts it again as the page goes on.
+            self.platform_timer().stop();
+            self.active.set(true);
+            timers
+                .earliest_timer_deadline
+                .set(timers.earliest_timer_deadline.get().min(self.deadline.get()));
+            return;
+        }
         // NB: The intensive tier paces chained timers by their wake-ups (see throttled_timer_delay()), so note when one
         //     runs while the document holds its timers back.
         if self.throttling_class.get() == TimerThrottlingClass::Chained && timers.document_state().throttled {
@@ -1139,10 +1226,141 @@ pub(super) fn document_visibility_state_changed(vm: &Vm, window: &CppWindow) {
 /// Re-arms the timers of the Window of the document as the document starts or stops playing audio, which a hidden
 /// document that does keeps its timers for. The grace period keeps running either way.
 pub(crate) fn document_audio_play_state_changed(vm: &Vm, document: &CppDocument) {
+    realign_timers_of_document(vm, document);
+}
+
+/// Has the timers of the Window of the document that came due while its page was frozen fire, as the page goes on.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_page_of_document_resumed(document: &LentCppCell<cpp_class::Document>) {
+    realign_timers_of_document(Vm::of_this_thread(), &CppDocument::from_lent(document));
+}
+
+fn realign_timers_of_document(vm: &Vm, document: &CppDocument) {
     let window = document
         .window()
         .filter(|window| window.associated_document().as_ptr() == document.as_ptr());
     if let Some(timers) = window.and_then(|window| timers_of_window_if_any(vm, &window)) {
         timers.realign_timers();
+    }
+}
+
+/// Throttle chained timers of hidden pages.
+#[derive(Clone, Copy, Trace)]
+struct ThrottleChainedTimers {
+    timers: GlobalTimersRef,
+}
+
+impl WaitingSteps for ThrottleChainedTimers {
+    fn run(self, _: &Vm) {
+        let Self { timers } = self;
+        timers.chained_timers_intensively_throttled.set(true);
+        timers.realign_timers();
+    }
+}
+
+/// Run the completion steps of an active timer, https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#map-of-active-timers
+#[derive(Clone, Copy, Trace)]
+struct ActiveTimer {
+    timer: TimerRef,
+}
+
+impl WaitingSteps for ActiveTimer {
+    fn run(self, vm: &Vm) {
+        platform_timer_fired(vm, self.timer);
+    }
+}
+
+#[cfg_attr(
+    ladybird_gc_lints,
+    expect(
+        gc_container_on_stack,
+        reason = "nothing is collected while a page is saved or loaded"
+    )
+)]
+impl Timer {
+    fn saved(&self, now: f64) -> Option<SavedTimer> {
+        let completion_step = self.completion_step.borrow();
+        let CompletionStep::QueueTimerTask { task, nesting_level } = &*completion_step else {
+            return None;
+        };
+        Some(SavedTimer {
+            id: task.id,
+            handler: task.handler.clone(),
+            arguments: task.arguments.map(|arguments| arguments.values.to_vec()),
+            timeout: task.timeout,
+            repeat: task.repeat,
+            initiating_script: task.initiating_script.clone().map(ReferenceToClassicScript),
+            nesting_level: *nesting_level,
+            milliseconds_left: self.deadline.get() - now,
+        })
+    }
+}
+
+#[cfg_attr(
+    ladybird_gc_lints,
+    expect(
+        gc_container_on_stack,
+        reason = "nothing is collected while a page is saved or loaded"
+    )
+)]
+impl GlobalTimers {
+    /// The timers of setTimeout() and setInterval() for the file of a page.
+    pub(crate) fn saved_timers(&self) -> Vec<SavedTimer> {
+        let now = unsafe_shared_current_time();
+        let mut timers: Vec<_> = self
+            .timers
+            .borrow()
+            .values()
+            .filter_map(|timer| timer.saved(now))
+            .collect();
+        timers.sort_unstable_by_key(|timer| timer.id);
+        timers
+    }
+
+    /// Has the timers of a loaded page wait for as long as was left when the page was saved.
+    pub(crate) fn restore_timers(this: GlobalTimersRef, vm: &Vm, timers: Vec<SavedTimer>) -> Result<(), Refusal> {
+        let now = unsafe_shared_current_time();
+        for timer in timers {
+            let can_be_there = timer.id > 0
+                && timer.timeout >= 0
+                && timer.nesting_level > 0
+                && timer.milliseconds_left.is_finite()
+                && !this.timers.borrow().contains_key(&timer.id);
+            if !can_be_there {
+                return Err(Refusal::damaged("no page has a timer like that"));
+            }
+            let arguments = timer.arguments.map(|values| TimerArguments::create(vm, &values));
+            let task = TIMER_TASK_CLASS.allocate(vm, |_| TimerTask {
+                handler: timer.handler,
+                timeout: timer.timeout,
+                arguments,
+                world_realm: None,
+                repeat: timer.repeat,
+                id: timer.id,
+                initiating_script: timer.initiating_script.map(|ReferenceToClassicScript(script)| script),
+            });
+            let deadline = now + timer.milliseconds_left;
+            let restored = Timer::create(
+                vm,
+                this,
+                timer.id,
+                timer.timeout,
+                CompletionStep::QueueTimerTask {
+                    task,
+                    nesting_level: timer.nesting_level,
+                },
+                timer.repeat,
+                TimerThrottlingClass::of_new_timer(timer.nesting_level - 1, timer.timeout),
+                deadline,
+            );
+            restored.active.set(true);
+            this.timers.borrow_mut(vm).insert(timer.id, restored);
+            this.earliest_timer_deadline
+                .set(this.earliest_timer_deadline.get().min(deadline));
+        }
+        // NB: This starts them in the order of their deadlines, which those have that came due while the page was
+        //     frozen.
+        this.realign_timers();
+        Ok(())
     }
 }

@@ -21,6 +21,8 @@ use super::context::Generator;
 pub enum BuiltinOperation {
     IsCallable,
     IsConstructor,
+    IterateDirect,
+    IteratorCloseAndThrow,
     ToBoolean,
     ToObject,
     ToLength,
@@ -47,6 +49,8 @@ impl BuiltinOperation {
         const OPERATIONS: &[(&[u16], BuiltinOperation)] = &[
             (utf16!("IsCallable"), IsCallable),
             (utf16!("IsConstructor"), IsConstructor),
+            (utf16!("IterateDirect"), IterateDirect),
+            (utf16!("IteratorCloseAndThrow"), IteratorCloseAndThrow),
             (utf16!("ToBoolean"), ToBoolean),
             (utf16!("ToObject"), ToObject),
             (utf16!("ToLength"), ToLength),
@@ -96,16 +100,29 @@ impl Generator<'_> {
     pub(super) fn emit_builtin_operation(&mut self, operation: BuiltinOperation, arguments: &[Operand], dst: Operand) {
         use BuiltinOperation::*;
         match (operation, arguments) {
-            (IsCallable, [value]) => self.put(op::IsCallable { dst, value: *value }),
-            (IsConstructor, [value]) => self.put(op::IsConstructor { dst, value: *value }),
-            (ToBoolean, [value]) => self.put(op::ToBoolean { dst, value: *value }),
-            (ToObject, [value]) => self.put(op::ToObject { dst, value: *value }),
-            (ToLength, [value]) => self.put(op::ToLength { dst, value: *value }),
-            (ToPrimitiveWithStringHint, [value]) => self.put(op::ToPrimitiveWithStringHint { dst, value: *value }),
+            (IsCallable, [value]) => self.put_with_destination(op::IsCallable { dst, value: *value }),
+            (IsConstructor, [value]) => self.put_with_destination(op::IsConstructor { dst, value: *value }),
+            (ToBoolean, [value]) => self.put_with_destination(op::ToBoolean { dst, value: *value }),
+            (ToObject, [value]) => self.put_with_destination(op::ToObject { dst, value: *value }),
+            (ToLength, [value]) => self.put_with_destination(op::ToLength { dst, value: *value }),
+            (ToPrimitiveWithStringHint, [value]) => {
+                self.put_with_destination(op::ToPrimitiveWithStringHint { dst, value: *value });
+            }
             (RequireObjectCoercible, [src]) => self.put(op::ThrowIfNullish { src: *src }),
             (ThrowIfNotObject, [src]) => self.put(op::ThrowIfNotObject { src: *src }),
             (ThrowNotAFunction, [src]) => self.put(op::ThrowNotAFunction { src: *src }),
-            (ArgumentCount, []) => self.put(op::GetArgumentCount { dst }),
+            (IteratorCloseAndThrow, [iterator, error]) => {
+                let cache = self.next_property_lookup_cache();
+                let undefined = self.context.constants.add_undefined();
+                self.put(op::IteratorClose {
+                    iterator_object: *iterator,
+                    iterator_next: undefined,
+                    exception: Some(*error),
+                    cache,
+                });
+                self.put(op::Throw { src: *error });
+            }
+            (ArgumentCount, []) => self.put_with_destination(op::GetArgumentCount { dst }),
             (ThrowTypeError, [message]) => {
                 let error_string = self.intern_message(*message);
                 self.put(op::NewTypeError { dst, error_string });
@@ -113,15 +130,15 @@ impl Generator<'_> {
             }
             (NewTypeError, [message]) => {
                 let error_string = self.intern_message(*message);
-                self.put(op::NewTypeError { dst, error_string });
+                self.put_with_destination(op::NewTypeError { dst, error_string });
             }
-            (NewObjectWithNoPrototype, []) => self.put(op::NewObjectWithNoPrototype { dst }),
-            (NewArrayWithLength, [array_length]) => self.put(op::NewArrayWithLength {
+            (NewObjectWithNoPrototype, []) => self.put_with_destination(op::NewObjectWithNoPrototype { dst }),
+            (NewArrayWithLength, [array_length]) => self.put_with_destination(op::NewArrayWithLength {
                 dst,
                 array_length: *array_length,
             }),
             (CreateAsyncFromSyncIterator, [iterator, next_method, done]) => {
-                self.put(op::CreateAsyncFromSyncIterator {
+                self.put_with_destination(op::CreateAsyncFromSyncIterator {
                     dst,
                     iterator: *iterator,
                     next_method: *next_method,

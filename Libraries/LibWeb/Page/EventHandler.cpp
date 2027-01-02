@@ -14,18 +14,11 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/Range.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
-#include <LibWeb/Gamepad/NavigatorGamepad.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/HTMLButtonElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
-#include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
-#include <LibWeb/HTML/HTMLSelectElement.h>
-#include <LibWeb/HTML/HTMLSummaryElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -36,9 +29,7 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/PageState.h>
 #include <LibWeb/PointerLock/PointerLock.h>
-#include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
-#include <LibWebCommon/Clipboard/SystemClipboard.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
 
 namespace Web {
@@ -149,7 +140,11 @@ EventResult EventHandler::finish_pointer_input(EventResult result, PointerInputO
     if (auto remote_container = outcome.remote_container) {
         if (!remote_target)
             return EventResult::Dropped;
-        *remote_target = RemoteInputEventTarget { HTML::content_navigable(as<HTML::NavigableContainer>(*remote_container))->id(), outcome.position_in_remote_container };
+        // Events that the input fired here can have removed the container.
+        auto content_navigable = HTML::content_navigable(as<HTML::NavigableContainer>(*remote_container));
+        if (!content_navigable)
+            return EventResult::Dropped;
+        *remote_target = RemoteInputEventTarget { content_navigable->id(), outcome.position_in_remote_container };
     }
     // NB: The nodes and documents may be in a document nested in that of this event handler.
     if (auto document = outcome.middle_button_scroll_document) {
@@ -215,23 +210,15 @@ void EventHandler::update_hover_at_last_known_mouse_position()
 
 void EventHandler::update_hover_at(CSSPixelPoint visual_viewport_position, GC::Ptr<DOM::Node> hover_target)
 {
-    // A hit test of the host's own finds what the screen shows where it samples the compositor's animations at the
-    // frame time the compositor reported last. The hover the pointer rests on clears the time as it reads it.
-    auto sample_time = hover_target ? Optional<i64> {} : m_visual_animation_sample_time_nanoseconds;
     web_page_pointers_update_hover(pointers(), mouse_context(), {
                                                                     .cause = HoverUpdate::Cause::PointerMoved,
                                                                     .visual_viewport_position = visual_viewport_position,
                                                                     .hover_target = hover_target,
-                                                                    .has_visual_animation_sample_time = sample_time.has_value(),
-                                                                    .visual_animation_sample_time_nanoseconds = sample_time.value_or(0),
                                                                 });
 }
 
-// AD-HOC: The hover and the cursor follow what is under the pointer while it rests. A frame may move what is there,
-//         and a style a rendering update applies may change the `cursor` of what is there. Blink, WebKit and Gecko
-//         hover again after a layout, and Blink resolves the cursor again once a style change moved a box's cursor.
-//         The event loop follows the pointer once a frame shows the change, between two tasks or as the next rendering
-//         update begins, where it reads the frame's hit-test list.
+// AD-HOC: Recheck a still pointer after layout, scrolling or a switch in hit targets or cursors. Following a transform
+//         could reverse the very hover effect that moved the box.
 void EventHandler::update_hover_after_rendering_update()
 {
     auto document = m_navigable->active_document();
@@ -245,26 +232,20 @@ void DOM::RustFFI::web_page_update_hover_after_rendering_update(DOM::Node* node)
         navigable->event_handler().update_hover_after_rendering_update();
 }
 
-void EventHandler::note_frame_landed(FramePlacement frame_placement)
-{
-    if (frame_placement == FramePlacement::Changed)
-        note_hover_may_be_stale();
-}
-
 void EventHandler::note_hover_may_be_stale()
 {
     // The next move hovers where the pointer is, where none has said yet.
     if (!mouse_state().has_position)
         return;
+    m_hover_may_be_stale = true;
     HTML::main_thread_event_loop().note_hover_may_be_stale(*m_navigable);
 }
 
-void EventHandler::note_animated_content_moved_under_pointer(i64 frame_time_nanoseconds)
+void EventHandler::note_image_cursor_may_be_stale()
 {
-    if (!mouse_state().has_position)
-        return;
-    note_hover_may_be_stale();
-    m_visual_animation_sample_time_nanoseconds = frame_time_nanoseconds;
+    auto document = m_navigable->active_document();
+    if (document && DOM::RustFFI::rust_html_shows_image_cursor(document.ptr()))
+        HTML::main_thread_event_loop().note_hover_may_be_stale(*m_navigable);
 }
 
 bool EventHandler::update_hover_where_the_pointer_rests(HTML::HoverUpdatePoint hover_update_point)
@@ -275,12 +256,14 @@ bool EventHandler::update_hover_where_the_pointer_rests(HTML::HoverUpdatePoint h
     // NB: Nor does a cursor or a hovered link follow what moves under a locked pointer. The hover catches up once the
     //     lock ends, see Page::did_unlock_pointer().
     if (PointerLock::pointer_lock_target(m_navigable->page())) {
-        m_visual_animation_sample_time_nanoseconds.clear();
+        m_hover_may_be_stale = false;
         return false;
     }
     auto document = m_navigable->active_document();
-    if (!document || !mouse_state().has_position)
+    if (!document || !mouse_state().has_position) {
+        m_hover_may_be_stale = false;
         return false;
+    }
     switch (document->known_layout_staleness()) {
     case DOM::KnownLayoutStaleness::NoneKnown:
         break;
@@ -297,6 +280,10 @@ bool EventHandler::update_hover_where_the_pointer_rests(HTML::HoverUpdatePoint h
     case DOM::KnownLayoutStaleness::NoRenderState:
         return true;
     }
+    if (!m_hover_may_be_stale) {
+        DOM::RustFFI::rust_html_refresh_image_cursor(document.ptr());
+        return false;
+    }
     Layout::ForcedReadScope read { *document };
     if (hover_update_point == HTML::HoverUpdatePoint::BetweenTasks && (CSS::StyleEngineFFI::rust_css_has_pending_style_transaction(document.ptr(), read) || !document->layout_is_up_to_date())) {
         return true;
@@ -309,71 +296,27 @@ bool EventHandler::update_hover_where_the_pointer_rests(HTML::HoverUpdatePoint h
     if (hover_update_point == HTML::HoverUpdatePoint::BetweenTasks && !Layout::RustFFI::rust_dom_document_hit_test_items_are_current(document.ptr(), read)) {
         return true;
     }
-    auto sample_time = exchange(m_visual_animation_sample_time_nanoseconds, {});
+    m_hover_may_be_stale = false;
     if (!document->is_fully_active() || !has_committed_root_box())
         return false;
     web_page_pointers_update_hover(*m_pointers, mouse_context(), {
                                                                      .cause = HoverUpdate::Cause::PointerRests,
                                                                      .hovered_node = document->hovered_node().ptr(),
-                                                                     .has_visual_animation_sample_time = sample_time.has_value(),
-                                                                     .visual_animation_sample_time_nanoseconds = sample_time.value_or(0),
                                                                  });
     return false;
 }
 
-// FIXME: Implement scroll by line and by page instead of approximating the behavior of other browsers.
-static constexpr int arrow_key_scroll_distance = 100;
-
-static bool focused_area_activates_on_space(DOM::Node const* focused_area)
+Compositing::KeyboardScrollState EventHandler::take_keyboard_scroll_state(DOM::Document& document) const
 {
-    return is<HTML::HTMLButtonElement>(focused_area)
-        || is<HTML::HTMLInputElement>(focused_area)
-        || is<HTML::HTMLSelectElement>(focused_area)
-        || is<HTML::HTMLSummaryElement>(focused_area);
-}
-
-EventHandler::KeyboardScrollSnapshot EventHandler::keyboard_scroll_snapshot() const
-{
-    auto document = m_navigable->active_document();
-    if (!document || !document->is_fully_active() || !m_navigable->is_top_level_traversable())
-        return {};
-
-    KeyboardScrollSnapshot snapshot;
-    snapshot.scroll_target = m_pointers ? web_page_pointers_scroll_target_of_keys(*m_pointers) : document->focused_area().ptr();
-    auto focused_area = document->focused_area();
-
-    // Remember the entire composed path even when scrolling is blocked: removing a listener on it can make the
-    // next snapshot eligible. These weak dependencies let mutations elsewhere avoid invalidating keyboard routing.
-    auto event = DOM::Event::create(UIEvents::EventNames::keydown, { .composed = true });
-    DOM::EventTarget* event_target = focused_area.ptr();
-    if (!event_target)
-        event_target = document->body() ?: &document->root();
-    bool has_blocking_keyboard_listeners = false;
-    auto& origin = *event_target;
-    for (; event_target; event_target = const_cast<DOM::EventTarget*>(DOM::RustFFI::rust_dom_get_the_parent(event.ptr(), event_target, &origin, false))) {
-        snapshot.event_path.append(event_target);
-        // NB: A passive listener can't cancel the key's default action, so the compositor scrolls ahead of it. One that
-        //     moves focus or adds a blocking listener only changes what the next key does.
-        has_blocking_keyboard_listeners |= event_target->has_blocking_keyboard_event_listener();
-    }
-
-    if (document->page().focused_navigable().ptr() != m_navigable.ptr()
-        || !document->page().client().has_focus()
-        || !document->has_committed_viewport_box() || DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr)
-        || should_ignore_device_input_event() || has_blocking_keyboard_listeners
-        || focused_area_activates_on_space(focused_area.ptr()) || is<HTML::NavigableContainer>(focused_area.ptr())
-        || is<HTML::HTMLMediaElement>(focused_area.ptr()))
-        return snapshot;
-
-    AsyncScrollNodeStableID scroll_node;
-    if (!DOM::RustFFI::rust_dom_document_scroll_node_of_keys(document.ptr(), snapshot.scroll_target.ptr().ptr(), &scroll_node))
-        return snapshot;
-    snapshot.state = {
-        .target = scroll_node,
-        .page_scroll_distance = static_cast<float>(HTML::web_navigable_scrolling_viewport_page_step(*document) * document->page().client().device_pixels_per_css_pixel()),
-        .arrow_scroll_distance = static_cast<float>(arrow_key_scroll_distance * document->page().client().device_pixels_per_css_pixel()),
+    auto scroll_target = m_pointers ? web_page_pointers_scroll_target_of_keys(*m_pointers) : document.focused_area().ptr();
+    DOM::RustFFI::FfiKeyboardScrollState state {};
+    DOM::RustFFI::rust_html_take_keyboard_scroll_state(&document, scroll_target, should_ignore_device_input_event(), &state);
+    return {
+        .generation = state.generation,
+        .target = state.has_target ? Optional<AsyncScrollNodeStableID> { state.target } : OptionalNone {},
+        .page_scroll_distance = state.page_scroll_distance,
+        .arrow_scroll_distance = state.arrow_scroll_distance,
     };
-    return snapshot;
 }
 
 static DOM::RustFFI::EventResult to_rust(EventResult result)
@@ -498,82 +441,8 @@ EventResult EventHandler::handle_pinch_event(CSSPixelPoint point, PinchEvent con
 }
 
 extern "C" {
-// Defined in Bindings/Rust/src/clipboard/clipboard_actions.rs.
-DOM::RustFFI::EventResult web_clipboard_perform_paste_action(GC::ForeignCell*, DOM::Document*, Vector<Clipboard::SystemClipboardItem>*, FlatPtr text);
 // Defined in Bindings/Rust/src/html/shared_resource_request.rs.
 void web_rust_lend_current_image_resource(HTML::HTMLImageElement&, void* context, void (*steps)(void*, URL::FFI::RustUrl const&, ReadonlyBytes mime_type));
-}
-
-// https://w3c.github.io/clipboard-apis/#paste-action
-EventResult EventHandler::perform_paste_action(Clipboard::PasteMode paste_mode)
-{
-    auto document = m_navigable->active_document();
-    if (!document || !document->is_fully_active())
-        return EventResult::Dropped;
-
-    // NB: The system clipboard lives in the UI process. So, retrieve its contents first — and run the rest of the paste
-    //     action once the contents arrive.
-    document->page().client().page_did_request_clipboard_entries_for_paste(GC::create_function(document->heap(), GC::captures(GC::Ref { *document }, paste_mode), [](auto& document, auto paste_mode, Optional<Vector<Clipboard::SystemClipboardItem>> maybe_system_clipboard_data) {
-        auto system_clipboard_data = maybe_system_clipboard_data.value_or({});
-        for (auto& item : system_clipboard_data)
-            Clipboard::apply_paste_mode(item, paste_mode);
-
-        if (auto navigable = document->navigable())
-            navigable->event_handler().perform_paste_action(&system_clipboard_data);
-    }));
-
-    return EventResult::Handled;
-}
-
-// https://w3c.github.io/clipboard-apis/#paste-action
-// This is the paste action from the point where the content to paste is in hand: the system clipboard's contents, which
-// async retrieval of them above or the UI process with its own Paste command hands over, or where that is null, the text
-// that the UI process pastes in their place through LocalNavigable::paste().
-EventResult EventHandler::perform_paste_action(Vector<Clipboard::SystemClipboardItem>* system_clipboard_data, Utf16String const& text)
-{
-    auto document = m_navigable->active_document();
-    if (!document || !document->is_fully_active())
-        return EventResult::Dropped;
-
-    auto result = from_rust(web_clipboard_perform_paste_action(&pointers(), document.ptr(), system_clipboard_data, text.raw_identity()));
-
-    // The trigger starting a paste can finish before the paste action does — so any input-method state pushed to the UI
-    // when the trigger finishes carries the state from before the paste. Notify the client here — where every paste
-    // completes — so it can push fresh state. This also covers a canceled paste event — since the page's paste handler
-    // may itself have edited the document.
-    document->page().client().page_did_complete_paste_action();
-
-    return result;
-}
-
-void EventHandler::handle_gamepad_connected(Gamepad::GamepadDescription const& description)
-{
-    auto active_document = m_navigable->active_document();
-    if (active_document)
-        Gamepad::handle_gamepad_connected(*active_document->window(), description);
-
-    for (auto const& child_navigable : m_navigable->child_navigables())
-        child_navigable->event_handler().handle_gamepad_connected(description);
-}
-
-void EventHandler::handle_gamepad_updated(Gamepad::GamepadState const& state)
-{
-    auto active_document = m_navigable->active_document();
-    if (active_document)
-        Gamepad::handle_gamepad_updated(*active_document->window(), state);
-
-    for (auto const& child_navigable : m_navigable->child_navigables())
-        child_navigable->event_handler().handle_gamepad_updated(state);
-}
-
-void EventHandler::handle_gamepad_disconnected(Gamepad::GamepadHandle handle)
-{
-    auto active_document = m_navigable->active_document();
-    if (active_document)
-        Gamepad::handle_gamepad_disconnected(*active_document->window(), handle);
-
-    for (auto const& child_navigable : m_navigable->child_navigables())
-        child_navigable->event_handler().handle_gamepad_disconnected(handle);
 }
 
 void DOM::RustFFI::web_page_run_auto_scrolls(DOM::Node* document, double frame_timestamp)
@@ -610,23 +479,19 @@ DOM::RustFFI::EventResult EventHandler::key_input_step(DOM::Node* node, DOM::Rus
     case Step::StopMiddleButtonScroll:
         handler.stop_middle_button_scroll();
         return DOM::RustFFI::EventResult::Handled;
-    case Step::Paste:
-        return to_rust(handler.perform_paste_action(Clipboard::PasteMode::AllMimeTypes));
-    case Step::PastePlainText:
-        return to_rust(handler.perform_paste_action(Clipboard::PasteMode::PlainTextOnly));
     case Step::DismissTextFragmentIndication:
         if (!DOM::RustFFI::rust_html_has_text_fragment_ranges(&document))
             return DOM::RustFFI::EventResult::Accepted;
         DOM::RustFFI::rust_html_dismiss_text_fragment_indication(&document);
-        document.set_needs_repaint(Badge<EventHandler> {});
+        CSS::StyleEngineFFI::rust_css_request_document_repaint(&document, CSS::StyleEngineFFI::DisplayListInvalidation::PaintCommandsAndHitTestList);
         return DOM::RustFFI::EventResult::Handled;
     }
     VERIFY_NOT_REACHED();
 }
 
-GC::Ptr<DOM::Node> EventHandler::target_node_for_mouse_position(CSSPixelPoint position)
+UniqueNodeID EventHandler::element_id_at_mouse_position(CSSPixelPoint position)
 {
-    return web_page_pointers_node_at(pointers(), position);
+    return web_page_pointers_element_id_at(pointers(), position);
 }
 
 GC::Ptr<DOM::Range> EventHandler::dictionary_lookup_range_at(CSSPixelPoint visual_viewport_position)
@@ -686,28 +551,6 @@ private:
     Optional<Utf16String> m_url;
 };
 
-// The label that menus.onShown and menus.onClicked report for a link. Use the same plain text as copying
-// its contents would give, including the alternative text of an image inside the link.
-static String link_text_for_context_menu(DOM::Element& link, URL::URL const& url)
-{
-    auto range = DOM::Range::create(link, 0, link, link.length());
-    auto text = Utf16String::adopt_raw(DOM::RustFFI::rust_editing_serialize_range_as_plain_text_for_clipboard(range.ptr()));
-    auto label = MUST(text.to_utf8().trim_whitespace());
-    if (label.is_empty())
-        label = MUST(link.get_attribute_value(HTML::AttributeNames::title).to_utf8().trim_whitespace());
-    if (label.is_empty())
-        label = MUST(link.get_attribute_value(HTML::AttributeNames::alt).to_utf8().trim_whitespace());
-    if (label.is_empty())
-        label = url.serialize();
-
-    // Never send more than a menu event can carry.
-    constexpr size_t max_link_text_length = 64 * 1024;
-    if (label.byte_count() <= max_link_text_length)
-        return label;
-    auto points = label.code_points();
-    return MUST(String::from_utf8(points.unicode_substring_view(0, min(points.length(), max_link_text_length)).as_string()));
-}
-
 void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers, String extension_options)
 {
     auto document = m_navigable->active_document();
@@ -731,19 +574,13 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
 
     auto local_root_id = m_navigable->local_root()->id();
     auto page_viewport_position = m_navigable->to_page_position(menu.viewport_position);
-    auto text_range_for = [&](ContextMenuText const& text) -> GC::Ptr<DOM::Range> {
-        if (!text.selected_range || !m_navigable->is_top_level_traversable() || !document->selection_is_eligible_for_text_fragment_generation(*text.selected_range))
-            return nullptr;
-        return text.selected_range->clone_range();
-    };
-
     Optional<URL::URL> link_url;
     String link_text;
     Optional<ByteString> link_download_filename;
     if (link) {
         link_url = document->encoding_parse_url(link->hyperlink_href());
         if (link_url.has_value())
-            link_text = link_text_for_context_menu(*link, *link_url);
+            link_text = Utf16String::adopt_raw(DOM::RustFFI::rust_html_link_text_for_context_menu(link.ptr(), Utf16String::from_utf8(link_url->serialize()).raw_identity())).to_utf8();
         link_download_filename = link->attribute(HTML::AttributeNames::download).map([](auto const& filename) {
             return filename.utf16_view().to_utf8_but_should_be_ported_to_utf16().to_byte_string();
         });
@@ -788,13 +625,11 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
         // A selected range is only offered when the click lands within it.
         ContextMenuText text;
         web_page_pointers_select_text_for_context_menu(pointers(), menu, link.ptr(), text);
+        auto selected_text = text.selected_text ? Utf16String::adopt_raw(text.selected_text) : Utf16String {};
         if (link_url.has_value()) {
             auto navigation = HTML::prepare_navigation_from_document(*document, link_url.release_value(), link->hyperlink_referrer_policy());
-            Utf16String selected_text;
-            if (text.has_selection)
-                selected_text = m_navigable->selected_text();
             m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Link, .target = *link, .position = page_viewport_position });
-            m_navigable->page().client().page_did_request_link_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), move(link_text), modifiers, move(selected_text), text_range_for(text), move(link_download_filename), move(extension_options));
+            m_navigable->page().client().page_did_request_link_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), move(link_text), modifiers, move(selected_text), text.range_for_text_fragment, move(link_download_filename), move(extension_options));
         }
     } else if (is<HTML::HTMLMediaElement>(*context_menu_node)) {
         auto& media_element = as<HTML::HTMLMediaElement>(*context_menu_node);
@@ -839,7 +674,7 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
 
         auto for_input_events_target = DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr) ? ContextMenuForInputEventsTarget::Yes : ContextMenuForInputEventsTarget::No;
         m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Page, .target = *context_menu_node, .position = page_viewport_position });
-        m_navigable->page().client().page_did_request_context_menu(local_root_id, m_navigable->id(), page_viewport_position, for_input_events_target, move(misspelled_word), text_range_for(text), move(extension_options));
+        m_navigable->page().client().page_did_request_context_menu(local_root_id, m_navigable->id(), page_viewport_position, for_input_events_target, move(misspelled_word), text.range_for_text_fragment, move(extension_options));
     }
 }
 
@@ -849,7 +684,7 @@ bool Layout::RustFFI::web_page_hover_plan_inputs(DOM::Node* document, FfiHoverPl
     auto& page = document->document().page();
     if (PointerLock::pointer_lock_target(page))
         return false;
-    inputs->device_pixels_per_css_pixel = page.client().device_pixels_per_css_pixel();
+    inputs->device_pixels_per_css_pixel = document->document().device_pixels_per_css_pixel();
     inputs->chrome_metrics = page.chrome_metrics();
     inputs->page_cursor = ffi_page_cursor(page.cursor());
     inputs->page_hover_link = &page.hover_link();
@@ -914,10 +749,20 @@ void EventHandler::reset_hover_for_document_replacement(Badge<HTML::LocalNavigab
         DOM::RustFFI::rust_page_end_hover_of_replaced_document(&m_navigable->page().hover_link(), &m_navigable->page().client(), document.ptr());
 }
 
-// Shows an image as the cursor of the page of `document`, see Rust/src/html/cursor.rs.
-void web_page_show_image_cursor(DOM::Document* document, Gfx::DecodedImageFrame const* frame, i32 hotspot_x, i32 hotspot_y)
+// Show a cursor for the page of `document`, see Rust/src/html/cursor.rs.
+u64 web_page_show_image_cursor(DOM::Document* document, Gfx::DecodedImageFrame const* frame, i32 hotspot_x, i32 hotspot_y, u64 const* replaces)
 {
-    document->page().cursor().request(Gfx::ImageCursor { frame->bitmap_sharing_pixels()->to_shareable_bitmap(), { hotspot_x, hotspot_y } });
+    return document->page().cursor().request(Gfx::ImageCursor { frame->bitmap_sharing_pixels()->to_shareable_bitmap(), { hotspot_x, hotspot_y } }, replaces ? *replaces : Optional<u64> {});
+}
+
+u64 web_page_show_standard_cursor(DOM::Document* document, Layout::RustFFI::StandardCursor cursor, u64 const* replaces)
+{
+    return document->page().cursor().request(static_cast<Gfx::StandardCursor>(cursor), replaces ? *replaces : Optional<u64> {});
+}
+
+u64 web_page_last_cursor_request(DOM::Document* document)
+{
+    return document->page().cursor().last_request();
 }
 
 bool EventHandler::has_committed_root_box() const
@@ -962,7 +807,7 @@ void EventHandler::clear_per_test_input_state()
     stop_middle_button_scroll();
 
     m_pointers = nullptr;
-    m_visual_animation_sample_time_nanoseconds.clear();
+    m_hover_may_be_stale = false;
     if (auto document = m_navigable->active_document()) {
         if (auto* host = document->render_host_if_created())
             Layout::RustFFI::document_host_forget_pointer_for_testing(host);

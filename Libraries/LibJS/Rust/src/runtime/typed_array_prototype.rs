@@ -6,37 +6,39 @@
 
 use ak::Utf16String;
 
-use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
-use crate::runtime::abstract_operations::{checked_js_string_length_sum, clamp_relative_index, species_constructor};
-use crate::runtime::array::{Array, sort_items_with_comparator};
-use crate::runtime::array_buffer::{ArrayBuffer, ElementType, Order, clone_array_buffer, numeric_to_raw_bytes};
+use crate::runtime::abstract_operations::{
+    checked_js_string_length_product, checked_js_string_length_sum, clamp_relative_index, max_js_string_length,
+    species_constructor,
+};
+use crate::runtime::array::{Array, ArraySearch, sort_items_with_comparator};
+use crate::runtime::array_buffer::{
+    ArrayBuffer, ElementOrder, ElementType, Order, clone_array_buffer, copy_typed_array_values,
+    number_from_element_bits, numeric_to_raw_bytes,
+};
 use crate::runtime::array_iterator::ArrayIterator;
-use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
+use crate::runtime::array_prototype::join_builder;
+use crate::runtime::canonical_index::CanonicalIndexType;
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::{AkDouble, ErrorType};
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::intrinsics::function_of_builtin_file;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-use crate::runtime::object::{PropertyKind, ShouldThrowExceptions, define_prototype};
+use crate::runtime::object::{PropertyKind, define_prototype};
 use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_key::{PropertyKey, StringMayBeNumber};
+use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
-use crate::runtime::static_properties::{alias, getter, intrinsic, method, static_property_table};
+use crate::runtime::static_properties::{alias, getter, intrinsic, javascript_method, method, static_property_table};
 use crate::runtime::typed_array::{
-    ContentType, Kind, TypedArrayBase, canonical_index_from_double, initialize_typed_array_from_array_buffer,
-    is_typed_array_out_of_bounds, is_valid_integer_index, make_typed_array_with_buffer_witness_record,
-    typed_array_byte_length, typed_array_create, typed_array_create_same_type, typed_array_from, typed_array_length,
-    typed_array_of_object, typed_array_set_element, validate_typed_array,
+    TypedArrayBase, canonical_index_from_double, initialize_typed_array_from_array_buffer, typed_array_create,
+    typed_array_create_same_type, typed_array_from, typed_array_of_object, typed_array_set_element,
 };
-use crate::runtime::value::{is_strictly_equal, same_value, same_value_zero};
+use crate::runtime::value::{DecimalDigits, append_number_to_string};
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 use crate::utf16::{Utf16StringBuilder, Utf16View};
 
@@ -60,50 +62,39 @@ fn typed_array_from_this(vm: &Vm) -> ThrowCompletionOr<Gc<TypedArrayBase>> {
 /// for `length` elements and the target is either the source itself or a fresh array of its kind.
 fn sort_typed_array(
     vm: &Vm,
-    source: &TypedArrayBase,
-    target: &TypedArrayBase,
+    source: Gc<TypedArrayBase>,
+    target: Gc<TypedArrayBase>,
     length: usize,
     comparefn: Option<Gc<FunctionObject>>,
 ) -> ThrowCompletionOr<()> {
-    // All integer indices below length are own elements. Reading them cannot run script or
-    // shrink the buffer. Keep the snapshot rooted while the comparator runs.
-    let items = MarkedVec::with_capacity(vm, length);
-    let offset = source.byte_offset();
-    let stride = source.element_size();
-    for index in 0..length {
-        items.push(source.get_value_from_buffer(vm, offset + index * stride, Order::Unordered));
-    }
-    // NB: This is the order of CompareTypedArrayElements ( x, y, comparefn ),
-    //     https://tc39.es/ecma262/#sec-comparetypedarrayelements
-    let items = if let Some(comparefn) = comparefn {
-        sort_items_with_comparator(vm, items, comparefn)?
-    } else if source.content_type() == ContentType::Number {
-        // OPTIMIZATION: Without comparefn, CompareTypedArrayElements orders numbers like total_cmp() does: -0 comes
-        //               before +0, and NaN, which only ever is the positive one here, comes last. Numbers that compare
-        //               equal are the same, so the sort need not be stable.
-        items
-            .values_mut()
-            .sort_unstable_by(|x, y| x.as_f64().total_cmp(&y.as_f64()));
-        items
-    } else {
-        items
-            .values_mut()
-            .sort_by(|x, y| x.as_bigint().big_integer().cmp(y.as_bigint().big_integer()));
-        items
+    let Some(comparefn) = comparefn else {
+        // OPTIMIZATION: Sort in the result itself unless another agent could
+        //               observe the intermediate swaps. In that case write the
+        //               sorted values back to the shared view in index order.
+        let result = if target.viewed_array_buffer().is_shared_array_buffer() {
+            typed_array_create_same_type(vm, &target, length)?
+        } else {
+            target
+        };
+        if source != result {
+            copy_typed_array_values(&source, &result, 0..length, ElementOrder::Forward);
+        }
+        result
+            .viewed_array_buffer()
+            .sort_elements(result.byte_offset(), result.kind().element_type(), length);
+        if result != target {
+            copy_typed_array_values(&result, &target, 0..length, ElementOrder::Forward);
+        }
+        return Ok(());
     };
 
-    // The comparator may have detached or resized the buffer. Stores outside the new view
-    // have no effect. All the values came from this kind of typed array, so conversion cannot
-    // run script, and a shared buffer can only grow.
-    let record = make_typed_array_with_buffer_witness_record(target, Order::SeqCst);
-    if !is_typed_array_out_of_bounds(&record) {
-        let offset = target.byte_offset();
-        for index in 0..length.min(typed_array_length(&record)) {
-            let value = items.get(index).expect("the index is in bounds");
-            target.set_value_in_buffer(vm, offset + index * stride, value, Order::Unordered);
-        }
-    }
-    Ok(())
+    // NB: Snapshot the values before the comparator can mutate the source.
+    let items = source.element_list(vm, length);
+    let items = sort_items_with_comparator(vm, items, comparefn)?;
+
+    // NB: The comparator may have detached or shrunk the buffer.
+    let count = length.min(target.length_or_zero());
+    target.set_from_list(vm, &items.values()[..count])
 }
 
 fn index_value(index: usize) -> Value {
@@ -153,82 +144,31 @@ fn typed_array_species_create(
 
 /// The steps of %TypedArray%.prototype.fill after it converted its arguments, for a `value` of the content type of the
 /// typed array O, which JIT code also takes: false where they throw, having written nothing.
-pub(crate) fn fill_typed_array(
-    vm: &Vm,
-    typed_array: &TypedArrayBase,
-    value: Value,
-    mut k: usize,
-    final_: usize,
-) -> bool {
+pub(crate) fn fill_typed_array(vm: &Vm, typed_array: &TypedArrayBase, value: Value, k: usize, final_: usize) -> bool {
     // 14. Set taRecord to MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
-    let typed_array_record = make_typed_array_with_buffer_witness_record(typed_array, Order::SeqCst);
-
     // 15. If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
-    if is_typed_array_out_of_bounds(&typed_array_record) {
-        return false;
-    }
-
     // 16. Set len to TypedArrayLength(taRecord).
-    let length = typed_array_length(&typed_array_record);
+    let Some(length) = typed_array.length_if_in_bounds(Order::SeqCst) else {
+        return false;
+    };
 
     // 17. Set final to min(final, len).
     let final_ = final_.min(length);
 
-    // OPTIMIZATION: Every element gets the same bytes, which one pass writes into a buffer that is not shared. A shared
-    //               buffer takes the steps below, which write each element tear-free with a relaxed atomic access.
-    let buffer = typed_array.viewed_array_buffer();
-    if !buffer.is_shared_array_buffer() {
-        if k < final_ {
-            let element_type = typed_array.kind().element_type();
-            let size = element_type.size();
-            let bits = numeric_to_raw_bytes(vm, element_type, value, true);
-            buffer.fill_elements(typed_array.byte_offset() + k * size, size, bits, final_ - k);
-        }
-        return true;
-    }
-
-    // 18. Repeat, while k < final,
-    while k < final_ {
-        // a. Let Pk be ! ToString(𝔽(k)).
-        // b. Perform ! Set(O, Pk, value, true).
-        // NB: A CanonicalIndex holds a u32, which indexes every element except those of a view over a wasm
-        //     memory64 buffer larger than 4 GiB.
-        let Ok(index) = u32::try_from(k) else {
-            break;
-        };
-        let canonical_index = CanonicalIndex::new(CanonicalIndexType::Index, index);
-        let _ = typed_array_set_element(vm, typed_array, canonical_index, value);
-
-        // c. Set k to k + 1.
-        k += 1;
+    // OPTIMIZATION: All stores use the same bytes. Convert once, even when the
+    //               buffer is shared and each element needs an atomic store.
+    if k < final_ {
+        let element_type = typed_array.kind().element_type();
+        let size = element_type.size();
+        let bits = numeric_to_raw_bytes(vm, element_type, value, true);
+        let offset = typed_array.byte_offset() + k * size;
+        typed_array
+            .viewed_array_buffer()
+            .fill_elements(offset, size, bits, final_ - k);
     }
     true
 }
 
-#[inline(always)]
-fn typed_array_element_types_have_same_bit_encoding(source: &TypedArrayBase, target: &TypedArrayBase) -> bool {
-    if source.kind() == target.kind() {
-        return true;
-    }
-
-    if (source.kind() == Kind::Uint8Array && target.kind() == Kind::Uint8ClampedArray)
-        || (source.kind() == Kind::Uint8ClampedArray && target.kind() == Kind::Uint8Array)
-    {
-        return true;
-    }
-
-    if source.element_size() != target.element_size() {
-        return false;
-    }
-
-    if source.is_unclamped_integer_element_type() && target.is_unclamped_integer_element_type() {
-        return true;
-    }
-
-    source.is_bigint_element_type() && target.is_bigint_element_type()
-}
-
-/// An error that SetTypedArrayFromTypedArray or SetTypedArrayFromArrayLike throws before it writes any element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SetError {
     /// The target or the source is out of bounds.
@@ -241,10 +181,6 @@ enum SetError {
     TargetTooShort,
     /// The target and the source have different content types.
     ContentTypeMismatch,
-    /// The byte index of the target offset overflows.
-    TargetByteIndexOverflow,
-    /// The byte index past the last element to write overflows.
-    TargetLimitOverflow,
 }
 
 impl SetError {
@@ -277,14 +213,6 @@ impl SetError {
                     ErrorType::TypedArrayInvalidCopy,
                     &[&target.class_name(), &source.class_name()],
                 )
-            }
-            SetError::TargetByteIndexOverflow => vm.throw_completion(
-                ErrorKind::RangeError,
-                ErrorType::TypedArrayOverflow,
-                &[&"target byte index"],
-            ),
-            SetError::TargetLimitOverflow => {
-                vm.throw_completion(ErrorKind::RangeError, ErrorType::TypedArrayOverflow, &[&"target limit"])
             }
         }
     }
@@ -327,7 +255,7 @@ fn set_typed_array_from_typed_array(
     source: &TypedArrayBase,
 ) -> ThrowCompletionOr<()> {
     let clone_source = |buffer, byte_offset, byte_length| clone_array_buffer(vm, buffer, byte_offset, byte_length);
-    match set_typed_array_from_typed_array_with(vm, target, target_offset, source, clone_source) {
+    match set_typed_array_from_typed_array_with(target, target_offset, source, clone_source) {
         Ok(()) => Ok(()),
         Err(SetFromTypedArrayFailure::Steps(error)) => error.throw(vm, target, Some(source)),
         Err(SetFromTypedArrayFailure::Clone(error)) => Err(error),
@@ -339,7 +267,6 @@ fn set_typed_array_from_typed_array(
 /// write nothing where they fail.
 #[inline(always)]
 fn set_typed_array_from_typed_array_with<E>(
-    vm: &Vm,
     target: &TypedArrayBase,
     target_offset: f64,
     source: &TypedArrayBase,
@@ -349,38 +276,27 @@ fn set_typed_array_from_typed_array_with<E>(
     let target_buffer = target.viewed_array_buffer();
 
     // 2. Let targetRecord be ? ValidateTypedArrayBounds(target, seq-cst).
-    let target_record = make_typed_array_with_buffer_witness_record(target, Order::SeqCst);
-    if is_typed_array_out_of_bounds(&target_record) {
-        return Err(SetError::OutOfBounds.into());
-    }
-
     // 3. Let targetLength be TypedArrayLength(targetRecord).
-    let target_length = typed_array_length(&target_record);
+    let target_length = target.length_if_in_bounds(Order::SeqCst).ok_or(SetError::OutOfBounds)?;
 
     // 4. Let sourceBuffer be source.[[ViewedArrayBuffer]].
     let mut source_buffer = source.viewed_array_buffer();
 
     // 5. Let sourceRecord be ? ValidateTypedArrayBounds(source, seq-cst).
-    let source_record = make_typed_array_with_buffer_witness_record(source, Order::SeqCst);
-    if is_typed_array_out_of_bounds(&source_record) {
-        return Err(SetError::OutOfBounds.into());
-    }
-
     // 6. Let sourceLength be TypedArrayLength(sourceRecord).
-    let source_length = typed_array_length(&source_record);
+    let source_length = source.length_if_in_bounds(Order::SeqCst).ok_or(SetError::OutOfBounds)?;
 
     // 7. Let targetType be TypedArrayElementType(target).
+    let target_type = target.kind().element_type();
+
     // 8. Let targetElementSize be TypedArrayElementSize(target).
-    let target_element_size = target.element_size();
+    let target_element_size = target_type.size();
 
     // 9. Let targetByteOffset be target.[[ByteOffset]].
     let target_byte_offset = target.byte_offset();
 
     // 10. Let sourceType be TypedArrayElementType(source).
     let source_type = source.kind().element_type();
-
-    // 11. Let sourceElementSize be TypedArrayElementSize(source).
-    let source_element_size = source.element_size();
 
     // 12. Let sourceByteOffset be source.[[ByteOffset]].
     let source_byte_offset = source.byte_offset();
@@ -394,26 +310,31 @@ fn set_typed_array_from_typed_array_with<E>(
         return Err(SetError::ContentTypeMismatch.into());
     }
 
-    let mut same_shared_array_buffer = false;
+    // NB: The checked range fits in the target view, so the byte index
+    //     and the byte count are bounded by its buffer's byte length.
+    let target_byte_index = target_byte_offset + target_offset as usize * target_element_size;
+    let mut source_byte_index = source_byte_offset;
 
     // 16. If IsSharedArrayBuffer(sourceBuffer) is true, IsSharedArrayBuffer(targetBuffer) is true, and sourceBuffer.[[ArrayBufferData]] is targetBuffer.[[ArrayBufferData]], let sameSharedArrayBuffer be true; else let sameSharedArrayBuffer be false.
-    if source_buffer.is_shared_array_buffer()
+    let same_shared_array_buffer = source_buffer.is_shared_array_buffer()
         && target_buffer.is_shared_array_buffer()
-        && source_buffer.shares_storage_with(&target_buffer)
-    {
-        same_shared_array_buffer = true;
-    }
-
-    let mut source_byte_index;
+        && source_buffer.shares_storage_with(&target_buffer);
 
     // 17. If SameValue(sourceBuffer, targetBuffer) is true or sameSharedArrayBuffer is true, then
-    // OPTIMIZATION: Elements of the same bit encoding in a buffer that is not shared move in one pass that reads every
-    //               byte before it overwrites it, as a copy from a clone of the source would, so they need no clone.
-    if (same_shared_array_buffer || same_value(Value::from_object(source_buffer), Value::from_object(target_buffer)))
-        && (source_buffer.is_shared_array_buffer() || !typed_array_element_types_have_same_bit_encoding(source, target))
-    {
+    if source_buffer == target_buffer || same_shared_array_buffer {
+        // OPTIMIZATION: Moving the bytes has the same effect as copying from a
+        //               snapshot when there is no conversion or shared access.
+        if !source_buffer.is_shared_array_buffer() && source_type.has_same_bit_encoding_as(target_type) {
+            source_buffer.move_data(
+                target_byte_index,
+                source_byte_offset,
+                source_length * target_element_size,
+            );
+            return Ok(());
+        }
+
         // a. Let sourceByteLength be TypedArrayByteLength(sourceRecord).
-        let source_byte_length = typed_array_byte_length(&source_record);
+        let source_byte_length = source_length * source_type.size();
 
         // b. Set sourceBuffer to ? CloneArrayBuffer(sourceBuffer, sourceByteOffset, sourceByteLength).
         source_buffer = clone_source(source_buffer, source_byte_offset, source_byte_length)
@@ -422,97 +343,15 @@ fn set_typed_array_from_typed_array_with<E>(
         // c. Let sourceByteIndex be 0.
         source_byte_index = 0;
     }
-    // 18. Else,
-    else {
-        // a. Let sourceByteIndex be sourceByteOffset.
-        source_byte_index = source_byte_offset;
-    }
 
-    // 19. Let targetByteIndex be (targetOffset × targetElementSize) + targetByteOffset.
-    let Some(mut target_byte_index) = (target_offset as usize)
-        .checked_mul(target_element_size)
-        .and_then(|byte_index| byte_index.checked_add(target_byte_offset))
-    else {
-        return Err(SetError::TargetByteIndexOverflow.into());
-    };
-
-    // 20. Let limit be targetByteIndex + (targetElementSize × sourceLength).
-    let Some(limit) = source_length
-        .checked_mul(target_element_size)
-        .and_then(|limit| limit.checked_add(target_byte_index))
-    else {
-        return Err(SetError::TargetLimitOverflow.into());
-    };
-
-    // 21. If sourceType is targetType, then
-    if typed_array_element_types_have_same_bit_encoding(source, target) {
-        // a. NOTE: The transfer must be performed in a manner that preserves the bit-level encoding of the source data.
-        // b. Repeat, while targetByteIndex < limit,
-        //     i. Let value be GetValueFromBuffer(sourceBuffer, sourceByteIndex, uint8, true, unordered).
-        //     ii. Perform SetValueInBuffer(targetBuffer, targetByteIndex, uint8, value, true, unordered).
-        //     iii. Set sourceByteIndex to sourceByteIndex + 1.
-        //     iv. Set targetByteIndex to targetByteIndex + 1.
-        // OPTIMIZATION: If neither buffer is shared, a single bulk move realizes the byte-granular Unordered events
-        //               above, also within one buffer. A shared buffer instead uses per-byte relaxed-atomic accesses so
-        //               the copy never races another agent with a non-atomic memmove. (Step 17 above cloned
-        //               sourceBuffer if it shared its storage with targetBuffer, so the two never overlap here.)
-        if !source_buffer.is_shared_array_buffer() && !target_buffer.is_shared_array_buffer() {
-            source_buffer.copy_data_to(
-                &target_buffer,
-                source_byte_index,
-                target_byte_index,
-                limit - target_byte_index,
-            );
-        } else {
-            while target_byte_index < limit {
-                let value =
-                    source_buffer.get_value(vm, source_byte_index, ElementType::Uint8, true, Order::Unordered, true);
-                target_buffer.set_value(
-                    vm,
-                    target_byte_index,
-                    ElementType::Uint8,
-                    value,
-                    true,
-                    Order::Unordered,
-                    true,
-                );
-                source_byte_index += 1;
-                target_byte_index += 1;
-            }
-        }
-    }
-    // 22. Else,
-    else {
-        // OPTIMIZATION: Buffers that are not shared convert in one pass. (Step 17 above cloned sourceBuffer if it was
-        //               targetBuffer, so the two are different buffers here.)
-        if !source_buffer.is_shared_array_buffer() && !target_buffer.is_shared_array_buffer() {
-            source_buffer.convert_elements_to(
-                &target_buffer,
-                source_byte_index,
-                source_type,
-                target_byte_index,
-                target.kind().element_type(),
-                source_length,
-            );
-            target_byte_index = limit;
-        }
-        // a. Repeat, while targetByteIndex < limit,
-        while target_byte_index < limit {
-            // i. Let value be GetValueFromBuffer(sourceBuffer, sourceByteIndex, sourceType, true, unordered).
-            let value = source_buffer.get_value(vm, source_byte_index, source_type, true, Order::Unordered, true);
-
-            // ii. Perform SetValueInBuffer(targetBuffer, targetByteIndex, targetType, value, true, unordered).
-            target.set_value_in_buffer(vm, target_byte_index, value, Order::Unordered);
-
-            // iii. Set sourceByteIndex to sourceByteIndex + sourceElementSize.
-            source_byte_index += source_element_size;
-
-            // iv. Set targetByteIndex to targetByteIndex + targetElementSize.
-            target_byte_index += target_element_size;
-        }
-    }
-
-    // 23. Return unused.
+    source_buffer.copy_elements_to(
+        &target_buffer,
+        source_byte_index,
+        source_type,
+        target_byte_index,
+        target_type,
+        source_length,
+    );
     Ok(())
 }
 
@@ -524,15 +363,9 @@ fn set_typed_array_from_array_like(
     source: Value,
 ) -> ThrowCompletionOr<()> {
     // 1. Let targetRecord be MakeTypedArrayWithBufferWitnessRecord(target, seq-cst)
-    let target_record = make_typed_array_with_buffer_witness_record(target, Order::SeqCst);
-
     // 2. If IsTypedArrayOutOfBounds(targetRecord) is true, throw a TypeError exception.
-    if is_typed_array_out_of_bounds(&target_record) {
-        return SetError::OutOfBounds.throw(vm, target, None);
-    }
-
     // 3. Let targetLength be TypedArrayLength(targetRecord).
-    let target_length = typed_array_length(&target_record);
+    let target_length = target.validated_length(vm)?;
 
     // 4. Let src be ? ToObject(source).
     let source_object = source.to_object(vm)?;
@@ -546,14 +379,16 @@ fn set_typed_array_from_array_like(
         return error.throw(vm, target, None);
     }
 
-    // 8. Let k be 0.
-    // OPTIMIZATION: The leading elements of a simple packed array that are primitives convert in one pass, without a
-    //               Get of each.
-    let mut k = packed_primitive_count(target, source_object, source_length);
-    set_typed_array_from_packed_primitives(vm, target, target_offset as usize, source_object, k);
+    // OPTIMIZATION: Getting the elements of a packed array cannot run code.
+    if let Some(array) = source_object.downcast::<Array>()
+        && try_set_from_packed_array(vm, target, target_offset as usize, &array, source_length)
+    {
+        return Ok(());
+    }
 
+    // 8. Let k be 0.
     // 9. Repeat, while k < srcLength,
-    while k < source_length {
+    for k in 0..source_length {
         // a. Let Pk be ! ToString(𝔽(k)).
         let property_key = PropertyKey::from_number(k as u64);
 
@@ -568,72 +403,19 @@ fn set_typed_array_from_array_like(
         typed_array_set_element(vm, target, target_index, value)?;
 
         // e. Set k to k + 1.
-        k += 1;
     }
 
     // 10. Return unused.
     Ok(())
 }
 
-/// Whether ToNumber of `value` runs no code and throws nothing: it is a Number, a String, a Boolean, undefined or null.
-fn converts_to_number_without_running_code(value: Value) -> bool {
-    value.is_number() || value.is_string() || value.is_boolean() || value.is_nullish()
-}
-
-/// How many of the leading elements of `source`, a source of SetTypedArrayFromArrayLike with `source_length` elements,
-/// the iterations of its step 9 from k = 0 on take without running code, where `set_typed_array_from_packed_primitives()`
-/// takes them: if the source is a simple packed array and the target an array of Numbers of a buffer that is not
-/// shared, the Gets of the leading elements that are primitives whose ToNumber runs no code, and their conversions, run
-/// no code. This writes nothing.
-fn packed_primitive_count(target: &TypedArrayBase, source: Gc<Object>, source_length: usize) -> usize {
-    let Some(array) = source.downcast::<Array>() else {
-        return 0;
-    };
-    if source_length == 0
-        || target.content_type() != ContentType::Number
-        || target.viewed_array_buffer().is_shared_array_buffer()
-        || !array.is_simple_packed_array()
-        || array.indexed_array_like_size() as usize != source_length
-    {
-        return 0;
+fn try_set_from_packed_array(vm: &Vm, target: &TypedArrayBase, offset: usize, source: &Array, length: usize) -> bool {
+    if !source.is_simple_packed_array() {
+        return false;
     }
-    // SAFETY: Nothing below runs code or allocates, so nothing writes the elements.
+    // SAFETY: try_set_from_list only writes to the typed array and never runs script.
     unsafe {
-        array.with_dense_elements(|elements| {
-            let elements = &elements[..source_length.min(elements.len())];
-            elements
-                .iter()
-                .position(|element| !converts_to_number_without_running_code(*element))
-                .unwrap_or(elements.len())
-        })
-    }
-}
-
-/// The first `count` iterations of step 9 of SetTypedArrayFromArrayLike, which `packed_primitive_count()` found to run
-/// no code, in one pass, where the elements fit in the target from `target_offset` on.
-fn set_typed_array_from_packed_primitives(
-    vm: &Vm,
-    target: &TypedArrayBase,
-    target_offset: usize,
-    source: Gc<Object>,
-    count: usize,
-) {
-    if count == 0 {
-        return;
-    }
-    let element_type = target.kind().element_type();
-    let byte_offset = target.byte_offset() + target_offset * element_type.size();
-    // SAFETY: Nothing below runs code or collects garbage (resolving a rope does not), so nothing writes the elements.
-    unsafe {
-        source.with_dense_elements(|elements| {
-            let numbers = elements[..count].iter().map(|element| {
-                // NB: ToNumber of these values throws nothing.
-                element.to_number(vm).map_or(f64::NAN, Value::as_f64)
-            });
-            target
-                .viewed_array_buffer()
-                .write_number_elements(byte_offset, element_type, numbers);
-        });
+        source.with_dense_elements(|values| values.len() == length && target.try_set_from_list(vm, offset, values))
     }
 }
 
@@ -653,7 +435,6 @@ pub(crate) fn set_typed_array_without_running_code(
     let source = source.as_object();
     if source.is::<TypedArrayBase>() {
         return set_typed_array_from_typed_array_with(
-            vm,
             target,
             target_offset as f64,
             typed_array_of_object(&source),
@@ -667,43 +448,11 @@ pub(crate) fn set_typed_array_without_running_code(
         return false;
     };
     let source_length = array.indexed_array_like_size() as usize;
-    let target_fits = || {
-        let target_record = make_typed_array_with_buffer_witness_record(target, Order::SeqCst);
-        !is_typed_array_out_of_bounds(&target_record)
-            && check_set_target_range(target_offset as f64, source_length, typed_array_length(&target_record)).is_ok()
-    };
-    // NB: Steps 2 and 7 throw before any element is read, so the calls they throw for are declined before the scan of
-    //     the elements. A view of a fixed length has that length or is out of bounds, so the range check of that
-    //     length declines them without a witness record.
-    let fits_before_scan = match target.array_length() {
-        crate::runtime::byte_length::ByteLength::Length(array_length) => {
-            check_set_target_range(target_offset as f64, source_length, array_length).is_ok()
-        }
-        _ => target_fits(),
-    };
-    if !fits_before_scan || packed_primitive_count(target, source, source_length) != source_length || !target_fits() {
+    let Some(length) = target.length_if_in_bounds(Order::SeqCst) else {
         return false;
-    }
-    set_typed_array_from_packed_primitives(vm, target, target_offset, source, source_length);
-    true
-}
-
-/// Steps 4 to 7 of %TypedArray%.prototype.subarray: srcLength, the length of the typed array O, or 0 if it is out of
-/// bounds.
-fn subarray_source_length(typed_array: &TypedArrayBase) -> usize {
-    // 5. Let srcRecord be MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
-    let source_record = make_typed_array_with_buffer_witness_record(typed_array, Order::SeqCst);
-
-    // 6. If IsTypedArrayOutOfBounds(srcRecord) is true, then
-    if is_typed_array_out_of_bounds(&source_record) {
-        // a. Let srcLength be 0.
-        0
-    }
-    // 7. Else,
-    else {
-        // a. Let srcLength be TypedArrayLength(srcRecord).
-        typed_array_length(&source_record)
-    }
+    };
+    check_set_target_range(target_offset as f64, source_length, length).is_ok()
+        && try_set_from_packed_array(vm, target, target_offset, &array, source_length)
 }
 
 /// The argumentsList of the TypedArraySpeciesCreate of %TypedArray%.prototype.subarray.
@@ -824,16 +573,11 @@ pub(crate) fn subarray_without_running_code(
     end: Option<i32>,
 ) -> Option<Gc<TypedArrayBase>> {
     // NB: InitializeTypedArrayFromArrayBuffer throws only for views out of bounds, whose srcLength is 0.
-    let source_record = make_typed_array_with_buffer_witness_record(&typed_array, Order::SeqCst);
-    if is_typed_array_out_of_bounds(&source_record) || !typed_array_species_is_known_default(vm, realm, typed_array) {
+    let length = typed_array.length_if_in_bounds(Order::SeqCst)?;
+    if !typed_array_species_is_known_default(vm, realm, typed_array) {
         return None;
     }
-    let arguments = subarray_arguments(
-        &typed_array,
-        typed_array_length(&source_record),
-        f64::from(begin),
-        end.map(f64::from),
-    );
+    let arguments = subarray_arguments(&typed_array, length, f64::from(begin), end.map(f64::from));
     create_subarray(vm, realm, &typed_array, &arguments).ok()
 }
 
@@ -885,10 +629,8 @@ pub(crate) static BYTE_OFFSET_GETTER: RawNativeFunctionPointer = raw_native!(Typ
 /// JIT code also takes.
 pub(crate) fn typed_array_byte_length_value(typed_array: &TypedArrayBase) -> Value {
     // 4. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
-    let typed_array_record = make_typed_array_with_buffer_witness_record(typed_array, Order::SeqCst);
-
     // 5. Let size be TypedArrayByteLength(taRecord).
-    let size = typed_array_byte_length(&typed_array_record);
+    let size = typed_array.length_or_zero() * typed_array.element_size();
 
     // 6. Return 𝔽(size).
     index_value(size)
@@ -898,10 +640,8 @@ pub(crate) fn typed_array_byte_length_value(typed_array: &TypedArrayBase) -> Val
 /// JIT code also takes.
 pub(crate) fn typed_array_byte_offset_value(typed_array: &TypedArrayBase) -> Value {
     // 4. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
-    let typed_array_record = make_typed_array_with_buffer_witness_record(typed_array, Order::SeqCst);
-
     // 5. If IsTypedArrayOutOfBounds(taRecord) is true, return +0𝔽.
-    if is_typed_array_out_of_bounds(&typed_array_record) {
+    if typed_array.length_if_in_bounds(Order::SeqCst).is_none() {
         return Value::from_i32(0);
     }
 
@@ -919,8 +659,7 @@ const JAVASCRIPT_FUNCTIONS: &str = include_str!("../../../Runtime/JavaScriptImpl
 /// ValidateTypedArray ( obj, seq-cst ), for builtin files. Its result is the TypedArrayLength of the record.
 pub(crate) fn validate_typed_array_abstract_operation(vm: &Vm) -> ThrowCompletionOr<Value> {
     let typed_array = typed_array_from(vm, vm.argument(0))?;
-    let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-    Ok(index_value(typed_array_length(&typed_array_record)))
+    Ok(index_value(typed_array.validated_length(vm)?))
 }
 
 /// TypedArraySpeciesCreate ( exemplar, « 𝔽(length) » ), for builtin files.
@@ -935,14 +674,6 @@ pub(crate) fn typed_array_species_create_abstract_operation(vm: &Vm) -> ThrowCom
         &[length],
     )?;
     Ok(Value::from_object(result))
-}
-
-/// The function of %TypedArray.prototype% that the builtin file written in JavaScript declares as `name`.
-fn make_javascript_function(vm: &Vm, realm: Gc<Realm>, name: &str) -> Value {
-    let name = ak::Utf16FlyString::from_utf8(name);
-    let shared_data = function_of_builtin_file(vm, JAVASCRIPT_FUNCTIONS, &name);
-    let name = PropertyKey::from_fly_string(name, StringMayBeNumber::No);
-    Value::from_object(NativeJavaScriptBackedFunction::create(vm, realm, shared_data, &name, 1))
 }
 
 impl TypedArrayPrototype {
@@ -973,27 +704,17 @@ impl TypedArrayPrototype {
                 method("toSorted", raw_native!(TypedArrayPrototype::to_sorted), 1),
                 method("with", raw_native!(TypedArrayPrototype::with), 2),
                 method("values", VALUES_FUNCTION, 0),
-                intrinsic("every", |vm, realm| { make_javascript_function(vm, realm, "every") }),
-                intrinsic("filter", |vm, realm| { make_javascript_function(vm, realm, "filter") }),
-                intrinsic("find", |vm, realm| { make_javascript_function(vm, realm, "find") }),
-                intrinsic("findIndex", |vm, realm| {
-                    make_javascript_function(vm, realm, "findIndex")
-                }),
-                intrinsic("findLast", |vm, realm| {
-                    make_javascript_function(vm, realm, "findLast")
-                }),
-                intrinsic("findLastIndex", |vm, realm| {
-                    make_javascript_function(vm, realm, "findLastIndex")
-                }),
-                intrinsic("forEach", |vm, realm| {
-                    make_javascript_function(vm, realm, "forEach")
-                }),
-                intrinsic("map", |vm, realm| { make_javascript_function(vm, realm, "map") }),
-                intrinsic("reduce", |vm, realm| { make_javascript_function(vm, realm, "reduce") }),
-                intrinsic("reduceRight", |vm, realm| {
-                    make_javascript_function(vm, realm, "reduceRight")
-                }),
-                intrinsic("some", |vm, realm| { make_javascript_function(vm, realm, "some") }),
+                javascript_method("every", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("filter", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("find", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("findIndex", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("findLast", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("findLastIndex", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("forEach", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("map", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("reduce", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("reduceRight", JAVASCRIPT_FUNCTIONS, 1),
+                javascript_method("some", JAVASCRIPT_FUNCTIONS, 1),
                 // 23.2.3.34 %TypedArray%.prototype.toString ( ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.tostring
                 intrinsic("toString", |vm, realm| {
                     Value::from_object(realm.intrinsics().array_prototype_to_string_function(vm))
@@ -1016,10 +737,8 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
         // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record) as f64;
+        let length = typed_array.validated_length(vm)? as f64;
 
         // 4. Let relativeIndex be ? ToIntegerOrInfinity(index).
         let relative_index = index.to_integer_or_infinity(vm)?;
@@ -1045,7 +764,7 @@ impl TypedArrayPrototype {
         }
 
         // 8. Return ! Get(O, ! ToString(𝔽(k))).
-        Ok(typed_array.get(vm, &PropertyKey::from_number(k as u64)).must())
+        Ok(typed_array.get_element(vm, k as usize))
     }
 
     // 23.2.3.2 get %TypedArray%.prototype.buffer, https://tc39.es/ecma262/#sec-get-%typedarray%.prototype.buffer
@@ -1090,10 +809,8 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
         // 3. Let len be TypedArrayLength(taRecord).
-        let mut length = typed_array_length(&typed_array_record) as f64;
+        let mut length = typed_array.validated_length(vm)? as f64;
 
         // 4. Let relativeTarget be ? ToIntegerOrInfinity(target).
         let relative_target = target.to_integer_or_infinity(vm)?;
@@ -1134,15 +851,9 @@ impl TypedArrayPrototype {
             let buffer = typed_array.viewed_array_buffer();
 
             // c. Set taRecord to MakeTypedArrayWithBufferWitnessRecord(O, SEQ-CST).
-            let typed_array_record = make_typed_array_with_buffer_witness_record(&typed_array, Order::SeqCst);
-
             // d. If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
-            if is_typed_array_out_of_bounds(&typed_array_record) {
-                return vm.throw_completion(ErrorKind::TypeError, ErrorType::BufferOutOfBounds, &[&"TypedArray"]);
-            }
-
             // e. Set len to TypedArrayLength(taRecord).
-            length = typed_array_length(&typed_array_record) as f64;
+            length = typed_array.validated_length(vm)? as f64;
 
             // f. NOTE: Side-effects of the above steps may have reduced the size of O, in which case copying should proceed
             //    with the longest still-applicable prefix.
@@ -1163,63 +874,15 @@ impl TypedArrayPrototype {
             let byte_offset = typed_array.byte_offset();
 
             // j. Let toByteIndex be (targetIndex × elementSize) + byteOffset.
-            let mut to_byte_index = target_index as usize * element_size + byte_offset;
+            let to_byte_index = target_index as usize * element_size + byte_offset;
 
             // k. Let fromByteIndex be (startIndex × elementSize) + byteOffset.
-            let mut from_byte_index = start_index as usize * element_size + byte_offset;
+            let from_byte_index = start_index as usize * element_size + byte_offset;
 
             // l. Let countBytes be count × elementSize.
-            let mut count_bytes = count as usize * element_size;
+            let count_bytes = count as usize * element_size;
 
-            if !buffer.is_shared_array_buffer() {
-                buffer.move_data(to_byte_index, from_byte_index, count_bytes);
-                return Ok(Value::from_object(typed_array));
-            }
-
-            let direction: isize;
-
-            // m. If fromByteIndex < toByteIndex and toByteIndex < fromByteIndex + countBytes, then
-            if from_byte_index < to_byte_index && to_byte_index < from_byte_index + count_bytes {
-                // i. Let direction be -1.
-                direction = -1;
-
-                // ii. Set fromByteIndex to fromByteIndex + countBytes - 1.
-                from_byte_index = from_byte_index + count_bytes - 1;
-
-                // iii. Set toByteIndex to toByteIndex + countBytes - 1.
-                to_byte_index = to_byte_index + count_bytes - 1;
-            }
-            // n. Else,
-            else {
-                // i. Let direction be 1.
-                direction = 1;
-            }
-
-            // o. Repeat, while countBytes > 0,
-            while count_bytes > 0 {
-                // i. Let value be GetValueFromBuffer(buffer, fromByteIndex, UINT8, true, UNORDERED).
-                let value = buffer.get_value(vm, from_byte_index, ElementType::Uint8, true, Order::Unordered, true);
-
-                // ii. Perform SetValueInBuffer(buffer, toByteIndex, UINT8, value, true, UNORDERED).
-                buffer.set_value(
-                    vm,
-                    to_byte_index,
-                    ElementType::Uint8,
-                    value,
-                    true,
-                    Order::Unordered,
-                    true,
-                );
-
-                // iii. Set fromByteIndex to fromByteIndex + direction.
-                from_byte_index = from_byte_index.wrapping_add_signed(direction);
-
-                // iv. Set toByteIndex to toByteIndex + direction.
-                to_byte_index = to_byte_index.wrapping_add_signed(direction);
-
-                // v. Set countBytes to countBytes - 1.
-                count_bytes -= 1;
-            }
+            buffer.move_data(to_byte_index, from_byte_index, count_bytes);
         }
 
         // 18. Return O.
@@ -1234,7 +897,7 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 2. Perform ? ValidateTypedArray(O, seq-cst).
-        validate_typed_array(vm, &typed_array, Order::SeqCst)?;
+        typed_array.validated_length(vm)?;
 
         // 3. Return CreateArrayIterator(O, key+value).
         Ok(Value::from_object(ArrayIterator::create(
@@ -1247,7 +910,7 @@ impl TypedArrayPrototype {
 
     // 23.2.3.9 %TypedArray%.prototype.fill ( value [ , start [ , end ] ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.fill
     fn fill(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let mut value = vm.argument(0);
+        let value = vm.argument(0);
         let start = vm.argument(1);
         let end = vm.argument(2);
 
@@ -1255,19 +918,12 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
         // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
+        let length = typed_array.validated_length(vm)?;
 
         // 4. If O.[[ContentType]] is BigInt, set value to ? ToBigInt(value).
-        if typed_array.content_type() == ContentType::BigInt {
-            value = Value::from_bigint(value.to_bigint(vm)?);
-        }
         // 5. Otherwise, set value to ? ToNumber(value).
-        else {
-            value = value.to_number(vm)?;
-        }
+        let value = typed_array.to_numeric_value(vm, value)?;
 
         // 6. Let relativeStart be ? ToIntegerOrInfinity(start).
         let relative_start = start.to_integer_or_infinity(vm)?;
@@ -1299,164 +955,68 @@ impl TypedArrayPrototype {
 
     // 23.2.3.16 %TypedArray%.prototype.includes ( searchElement [ , fromIndex ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.includes
     fn includes(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let search_element = vm.argument(0);
-        let from_index = vm.argument(1);
-
-        // 1. Let O be the this value.
-        let typed_array = typed_array_from_this(vm)?;
-
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
-
-        // 4. If len = 0, return false.
-        if length == 0 {
-            return Ok(Value::FALSE);
-        }
-
-        // 5. Let n be ? ToIntegerOrInfinity(fromIndex).
-        let mut n = from_index.to_integer_or_infinity(vm)?;
-
-        // 6. Assert: If fromIndex is undefined, then n is 0.
-        if from_index.is_undefined() {
-            assert!(n == 0.0);
-        }
-
-        // 7. If n = +∞, return false.
-        if n == f64::INFINITY {
-            return Ok(Value::FALSE);
-        }
-        // 8. Else if n = -∞, set n to 0.
-        else if n == f64::NEG_INFINITY {
-            n = 0.0;
-        }
-
-        let mut k: usize;
-        // 9. If n ≥ 0, then
-        if n >= 0.0 {
-            // AD-HOC: A fromIndex at or beyond len matches nothing. Return before converting it to an unsigned type.
-            if n >= length as f64 {
-                return Ok(Value::FALSE);
-            }
-
-            // a. Let k be n.
-            k = n as usize;
-        }
-        // 10. Else,
-        else {
-            // a. Let k be len + n.
-            let mut relative_k = length as f64 + n; // Ensures we dont overflow `k`.
-
-            // b. If k < 0, set k to 0.
-            if relative_k < 0.0 {
-                relative_k = 0.0;
-            }
-
-            k = relative_k as usize;
-        }
-
-        // 11. Repeat, while k < len,
-        while k < length {
-            // a. Let elementK be ! Get(O, ! ToString(𝔽(k))).
-            let element_k = typed_array.get(vm, &PropertyKey::from_number(k as u64)).must();
-
-            // b. If SameValueZero(searchElement, elementK) is true, return true.
-            if same_value_zero(search_element, element_k) {
-                return Ok(Value::TRUE);
-            }
-
-            // c. Set k to k + 1.
-            k += 1;
-        }
-
-        // 12. Return false.
-        Ok(Value::FALSE)
+        Self::search(vm, ArraySearch::Includes)
     }
 
     // 23.2.3.17 %TypedArray%.prototype.indexOf ( searchElement [ , fromIndex ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.indexof
     fn index_of(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let search_element = vm.argument(0);
+        Self::search(vm, ArraySearch::IndexOf)
+    }
+
+    // 23.2.3.20 %TypedArray%.prototype.lastIndexOf ( searchElement [ , fromIndex ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.lastindexof
+    fn last_index_of(vm: &Vm) -> ThrowCompletionOr<Value> {
+        Self::search(vm, ArraySearch::LastIndexOf)
+    }
+
+    fn search(vm: &Vm, search: ArraySearch) -> ThrowCompletionOr<Value> {
+        let needle = vm.argument(0);
         let from_index = vm.argument(1);
 
-        // 1. Let O be the this value.
+        // 1. Let obj be the this value.
         let typed_array = typed_array_from_this(vm)?;
 
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
+        // 2. Let taRecord be ? ValidateTypedArray(obj, seq-cst).
+        // 3. Let length be TypedArrayLength(taRecord).
+        let length = typed_array.validated_length(vm)?;
 
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
-
-        // 4. If len = 0, return -1𝔽.
+        // NB: All three methods return before converting fromIndex on an empty view.
         if length == 0 {
-            return Ok(Value::from_i32(-1));
+            return Ok(search.result(None));
         }
 
-        // 5. Let n be ? ToIntegerOrInfinity(fromIndex).
-        let mut n = from_index.to_integer_or_infinity(vm)?;
-
-        // 6. Assert: If fromIndex is undefined, then n is 0.
-        if from_index.is_undefined() {
-            assert!(n == 0.0);
-        }
-
-        // 7. If n = +∞, return -1𝔽.
-        if n == f64::INFINITY {
-            return Ok(Value::from_i32(-1));
-        }
-        // 8. Else if n = -∞, set n to 0.
-        else if n == f64::NEG_INFINITY {
-            n = 0.0;
-        }
-
-        let mut k: usize;
-        // 9. If n ≥ 0, then
-        if n >= 0.0 {
-            // AD-HOC: A fromIndex at or beyond len matches nothing. Return before converting it to an unsigned type.
-            if n >= length as f64 {
-                return Ok(Value::from_i32(-1));
+        let (start, end) = if search == ArraySearch::LastIndexOf {
+            // 5. If fromIndex is not present, let k be length - 1; else let k be min(? ToAbsoluteIndex(fromIndex, length), length - 1).
+            let mut k = (length - 1) as f64;
+            if vm.argument_count() > 1 {
+                let n = from_index.to_integer_or_infinity(vm)?;
+                k = if n < 0.0 { length as f64 + n } else { n.min(k) };
             }
+            (0, (k + 1.0).max(0.0) as usize)
+        } else {
+            // 5. Let k be ? ToClampedIndex(fromIndex, length).
+            let k = clamp_relative_index(from_index.to_integer_or_infinity(vm)?, length as f64);
+            (k as usize, length)
+        };
 
-            // a. Let k be n.
-            k = n as usize;
+        // OPTIMIZATION: Converting fromIndex may shrink or detach the buffer. HasProperty skips
+        //               the missing suffix, but includes reads undefined there. No further step
+        //               can run script, so the remaining indices are all present.
+        let limit = end.min(typed_array.length_or_zero());
+        if search == ArraySearch::Includes && needle.is_undefined() {
+            return Ok(Value::from_bool(start < end && limit < end));
         }
-        // 10. Else,
-        else {
-            // a. Let k be len + n.
-            let mut relative_k = length as f64 + n;
-
-            // b. If k < 0, set k to 0.
-            if relative_k < 0.0 {
-                relative_k = 0.0;
-            }
-
-            k = relative_k as usize;
+        if start >= limit {
+            return Ok(search.result(None));
         }
-
-        // 11. Repeat, while k < len,
-        while k < length {
-            // a. Let kPresent be ! HasProperty(O, ! ToString(𝔽(k))).
-            let k_present = typed_array.has_property(vm, &PropertyKey::from_number(k as u64)).must();
-
-            // b. If kPresent is true, then
-            if k_present {
-                // i. Let elementK be ! Get(O, ! ToString(𝔽(k))).
-                let element_k = typed_array.get(vm, &PropertyKey::from_number(k as u64)).must();
-
-                // ii. If IsStrictlyEqual(searchElement, elementK) is true, return 𝔽(k).
-                if is_strictly_equal(search_element, element_k) {
-                    return Ok(index_value(k));
-                }
-            }
-
-            // c. Set k to k + 1.
-            k += 1;
-        }
-
-        // 12. Return -1𝔽.
-        Ok(Value::from_i32(-1))
+        let offset = typed_array.byte_offset() + start * typed_array.element_size();
+        let index = typed_array.viewed_array_buffer().find_element(
+            search,
+            offset,
+            typed_array.kind().element_type(),
+            limit - start,
+            needle,
+        );
+        Ok(search.result(index.map(|i| start + i)))
     }
 
     // 23.2.3.18 %TypedArray%.prototype.join ( separator ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.join
@@ -1467,10 +1027,8 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
         // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record) as usize;
+        let length = typed_array.validated_length(vm)?;
 
         // 4. If separator is undefined, let sep be ",".
         let sep = if separator.is_undefined() {
@@ -1481,45 +1039,63 @@ impl TypedArrayPrototype {
             separator.to_utf16_string(vm)?
         };
 
-        // 6. Let R be the empty String.
-        let mut builder = Utf16StringBuilder::new();
-        let mut result_length = 0usize;
-
-        // 7. Let k be 0.
-        // 8. Repeat, while k < len,
-        for k in 0..length {
-            // a. If k > 0, set R to the string-concatenation of R and sep.
-            if k > 0 {
-                result_length = checked_js_string_length_sum(
-                    vm,
-                    result_length,
-                    Utf16View::of_string(&sep).length_in_code_units(),
-                    ErrorType::StringSizeMustNotOverflow,
-                )?;
-                builder.append(Utf16View::of_string(&sep));
+        // OPTIMIZATION: Coercing the separator can shrink or detach the buffer.
+        //               After that, no user code can run and each surviving
+        //               number can go straight into the result string.
+        let count = length.min(typed_array.length_or_zero());
+        let separator = Utf16View::of_string(&sep);
+        let separator_length = separator.length_in_code_units();
+        let separators = checked_js_string_length_product(
+            vm,
+            length.saturating_sub(1),
+            separator_length,
+            ErrorType::StringSizeMustNotOverflow,
+        )?;
+        let single_unit = (separator_length == 1).then(|| separator.code_unit_at(0));
+        let mut builder = join_builder(length as u64, separator);
+        let element_type = typed_array.kind().element_type();
+        let size = element_type.size();
+        let offset = typed_array.byte_offset();
+        let fits = typed_array.viewed_array_buffer().with_data_block(|block| {
+            use ElementType::*;
+            let mut limit = max_js_string_length() - separators;
+            for k in 0..count {
+                if k > 0 {
+                    if let Some(unit) = single_unit {
+                        builder.append_code_unit(unit);
+                    } else if !separator.is_empty() {
+                        builder.append(separator);
+                    }
+                    limit += separator_length;
+                }
+                let bits = block.load_typed_element(offset + k * size, size);
+                match element_type {
+                    Float16 | Float32 | Float64 => {
+                        append_number_to_string(&mut builder, number_from_element_bits(element_type, bits));
+                    }
+                    _ => {
+                        let digits = match element_type {
+                            Int8 => DecimalDigits::new_signed(i64::from(bits as i8)),
+                            Int16 => DecimalDigits::new_signed(i64::from(bits as i16)),
+                            Int32 => DecimalDigits::new_signed(i64::from(bits as i32)),
+                            BigInt64 => DecimalDigits::new_signed(bits as i64),
+                            _ => DecimalDigits::new(bits),
+                        };
+                        builder.append_ascii_bytes(digits.as_bytes());
+                    }
+                }
+                if builder.len() > limit {
+                    return false;
+                }
             }
-
-            // b. Let element be ! Get(O, ! ToString(𝔽(k))).
-            let element = typed_array.get(vm, &PropertyKey::from_number(k as u64)).must();
-
-            // c. If element is undefined, let next be the empty String; otherwise, let next be ! ToString(element).
-            let next = if element.is_undefined() {
-                Utf16String::default()
-            } else {
-                element.to_utf16_string(vm).must()
-            };
-
-            // d. Set R to the string-concatenation of R and next.
-            result_length = checked_js_string_length_sum(
-                vm,
-                result_length,
-                Utf16View::of_string(&next).length_in_code_units(),
-                ErrorType::StringSizeMustNotOverflow,
-            )?;
-            builder.append(Utf16View::of_string(&next));
-
-            // e. Set k to k + 1.
+            true
+        });
+        if !fits {
+            return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
         }
+
+        // NB: Missing elements are undefined and contribute only their separators.
+        builder.append_repeated(separator, length.saturating_sub(count.max(1)));
 
         // 9. Return R.
         Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
@@ -1533,7 +1109,7 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 2. Perform ? ValidateTypedArray(O, seq-cst).
-        validate_typed_array(vm, &typed_array, Order::SeqCst)?;
+        typed_array.validated_length(vm)?;
 
         // 3. Return CreateArrayIterator(O, key).
         Ok(Value::from_object(ArrayIterator::create(
@@ -1544,80 +1120,6 @@ impl TypedArrayPrototype {
         )))
     }
 
-    // 23.2.3.20 %TypedArray%.prototype.lastIndexOf ( searchElement [ , fromIndex ] ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.lastindexof
-    fn last_index_of(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let search_element = vm.argument(0);
-        let from_index = vm.argument(1);
-
-        // 1. Let O be the this value.
-        let typed_array = typed_array_from_this(vm)?;
-
-        // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
-        // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
-
-        // 4. If len = 0, return -1𝔽.
-        if length == 0 {
-            return Ok(Value::from_i32(-1));
-        }
-
-        // 5. If fromIndex is present, let n be ? ToIntegerOrInfinity(fromIndex); else let n be len - 1.
-        let n = if vm.argument_count() > 1 {
-            from_index.to_integer_or_infinity(vm)?
-        } else {
-            (length - 1) as f64
-        };
-
-        // 6. If n = -∞, return -1𝔽.
-        if n == f64::NEG_INFINITY {
-            return Ok(Value::from_i32(-1));
-        }
-
-        // 7. If n ≥ 0, then
-        let k = if n >= 0.0 {
-            // a. Let k be min(n, len - 1).
-            n.min((length - 1) as f64) as usize
-        }
-        // 8. Else,
-        else {
-            // a. Let k be len + n.
-            let relative_k = length as f64 + n;
-
-            // NB: Step 9 visits nothing for a negative k, so return step 10's result now.
-            if relative_k < 0.0 {
-                return Ok(Value::from_i32(-1));
-            }
-
-            relative_k as usize
-        };
-
-        // 9. Repeat, while k ≥ 0,
-        for k in (0..=k).rev() {
-            let property_key = PropertyKey::from_number(k as u64);
-
-            // a. Let kPresent be ! HasProperty(O, ! ToString(𝔽(k))).
-            let k_present = typed_array.has_property(vm, &property_key).must();
-
-            // b. If kPresent is true, then
-            if k_present {
-                // i. Let elementK be ! Get(O, ! ToString(𝔽(k))).
-                let element_k = typed_array.get(vm, &property_key).must();
-
-                // ii. If IsStrictlyEqual(searchElement, elementK) is true, return 𝔽(k).
-                if is_strictly_equal(search_element, element_k) {
-                    return Ok(index_value(k));
-                }
-            }
-
-            // c. Set k to k - 1.
-        }
-
-        // 10. Return -1𝔽.
-        Ok(Value::from_i32(-1))
-    }
-
     // 23.2.3.21 get %TypedArray%.prototype.length, https://tc39.es/ecma262/#sec-get-%typedarray%.prototype.length
     fn length_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
         // 1. Let O be the this value.
@@ -1626,18 +1128,10 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 4. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
-        let typed_array_record = make_typed_array_with_buffer_witness_record(&typed_array, Order::SeqCst);
-
         // 5. If IsTypedArrayOutOfBounds(taRecord) is true, return +0𝔽.
-        if is_typed_array_out_of_bounds(&typed_array_record) {
-            return Ok(Value::from_i32(0));
-        }
-
         // 6. Let length be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
-
         // 7. Return 𝔽(length).
-        Ok(index_value(length))
+        Ok(index_value(typed_array.length_or_zero()))
     }
 
     // 23.2.3.25 %TypedArray%.prototype.reverse ( ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.reverse
@@ -1646,44 +1140,16 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
         // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
+        let length = typed_array.validated_length(vm)?;
 
-        // 4. Let middle be floor(len / 2).
-        let middle = length / 2;
-
-        // 5. Let lower be 0.
-        // 6. Repeat, while lower ≠ middle,
-        for lower in 0..middle {
-            // a. Let upper be len - lower - 1.
-            let upper = length - lower - 1;
-
-            // b. Let upperP be ! ToString(𝔽(upper)).
-            let upper_property_key = PropertyKey::from_number(upper as u64);
-
-            // c. Let lowerP be ! ToString(𝔽(lower)).
-            let lower_property_key = PropertyKey::from_number(lower as u64);
-
-            // d. Let lowerValue be ! Get(O, lowerP).
-            let lower_value = typed_array.get(vm, &lower_property_key).must();
-
-            // e. Let upperValue be ! Get(O, upperP).
-            let upper_value = typed_array.get(vm, &upper_property_key).must();
-
-            // f. Perform ! Set(O, lowerP, upperValue, true).
-            typed_array
-                .set(vm, &lower_property_key, upper_value, ShouldThrowExceptions::Yes)
-                .must();
-
-            // g. Perform ! Set(O, upperP, lowerValue, true).
-            typed_array
-                .set(vm, &upper_property_key, lower_value, ShouldThrowExceptions::Yes)
-                .must();
-
-            // h. Set lower to lower + 1.
-        }
+        // OPTIMIZATION: All the indices are present and exchanging two elements of
+        //               the same kind needs no conversion, including for BigInt.
+        typed_array.viewed_array_buffer().reverse_elements(
+            typed_array.byte_offset(),
+            typed_array.element_size(),
+            length,
+        );
 
         // 7. Return O.
         Ok(Value::from_object(typed_array))
@@ -1736,10 +1202,8 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
         // 3. Let len be TypedArrayLength(taRecord).
-        let mut length = typed_array_length(&typed_array_record);
+        let mut length = typed_array.validated_length(vm)?;
 
         // 4. Let relativeStart be ? ToIntegerOrInfinity(start).
         let relative_start = start.to_integer_or_infinity(vm)?;
@@ -1747,7 +1211,7 @@ impl TypedArrayPrototype {
         // 5. If relativeStart = -∞, let k be 0.
         // 6. Else if relativeStart < 0, let k be max(len + relativeStart, 0).
         // 7. Else, let k be min(relativeStart, len).
-        let mut k = clamp_relative_index(relative_start, length as f64) as usize;
+        let k = clamp_relative_index(relative_start, length as f64) as usize;
 
         // 8. If end is undefined, let relativeEnd be len; else let relativeEnd be ? ToIntegerOrInfinity(end).
         let relative_end = if end.is_undefined() {
@@ -1776,15 +1240,9 @@ impl TypedArrayPrototype {
         // 14. If count > 0, then
         if count > 0 {
             // a. Set taRecord to MakeTypedArrayWithBufferWitnessRecord(O, seq-cst).
-            let typed_array_record = make_typed_array_with_buffer_witness_record(&typed_array, Order::SeqCst);
-
             // b. If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
-            if is_typed_array_out_of_bounds(&typed_array_record) {
-                return vm.throw_completion(ErrorKind::TypeError, ErrorType::BufferOutOfBounds, &[&"TypedArray"]);
-            }
-
             // c. Set len to TypedArrayLength(taRecord).
-            length = typed_array_length(&typed_array_record);
+            length = typed_array.validated_length(vm)?;
 
             // d. Set final to min(final, len).
             final_ = final_.min(length);
@@ -1792,119 +1250,16 @@ impl TypedArrayPrototype {
             // e. Set count to max(final - k, 0).
             count = final_.saturating_sub(k);
 
-            // NB: The source shrank away while its bounds were being coerced, so there is
-            //     nothing left to copy. The remaining steps are all no-ops for an empty
-            //     range, but the source byte index is now past the end of its buffer.
-            if count == 0 {
-                return Ok(Value::from_object(array));
-            }
-
-            // f. Let srcType be TypedArrayElementType(O).
-            // g. Let targetType be TypedArrayElementType(A).
-
-            // h. If srcType is targetType, then
-            if typed_array.kind() == array.kind()
-                || (typed_array.kind() == Kind::Uint8Array && array.kind() == Kind::Uint8ClampedArray)
-                || (typed_array.kind() == Kind::Uint8ClampedArray && array.kind() == Kind::Uint8Array)
-            {
-                // i. NOTE: The transfer must be performed in a manner that preserves the bit-level encoding of the source data.
-
-                // ii. Let srcBuffer be O.[[ViewedArrayBuffer]].
-                let source_buffer = typed_array.viewed_array_buffer();
-
-                // iii. Let targetBuffer be A.[[ViewedArrayBuffer]].
-                let target_buffer = array.viewed_array_buffer();
-
-                // iv. Let elementSize be TypedArrayElementSize(O).
-                let element_size = typed_array.element_size();
-
-                // v. Let srcByteOffset be O.[[ByteOffset]].
-                let source_byte_offset = typed_array.byte_offset();
-
-                // vi. Let srcByteIndex be (k × elementSize) + srcByteOffset.
-                let mut source_byte_index = k * element_size + source_byte_offset;
-
-                // vii. Let targetByteIndex be A.[[ByteOffset]].
-                let mut target_byte_index = array.byte_offset();
-
-                // viii. Let limit be targetByteIndex + (count × elementSize).
-                let limit = target_byte_index + count * element_size;
-
-                // OPTIMIZATION: If the buffers are not detached and not shared, we can do a single bulk copy.
-                if !target_buffer.is_detached()
-                    && !target_buffer.is_shared_array_buffer()
-                    && !source_buffer.is_detached()
-                    && !source_buffer.is_shared_array_buffer()
-                    && !target_buffer.shares_storage_with(&source_buffer)
-                {
-                    source_buffer.copy_data_to(
-                        &target_buffer,
-                        source_byte_index as usize,
-                        target_byte_index as usize,
-                        (limit - target_byte_index) as usize,
-                    );
-                } else {
-                    // ix. Repeat, while targetByteIndex < limit,
-                    while target_byte_index < limit {
-                        // 1. Let value be GetValueFromBuffer(srcBuffer, srcByteIndex, uint8, true, unordered).
-                        let value = source_buffer.get_value(
-                            vm,
-                            source_byte_index as usize,
-                            ElementType::Uint8,
-                            true,
-                            Order::Unordered,
-                            true,
-                        );
-
-                        // 2. Perform SetValueInBuffer(targetBuffer, targetByteIndex, uint8, value, true, unordered).
-                        target_buffer.set_value(
-                            vm,
-                            target_byte_index as usize,
-                            ElementType::Uint8,
-                            value,
-                            true,
-                            Order::Unordered,
-                            true,
-                        );
-
-                        // 3. Set srcByteIndex to srcByteIndex + 1.
-                        source_byte_index += 1;
-
-                        // 4. Set targetByteIndex to targetByteIndex + 1.
-                        target_byte_index += 1;
-                    }
-                }
-            }
-            // i. Else,
-            else {
-                // i. Let n be 0.
-                let mut n: usize = 0;
-
-                // ii. Repeat, while k < final,
-                while k < final_ {
-                    // 1. Let Pk be ! ToString(𝔽(k)).
-                    let property_key = PropertyKey::from_number(k as u64);
-
-                    // 2. Let kValue be ! Get(O, Pk).
-                    let value = typed_array.get(vm, &property_key).must();
-
-                    // 3. Perform ! Set(A, ! ToString(𝔽(n)), kValue, true).
-                    array
-                        .set(
-                            vm,
-                            &PropertyKey::from_number(n as u64),
-                            value,
-                            ShouldThrowExceptions::Yes,
-                        )
-                        .must();
-
-                    // 4. Set k to k + 1.
-                    k += 1;
-
-                    // 5. Set n to n + 1.
-                    n += 1;
-                }
-            }
+            // OPTIMIZATION: Copy in ascending order even if the species constructor
+            //               returned another view of the same buffer.
+            typed_array.viewed_array_buffer().copy_elements_to(
+                &array.viewed_array_buffer(),
+                typed_array.byte_offset() + k * typed_array.element_size(),
+                typed_array.kind().element_type(),
+                array.byte_offset(),
+                array.kind().element_type(),
+                count,
+            );
         }
 
         // 15. Return A.
@@ -1924,10 +1279,8 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 3. Let taRecord be ? ValidateTypedArray(obj, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
         // 4. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
+        let length = typed_array.validated_length(vm)?;
 
         // 5. NOTE: The following closure performs a numeric comparison rather than the string comparison used in 23.1.3.30.
         // 6. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
@@ -1935,7 +1288,7 @@ impl TypedArrayPrototype {
 
         // 7. Let sortedList be ? SortIndexedProperties(obj, len, SortCompare, read-through-holes).
         // NB: The helper makes SortCompare, and also writes the sorted elements back to the original view.
-        sort_typed_array(vm, &typed_array, &typed_array, length, comparefn)?;
+        sort_typed_array(vm, typed_array, typed_array, length, comparefn)?;
 
         // 10. Return obj.
         Ok(Value::from_object(typed_array))
@@ -1956,7 +1309,7 @@ impl TypedArrayPrototype {
         //     a. Let srcLength be 0.
         // 7. Else,
         //     a. Let srcLength be TypedArrayLength(srcRecord).
-        let source_length = subarray_source_length(&typed_array);
+        let source_length = typed_array.length_or_zero();
 
         // 8. Let relativeBegin be ? ToIntegerOrInfinity(begin).
         let relative_begin = begin.to_integer_or_infinity(vm)?;
@@ -2004,8 +1357,7 @@ impl TypedArrayPrototype {
         // 2. Let len be ? ToLength(? Get(array, "length")).
         // The implementation of the algorithm may be optimized with the knowledge that the this value is an object that
         // has a fixed length and whose integer-indexed properties are not sparse.
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-        let length = typed_array_length(&typed_array_record) as usize;
+        let length = typed_array.validated_length(vm)?;
 
         // 3. Let separator be the implementation-defined list-separator String value appropriate for the host environment's current locale (such as ", ").
         const SEPARATOR: &str = ",";
@@ -2026,7 +1378,7 @@ impl TypedArrayPrototype {
             }
 
             // b. Let nextElement be ? Get(array, ! ToString(k)).
-            let next_element = typed_array.get(vm, &PropertyKey::from_number(k as u64))?;
+            let next_element = typed_array.get_element(vm, k);
 
             // c. If nextElement is not undefined or null, then
             if !next_element.is_nullish() {
@@ -2057,33 +1409,13 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
         // 3. Let length be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
+        let length = typed_array.validated_length(vm)?;
 
         // 4. Let A be ? TypedArrayCreateSameType(O, « 𝔽(length) »).
-        let array = typed_array_create_same_type(vm, &typed_array, &[index_value(length)])?;
+        let array = typed_array_create_same_type(vm, &typed_array, length)?;
 
-        // 5. Let k be 0.
-        // 6. Repeat, while k < length,
-        for k in 0..length {
-            // a. Let from be ! ToString(𝔽(length - k - 1)).
-            let from = PropertyKey::from_number((length - k - 1) as u64);
-
-            // b. Let Pk be ! ToString(𝔽(k)).
-            let property_key = PropertyKey::from_number(k as u64);
-
-            // c. Let fromValue be ! Get(O, from).
-            let from_value = typed_array.get(vm, &from).must();
-
-            // d. Perform ! Set(A, Pk, fromValue, true).
-            array
-                .set(vm, &property_key, from_value, ShouldThrowExceptions::Yes)
-                .must();
-
-            // e. Set k to k + 1.
-        }
+        copy_typed_array_values(&typed_array, &array, 0..length, ElementOrder::Reversed);
 
         // 7. Return A.
         Ok(Value::from_object(array))
@@ -2102,20 +1434,18 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 3. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
         // 4. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
+        let length = typed_array.validated_length(vm)?;
 
         // 5. Let A be ? TypedArrayCreateSameType(O, « 𝔽(len) »).
-        let array = typed_array_create_same_type(vm, &typed_array, &[index_value(length)])?;
+        let array = typed_array_create_same_type(vm, &typed_array, length)?;
 
         // 6. NOTE: The following closure performs a numeric comparison rather than the string comparison used in 23.1.3.34.
         let comparefn = (!compare_function.is_undefined()).then(|| compare_function.as_function());
 
         // 8. Let sortedList be ? SortIndexedProperties(O, len, SortCompare, read-through-holes).
         // NB: The helper makes SortCompare, and also writes the sorted elements to the new view.
-        sort_typed_array(vm, &typed_array, &array, length, comparefn)?;
+        sort_typed_array(vm, typed_array, array, length, comparefn)?;
 
         // 11. Return A.
         Ok(Value::from_object(array))
@@ -2129,7 +1459,7 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 2. Perform ? ValidateTypedArray(O, seq-cst).
-        validate_typed_array(vm, &typed_array, Order::SeqCst)?;
+        typed_array.validated_length(vm)?;
 
         // 3. Return CreateArrayIterator(O, value).
         Ok(Value::from_object(ArrayIterator::create(
@@ -2149,10 +1479,8 @@ impl TypedArrayPrototype {
         let typed_array = typed_array_from_this(vm)?;
 
         // 2. Let taRecord be ? ValidateTypedArray(O, seq-cst).
-        let typed_array_record = validate_typed_array(vm, &typed_array, Order::SeqCst)?;
-
         // 3. Let len be TypedArrayLength(taRecord).
-        let length = typed_array_length(&typed_array_record);
+        let length = typed_array.validated_length(vm)?;
 
         // 4. Let relativeIndex be ? ToIntegerOrInfinity(index).
         let relative_index = index.to_integer_or_infinity(vm)?;
@@ -2167,19 +1495,12 @@ impl TypedArrayPrototype {
         };
 
         // 7. If O.[[ContentType]] is BigInt, let numericValue be ? ToBigInt(value).
-        let numeric_value = if typed_array.content_type() == ContentType::BigInt {
-            Value::from_bigint(value.to_bigint(vm)?)
-        }
         // 8. Else, let numericValue be ? ToNumber(value).
-        else {
-            value.to_number(vm)?
-        };
+        let numeric_value = typed_array.to_numeric_value(vm, value)?;
 
         // 9. If IsValidIntegerIndex(O, 𝔽(actualIndex)) is false, throw a RangeError exception.
-        if !is_valid_integer_index(
-            &typed_array,
-            canonical_index_from_double(vm, CanonicalIndexType::Index, actual_index)?,
-        ) {
+        let current_length = typed_array.length_or_zero();
+        if actual_index < 0.0 || actual_index >= current_length as f64 {
             return vm.throw_completion(
                 ErrorKind::RangeError,
                 ErrorType::TypedArrayInvalidIntegerIndex,
@@ -2188,29 +1509,23 @@ impl TypedArrayPrototype {
         }
 
         // 10. Let A be ? TypedArrayCreateSameType(O, « 𝔽(len) »).
-        let array = typed_array_create_same_type(vm, &typed_array, &[index_value(length)])?;
+        let array = typed_array_create_same_type(vm, &typed_array, length)?;
 
-        // 11. Let k be 0.
-        // 12. Repeat, while k < len,
-        for k in 0..length as usize {
-            // a. Let Pk be ! ToString(𝔽(k)).
-            let property_key = PropertyKey::from_number(k as u64);
+        // NB: Copy around the replacement without reading it on a shared
+        //     buffer. Growth can make an index valid but outside the result.
+        let count = current_length.min(length);
+        let index = actual_index as usize;
+        copy_typed_array_values(&typed_array, &array, 0..index.min(count), ElementOrder::Forward);
+        if index < length {
+            array.set_value_in_buffer(vm, index * array.element_size(), numeric_value, Order::Unordered);
+            copy_typed_array_values(&typed_array, &array, index + 1..count, ElementOrder::Forward);
+        }
 
-            // b. If k is actualIndex, let fromValue be numericValue.
-            let from_value = if k as f64 == actual_index {
-                numeric_value
-            }
-            // c. Else, let fromValue be ! Get(O, Pk).
-            else {
-                typed_array.get(vm, &property_key).must()
-            };
-
-            // d. Perform ! Set(A, Pk, fromValue, true).
-            // AD-HOC: The specification asserts this Set cannot throw, but resizing a BigInt source during
-            // value conversion can make a later Get return undefined, which throws during the Set.
-            array.set(vm, &property_key, from_value, ShouldThrowExceptions::Yes)?;
-
-            // e. Set k to k + 1.
+        // NB: Coercion can shrink the source. Missing elements become undefined, whose
+        //     conversion throws for BigInt arrays and produces NaN for Number arrays.
+        if count < length {
+            let missing = array.to_numeric_value(vm, Value::UNDEFINED)?;
+            fill_typed_array(vm, &array, missing, count, length);
         }
 
         // 13. Return A.

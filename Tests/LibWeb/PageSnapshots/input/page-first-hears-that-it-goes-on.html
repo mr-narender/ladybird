@@ -1,0 +1,27 @@
+<!doctype html>
+<script>
+    internals.setPageFocus(true);
+    const whatPageHeard = [];
+    document.addEventListener("resume", () => whatPageHeard.push("resume"));
+    for (const type of ["focus", "blur", "message"]) addEventListener(type, () => whatPageHeard.push(type));
+    document.addEventListener("freeze", () => {
+        whatPageHeard.length = 0;
+        internals.setPageFocus(false);
+    });
+
+    function afterLoad() {
+        postMessage("");
+        setTimeout(() => whatPageHeard.push("timer"), 0);
+        return whatPageHeard;
+    }
+
+    function isReadyFor(step) {
+        return step !== "later" || whatPageHeard.includes("timer");
+    }
+
+    function later() {
+        const beforeRestoringFocus = whatPageHeard.slice();
+        internals.setPageFocus(true);
+        return beforeRestoringFocus;
+    }
+</script>

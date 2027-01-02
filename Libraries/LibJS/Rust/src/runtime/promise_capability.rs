@@ -7,6 +7,7 @@
 use core::cell::Cell;
 
 use libgc_api::Trace;
+use libsnapshot_rust::{Loader, Refusal, Snapshot};
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -19,23 +20,31 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::native_function::NativeFunction;
+use crate::runtime::native_function::{NativeClosure, NativeFunction};
 use crate::runtime::promise::Promise;
+use crate::runtime::promise_resolving_function::PromiseResolvingFunction;
 use crate::runtime::realm::Realm;
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
+use crate::snapshot::expect;
 
 // 27.2.1.1 PromiseCapability Records, https://tc39.es/ecma262/#sec-promisecapability-records
 #[repr(C)]
-#[derive(Trace)]
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "PromiseCapability", after = PromiseCapability::check_loaded)]
 pub struct PromiseCapability {
     header: CellHeader,
+    #[snapshot("[[Promise]]")]
     promise: Member<Object>,
+    #[snapshot("[[Resolve]]")]
     resolve: NullableMember<FunctionObject>,
+    #[snapshot("[[Reject]]")]
     reject: NullableMember<FunctionObject>,
     /// The realm of the resolving functions, for a capability that has not created them.
+    #[snapshot("realm of the resolving functions that are not made yet")]
     realm: NullableMember<Realm>,
-    #[gc(untraced)]
-    padding: u32,
+    /// [[AlreadyResolved]] until the resolving functions are created.
+    #[snapshot("[[AlreadyResolved]] before the resolving functions were made")]
+    already_resolved: Cell<bool>,
 }
 
 const _: () = assert!(size_of::<PromiseCapability>() == 32);
@@ -43,6 +52,19 @@ const _: () = assert!(size_of::<PromiseCapability>() == 32);
 define_cell!(PromiseCapability, Other);
 
 impl PromiseCapability {
+    fn check_loaded(&self, _: &mut Loader<'_>) -> Result<(), Refusal> {
+        let nothing_settles_it = "a PromiseCapability has nothing that settles its promise";
+        if self.realm.is_null() {
+            return expect(!self.resolve.is_null() && !self.reject.is_null(), nothing_settles_it);
+        }
+        let promise = self.promise().downcast::<Promise>();
+        let promise = promise.ok_or_else(|| Refusal::damaged(nothing_settles_it))?;
+        if self.was_resolved_directly() {
+            return Ok(());
+        }
+        promise.check_loaded_is_unresolved()
+    }
+
     pub fn create(
         vm: &Vm,
         promise: Gc<Object>,
@@ -55,13 +77,12 @@ impl PromiseCapability {
             resolve: NullableMember::new(Some(resolve)),
             reject: NullableMember::new(Some(reject)),
             realm: NullableMember::new(None),
-            padding: 0,
+            already_resolved: Cell::new(false),
         })
     }
 
     /// OPTIMIZATION: A capability whose [[Resolve]] and [[Reject]] no script can reach does not need them to be functions,
-    ///               which take more time to create than the rest of a reaction together. Whoever uses this capability
-    ///               settles `promise` directly, once, from within `realm`, or creates the functions there.
+    ///               so long as we create them before passing either to script or the host.
     pub fn create_for_promise_without_resolving_functions(
         vm: &Vm,
         realm: Gc<Realm>,
@@ -73,7 +94,7 @@ impl PromiseCapability {
             resolve: NullableMember::new(None),
             reject: NullableMember::new(None),
             realm: NullableMember::new(Some(realm)),
-            padding: 0,
+            already_resolved: Cell::new(false),
         })
     }
 
@@ -86,8 +107,29 @@ impl PromiseCapability {
         Some(IntrinsicPromiseCapability { promise, realm })
     }
 
+    pub(super) fn was_resolved_directly(&self) -> bool {
+        self.already_resolved.get()
+    }
+
+    /// The iterator may have run jobs before exposing the functions to a custom then.
+    /// In that case the pair must start out inactive, even if the promise is still pending.
+    pub(super) fn materialize_resolving_functions(&self, vm: &Vm) {
+        let Some(capability) = self.as_intrinsic() else { return };
+        let pair = if self.was_resolved_directly() {
+            PromiseResolvingFunction::create_pair(vm, capability.realm, None)
+        } else {
+            capability
+                .promise
+                .create_resolving_functions_in_realm(vm, capability.realm)
+        };
+        self.resolve.set(Some(pair.resolve));
+        self.reject.set(Some(pair.reject));
+        self.realm.set(None);
+    }
+
     pub fn call_resolve(&self, vm: &Vm, resolution: Value) -> ThrowCompletionOr<Value> {
         match self.as_intrinsic() {
+            Some(_) if self.already_resolved.replace(true) => Ok(Value::UNDEFINED),
             Some(capability) => capability.call_resolve(vm, resolution),
             None => call_function_object(vm, self.resolve(), Value::UNDEFINED, &[resolution]),
         }
@@ -95,6 +137,7 @@ impl PromiseCapability {
 
     pub fn call_reject(&self, vm: &Vm, reason: Value) -> ThrowCompletionOr<Value> {
         match self.as_intrinsic() {
+            Some(_) if self.already_resolved.replace(true) => Ok(Value::UNDEFINED),
             Some(capability) => capability.call_reject(vm, reason),
             None => call_function_object(vm, self.reject(), Value::UNDEFINED, &[reason]),
         }
@@ -116,13 +159,22 @@ impl PromiseCapability {
 /// A PromiseCapability Record of %Promise% whose [[Resolve]] and [[Reject]] nothing else can reach.
 ///
 /// OPTIMIZATION: The resolving functions are only created when the host may look for the running one.
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Copy, Trace, Snapshot)]
 pub struct IntrinsicPromiseCapability {
+    #[snapshot("[[Promise]]")]
     promise: Gc<Promise>,
+    #[snapshot("realm")]
     realm: Gc<Realm>,
 }
 
 impl IntrinsicPromiseCapability {
+    pub(super) fn from_promise(promise: Gc<Promise>) -> Self {
+        Self {
+            promise,
+            realm: promise.shape().realm(),
+        }
+    }
+
     pub fn new(vm: &Vm, realm: Gc<Realm>) -> Self {
         Self {
             promise: Promise::create(vm, realm),
@@ -206,10 +258,13 @@ pub(crate) use {try_or_must_reject, try_or_reject};
 
 /// The Record { [[Resolve]], [[Reject]] } the executor of NewPromiseCapability fills in.
 #[repr(C)]
-#[derive(Trace)]
-struct ResolvingFunctions {
+#[derive(Trace, Snapshot)]
+#[snapshot(kind = "ResolvingFunctions")]
+pub(crate) struct ResolvingFunctions {
     header: CellHeader,
+    #[snapshot("[[Resolve]]")]
     resolve: Cell<Value>,
+    #[snapshot("[[Reject]]")]
     reject: Cell<Value>,
 }
 
@@ -226,10 +281,8 @@ pub fn new_promise_capability(vm: &Vm, constructor: Value) -> ThrowCompletionOr<
 
     // 2. NOTE: C is assumed to be a constructor function that supports the parameter conventions of the Promise constructor (see 27.2.3.1).
 
-    // OPTIMIZATION: Constructing the intrinsic Promise only creates a Promise and its resolving functions before invoking
-    //               the executor below. Create the resulting capability directly to avoid the temporary executor closure.
-    if constructor.as_function() == realm.intrinsics().promise_constructor(vm).upcast() {
-        let promise = Promise::create(vm, realm);
+    // OPTIMIZATION: If only the built-in constructor would see the executor, make the capability directly.
+    if let Some(promise) = Promise::try_create_from_constructor(vm, realm, constructor.as_object()) {
         let resolving_functions = promise.create_resolving_functions(vm);
         return Ok(PromiseCapability::create(
             vm,
@@ -248,43 +301,7 @@ pub fn new_promise_capability(vm: &Vm, constructor: Value) -> ThrowCompletionOr<
 
     // 4. Let executorClosure be a new Abstract Closure with parameters (resolve, reject) that captures resolvingFunctions and performs the following steps when called:
     // 5. Let executor be CreateBuiltinFunction(executorClosure, 2, "", « »).
-    let executor = NativeFunction::create_anonymous(
-        vm,
-        resolving_functions,
-        |vm, resolving_functions| {
-            let resolve = vm.argument(0);
-            let reject = vm.argument(1);
-
-            // No idea what other engines say here.
-            // a. If promiseCapability.[[Resolve]] is not undefined, throw a TypeError exception.
-            if !resolving_functions.resolve.get().is_undefined() {
-                return vm.throw_completion(
-                    ErrorKind::TypeError,
-                    ErrorType::GetCapabilitiesExecutorCalledMultipleTimes,
-                    &[],
-                );
-            }
-
-            // b. If promiseCapability.[[Reject]] is not undefined, throw a TypeError exception.
-            if !resolving_functions.reject.get().is_undefined() {
-                return vm.throw_completion(
-                    ErrorKind::TypeError,
-                    ErrorType::GetCapabilitiesExecutorCalledMultipleTimes,
-                    &[],
-                );
-            }
-
-            // c. Set promiseCapability.[[Resolve]] to resolve.
-            resolving_functions.resolve.set(resolve);
-
-            // d. Set promiseCapability.[[Reject]] to reject.
-            resolving_functions.reject.set(reject);
-
-            // e. Return undefined.
-            Ok(Value::UNDEFINED)
-        },
-        2,
-    );
+    let executor = NativeFunction::create_anonymous_closure(vm, CapabilitiesExecutor { resolving_functions }, 2);
 
     // 6. Let promise be ? Construct(C, « executor »).
     let promise = construct(vm, constructor.as_function(), &[Value::from_object(executor)], None)?;
@@ -316,4 +333,47 @@ pub fn new_promise_capability(vm: &Vm, constructor: Value) -> ThrowCompletionOr<
         resolve.as_function(),
         reject.as_function(),
     ))
+}
+
+/// NewPromiseCapability: executorClosure
+#[derive(Trace, Snapshot)]
+pub(crate) struct CapabilitiesExecutor {
+    #[snapshot("resolvingFunctions")]
+    resolving_functions: Gc<ResolvingFunctions>,
+}
+
+impl NativeClosure for CapabilitiesExecutor {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self { resolving_functions } = *self;
+        let resolve = vm.argument(0);
+        let reject = vm.argument(1);
+
+        // No idea what other engines say here.
+        // a. If promiseCapability.[[Resolve]] is not undefined, throw a TypeError exception.
+        if !resolving_functions.resolve.get().is_undefined() {
+            return vm.throw_completion(
+                ErrorKind::TypeError,
+                ErrorType::GetCapabilitiesExecutorCalledMultipleTimes,
+                &[],
+            );
+        }
+
+        // b. If promiseCapability.[[Reject]] is not undefined, throw a TypeError exception.
+        if !resolving_functions.reject.get().is_undefined() {
+            return vm.throw_completion(
+                ErrorKind::TypeError,
+                ErrorType::GetCapabilitiesExecutorCalledMultipleTimes,
+                &[],
+            );
+        }
+
+        // c. Set promiseCapability.[[Resolve]] to resolve.
+        resolving_functions.resolve.set(resolve);
+
+        // d. Set promiseCapability.[[Reject]] to reject.
+        resolving_functions.reject.set(reject);
+
+        // e. Return undefined.
+        Ok(Value::UNDEFINED)
+    }
 }

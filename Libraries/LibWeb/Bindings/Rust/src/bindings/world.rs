@@ -13,16 +13,20 @@
 //! to a closure that must accept a context of any lifetime, so every call of the closure gets a brand of its own that
 //! the compiler cannot equate with any other.
 //!
+//! If a realm is current, it is of the world of the context too, as the engine creates most of what it throws in it.
+//!
 //! Why this keeps the worlds apart:
 //! - A branded value cannot outlive the closure of its call: the result of `with_brand()` names no brand, and a field
 //!   of a struct that outlives the call cannot name a lifetime that only the closure knows. So nothing can keep a
-//!   value of one call and return it from another, except through `StoredValue` and `StoredPromise`.
+//!   value of one call and return it from another, except through `StoredValue`, `StoredPromise` and `StoredIterator`.
 //! - The brands of two calls never unify, as each is a fresh lifetime that the closure knows nothing about, and the
 //!   brand is invariant. So a value of one call cannot be passed where a value of another call is expected.
 //! - Values that outlive a call are kept as `StoredValue` and `StoredPromise`, which name no brand. Storing a value is
 //!   always allowed, and the only way back to a branded value is `load()`, which converts the value for the world of
 //!   the call that loads it: a wrapper of the same platform object in that world, a structured clone, or a promise
 //!   that mirrors the stored one.
+//! - An iterator that outlives a call is kept as a `StoredIterator`. Nothing converts one for another world, so using it
+//!   checks at run time that it is of the world of the call.
 //! - The generated bindings declare the members of an interface that takes and returns script values in terms of
 //!   these types, so a member that returns a stored value without loading it does not compile.
 //!
@@ -40,9 +44,9 @@ use core::marker::PhantomData;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{
-    self as raw, Array, Gc, MarkedVec, PropertyKey, ThrowCompletionOr, Trace, Visitor, Vm,
-    create_iterator_result_object,
+    self as raw, Array, Gc, MarkedVec, PropertyKey, ThrowCompletionOr, Trace, Vm, create_iterator_result_object,
 };
+use libsnapshot_rust::{Loader, Refusal, SnapshotField, Wire, Writer};
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 use libweb_rust::dom::promise::PromiseRef;
 
@@ -50,8 +54,8 @@ use crate::bindings::conversions::{ByteString, CppInterface, ToJs, UsvString};
 use crate::bindings::dom_node::{DomNode, wrap_node};
 use crate::bindings::interface::{Interface, Ref, wrap};
 use crate::bindings::promise::{
-    self as raw_promise, WebIdlPromise, create_promise, mark_promise_as_handled, promise_from_abi, promise_object,
-    promise_realm, react_to_promise, reject_promise, reject_promise_with_exception, resolve_promise,
+    WebIdlPromise, create_promise, mark_promise_as_handled, promise_from_abi, promise_object, promise_realm,
+    react_to_promise, reject_promise, reject_promise_with_exception, resolve_promise,
 };
 use crate::bindings::realm_data::is_of_another_world;
 use crate::bindings::world_value::{
@@ -60,6 +64,7 @@ use crate::bindings::world_value::{
     value_for_world_of_call,
 };
 use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::html::environments::run_in_realm;
 
 /// The brand of the values of one call: a lifetime that is invariant, so that the compiler never shortens or extends
 /// it to match another, and that names no data.
@@ -98,6 +103,11 @@ impl<'w> Value<'w> {
     pub(crate) fn as_object(self) -> Option<Object<'w>> {
         self.value.is_object().then(|| Object::new(self.value.as_object()))
     }
+
+    fn raw_values(values: &[Self]) -> &[raw::Value] {
+        // SAFETY: Value is a transparent wrapper of a raw value.
+        unsafe { ak::slice_from_raw_parts(values.as_ptr().cast::<raw::Value>(), values.len()) }
+    }
 }
 
 /// An object of the wrapper world of the call whose context has the brand `'w`.
@@ -127,6 +137,12 @@ impl<T> Object<'_, T> {
     /// The object without its brand, for code that does not take branded values yet.
     pub(crate) fn raw(self) -> Gc<T> {
         self.object
+    }
+}
+
+impl<'w> Object<'w> {
+    pub(crate) fn as_value(self) -> Value<'w> {
+        Value::new(raw::Value::from_object(self.object))
     }
 }
 
@@ -180,6 +196,12 @@ impl CallContext<'_> {
     /// NB: Each caller passes a closure of its own, so inlining this does not copy the steps.
     #[inline(always)]
     pub(crate) fn with_brand<R>(&self, steps: impl for<'w> FnOnce(&mut BrandedCallContext<'w>) -> R) -> R {
+        debug_assert!(
+            self.vm()
+                .current_realm()
+                .is_none_or(|current_realm| !current_realm.is_isolated_from(self.realm())),
+            "the current realm is of the world of the context"
+        );
         steps(&mut BrandedCallContext {
             call_context: CallContext::new(self.vm(), self.realm()),
             brand: PhantomData,
@@ -187,14 +209,99 @@ impl CallContext<'_> {
     }
 }
 
+pub(crate) fn run_in_world_of_realm<R>(vm: &Vm, realm: Gc<raw::Realm>, steps: impl FnOnce() -> R) -> R {
+    if vm
+        .current_realm()
+        .is_some_and(|current_realm| current_realm == realm || !current_realm.is_isolated_from(realm))
+    {
+        return steps();
+    }
+    run_in_realm(vm, realm, steps)
+}
+
 /// Runs the steps with a context of the realm whose values carry a brand that no other call has, for the steps that
-/// run outside a call of the bindings, such as those of a task.
+/// run outside a call of the bindings, such as those of a task, or that use values of another world than the call.
 pub(crate) fn with_call_context<R>(
     vm: &Vm,
     realm: Gc<raw::Realm>,
     steps: impl for<'w> FnOnce(&BrandedCallContext<'w>) -> R,
 ) -> R {
-    CallContext::new(vm, realm).with_brand(|cx| steps(cx))
+    let steps = || CallContext::new(vm, realm).with_brand(|cx| steps(cx));
+    // NB: Callbacks perform a microtask checkpoint only on an empty stack, so the steps keep an empty one.
+    if vm.current_realm().is_none() {
+        return steps();
+    }
+    run_in_world_of_realm(vm, realm, steps)
+}
+
+impl<'w> BrandedCallContext<'w> {
+    /// https://tc39.es/ecma262/#sec-call
+    pub(crate) fn call(
+        &self,
+        function: Object<'w, raw::FunctionObject>,
+        this_value: Value<'w>,
+        arguments: &[Value<'w>],
+    ) -> ThrowCompletionOr<Value<'w>> {
+        let function = raw::Value::from_object(function.object.upcast::<raw::Object>());
+        self.run_script(|| raw::call(self.vm(), function, this_value.value, Value::raw_values(arguments)))
+            .map(Value::new)
+    }
+
+    /// https://tc39.es/ecma262/#sec-getmethod
+    pub(crate) fn get_method(
+        &self,
+        value: Value<'w>,
+        property_key: &PropertyKey,
+    ) -> ThrowCompletionOr<Option<Object<'w, raw::FunctionObject>>> {
+        let method = self.run_script(|| value.value.get_method(self.vm(), property_key))?;
+        Ok(method.map(Object::new))
+    }
+
+    /// https://tc39.es/ecma262/#sec-getiterator
+    pub(crate) fn get_iterator(&self, value: Value<'w>, kind: raw::IteratorHint) -> ThrowCompletionOr<StoredIterator> {
+        self.run_script(|| raw::get_iterator(self.vm(), value.value, kind))
+            .map(StoredIterator)
+    }
+
+    /// https://tc39.es/ecma262/#sec-iteratorcomplete
+    pub(crate) fn iterator_complete(&self, iterator_result: Object<'w>) -> ThrowCompletionOr<bool> {
+        self.run_script(|| raw::iterator_complete(self.vm(), iterator_result.object))
+    }
+
+    /// https://tc39.es/ecma262/#sec-iteratorvalue
+    pub(crate) fn iterator_value(&self, iterator_result: Object<'w>) -> ThrowCompletionOr<Value<'w>> {
+        self.run_script(|| raw::iterator_value(self.vm(), iterator_result.object))
+            .map(Value::new)
+    }
+
+    fn run_script<R>(&self, steps: impl FnOnce() -> R) -> R {
+        run_in_world_of_realm(self.vm(), self.realm(), steps)
+    }
+}
+
+/// https://tc39.es/ecma262/#sec-iterator-records
+#[derive(Clone, Copy, Trace)]
+pub(crate) struct StoredIterator(Gc<raw::IteratorRecord>);
+
+impl StoredIterator {
+    pub(crate) fn iterator<'w>(self, cx: &BrandedCallContext<'w>) -> Object<'w> {
+        self.verify_is_of_world_of(cx);
+        Object::new(self.0.iterator())
+    }
+
+    /// https://tc39.es/ecma262/#sec-iteratornext
+    pub(crate) fn next<'w>(self, cx: &BrandedCallContext<'w>) -> ThrowCompletionOr<Object<'w>> {
+        self.verify_is_of_world_of(cx);
+        cx.run_script(|| raw::iterator_next(cx.vm(), &self.0, None))
+            .map(Object::new)
+    }
+
+    fn verify_is_of_world_of(self, cx: &BrandedCallContext<'_>) {
+        assert!(
+            !is_of_another_world(cx.vm(), cx.realm(), self.0.iterator().shape().realm()),
+            "a stored iterator is of the world of the call"
+        );
+    }
 }
 
 impl<'w> BrandedCallContext<'w> {
@@ -290,6 +397,26 @@ impl<'w, T: ReturnValue<'w>> ReturnValue<'w> for Option<T> {
 #[derive(Clone, Copy, Trace)]
 #[repr(transparent)]
 pub(crate) struct StoredValue(raw::Value);
+
+impl libsnapshot_rust::field::AtRest for StoredValue {
+    fn is_at_rest(&self) -> bool {
+        self.0.is_nullish()
+    }
+}
+
+impl SnapshotField for StoredValue {
+    fn wire() -> Wire {
+        raw::Value::wire()
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.0.write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        raw::Value::read(loader).map(Self)
+    }
+}
 
 impl StoredValue {
     pub(crate) const UNDEFINED: Self = Self(raw::Value::UNDEFINED);
@@ -440,66 +567,41 @@ impl StoredPromise {
     }
 
     /// Reacts to the promise with the steps, https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled,
-    /// which are given the captures and the value or the reason as script of the realm of the promise sees it.
-    pub(crate) fn react<C: Trace + Copy + 'static>(
-        self,
-        vm: &Vm,
-        captures: C,
-        on_fulfilled: Option<ReactionSteps<C>>,
-        on_rejected: Option<ReactionSteps<C>>,
-    ) -> Self {
-        fn upon_fulfillment<C: Copy>(
+    /// which are given the value or the reason as script of the realm of the promise sees it.
+    pub(crate) fn react(self, vm: &Vm, steps: impl PromiseSteps) -> Self {
+        fn upon_fulfillment<S: PromiseSteps>(
             cx: &BrandedCallContext<'_>,
-            reaction: Reaction<C>,
+            steps: S,
             value: raw::Value,
         ) -> WebIdlResult<raw::Value> {
-            let steps = reaction
-                .on_fulfilled
-                .expect("a reaction runs its steps upon fulfillment only if it has them");
-            cx.with_brand(|cx| Ok(steps(cx, reaction.captures, value.to_world_value(cx))?.value))
+            cx.with_brand(|cx| Ok(steps.fulfilled(cx, value.to_world_value(cx))?.value))
         }
-        fn upon_rejection<C: Copy>(
+        fn upon_rejection<S: PromiseSteps>(
             cx: &BrandedCallContext<'_>,
-            reaction: Reaction<C>,
+            steps: S,
             reason: raw::Value,
         ) -> WebIdlResult<raw::Value> {
-            let steps = reaction
-                .on_rejected
-                .expect("a reaction runs its steps upon rejection only if it has them");
-            cx.with_brand(|cx| Ok(steps(cx, reaction.captures, reason.to_world_value(cx))?.value))
+            cx.with_brand(|cx| Ok(steps.rejected(cx, reason.to_world_value(cx))?.value))
         }
-        let reaction = Reaction {
-            captures,
-            on_fulfilled,
-            on_rejected,
-        };
         Self(react_to_promise(
             vm,
             self.0,
-            reaction,
-            on_fulfilled.map(|_| upon_fulfillment::<C> as raw_promise::ReactionSteps<Reaction<C>>),
-            on_rejected.map(|_| upon_rejection::<C> as raw_promise::ReactionSteps<Reaction<C>>),
+            steps,
+            Some(upon_fulfillment),
+            Some(upon_rejection),
         ))
     }
 
-    /// Performs the steps upon fulfillment of the promise, https://webidl.spec.whatwg.org/#upon-fulfillment
-    pub(crate) fn upon_fulfillment<C: Trace + Copy + 'static>(
-        self,
-        vm: &Vm,
-        captures: C,
-        steps: ReactionSteps<C>,
-    ) -> Self {
-        self.react(vm, captures, Some(steps), None)
+    /// Performs the steps upon fulfillment of the promise, which are only PromiseSteps::fulfilled(),
+    /// https://webidl.spec.whatwg.org/#upon-fulfillment
+    pub(crate) fn upon_fulfillment(self, vm: &Vm, steps: impl PromiseSteps) -> Self {
+        self.react(vm, steps)
     }
 
-    /// Performs the steps upon rejection of the promise, https://webidl.spec.whatwg.org/#upon-rejection
-    pub(crate) fn upon_rejection<C: Trace + Copy + 'static>(
-        self,
-        vm: &Vm,
-        captures: C,
-        steps: ReactionSteps<C>,
-    ) -> Self {
-        self.react(vm, captures, None, Some(steps))
+    /// Performs the steps upon rejection of the promise, which are only PromiseSteps::rejected(),
+    /// https://webidl.spec.whatwg.org/#upon-rejection
+    pub(crate) fn upon_rejection(self, vm: &Vm, steps: impl PromiseSteps) -> Self {
+        self.react(vm, steps)
     }
 
     /// The promise as a WebIDL::Promise, for C++ to keep. C++ hands it back as one, which code stores again.
@@ -522,7 +624,7 @@ impl StoredPromise {
             Some(current_realm) if !is_of_another_world(vm, promise_realm, current_realm) => current_realm,
             _ => promise_realm,
         };
-        CallContext::new(vm, realm).with_brand(|cx| steps(cx))
+        with_call_context(vm, realm, steps)
     }
 }
 
@@ -553,22 +655,18 @@ impl ToJs for StoredPromise {
     }
 }
 
-/// The steps that a reaction to a stored promise performs, given a context of the realm of the promise, what the
-/// reaction captures, and the value or the reason as script of that realm sees it.
-pub(crate) type ReactionSteps<C> = for<'p> fn(&BrandedCallContext<'p>, C, Value<'p>) -> WebIdlResult<Value<'p>>;
+/// Steps that wait for a stored promise, and in their fields what they capture,
+/// https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled. They are given a context of the realm of
+/// the promise, and the value or the reason as script of that realm sees it.
+pub(crate) trait PromiseSteps: Trace + Copy + 'static {
+    /// The steps to be run if the promise was fulfilled. Without them, the result is the value.
+    fn fulfilled<'p>(self, _: &BrandedCallContext<'p>, value: Value<'p>) -> WebIdlResult<Value<'p>> {
+        Ok(value)
+    }
 
-/// What the reaction functions of StoredPromise::react() capture.
-#[derive(Clone, Copy)]
-struct Reaction<C> {
-    captures: C,
-    on_fulfilled: Option<ReactionSteps<C>>,
-    on_rejected: Option<ReactionSteps<C>>,
-}
-
-// SAFETY: The steps are plain functions, which hold no cells.
-unsafe impl<C: Trace> Trace for Reaction<C> {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.captures.trace(visitor);
+    /// The steps to be run if the promise was rejected. Without them, the result is a promise rejected with the reason.
+    fn rejected<'p>(self, cx: &BrandedCallContext<'p>, reason: Value<'p>) -> WebIdlResult<Value<'p>> {
+        Ok(StoredPromise::create_rejected(cx.vm(), cx.realm(), reason).to_world_value(cx))
     }
 }
 
@@ -829,7 +927,7 @@ impl<T: ToWorldValue> ToWorldValue for IteratorResult<T> {
 /// The value converted for the world of the realm, for the bindings' own promise steps, which keep values of the
 /// promises they wait for in a promise of the realm, and for the values that exceptions throw into the realm.
 pub(in crate::bindings) fn value_for_world_of_realm(vm: &Vm, realm: Gc<raw::Realm>, value: raw::Value) -> raw::Value {
-    CallContext::new(vm, realm).with_brand(|cx| value.to_world_value(cx).value)
+    with_call_context(vm, realm, |cx| value.to_world_value(cx).value)
 }
 
 /// The wrapper in the realm of the same platform object as the object, if it is one, which no script runs to find.

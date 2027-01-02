@@ -8,7 +8,6 @@
 //! GamepadHapticActuator, https://w3c.github.io/gamepad/#gamepadhapticactuator-interface
 
 use core::cell::OnceCell;
-use core::ffi::c_void;
 
 use ak::Utf16String;
 use libjs_rust::api::{Gc, GcRefCell, Realm, Trace, Vm};
@@ -19,25 +18,18 @@ use crate::bindings::conversions::FrozenArray;
 use crate::bindings::conversions::WorldArrays;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
-use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task};
+use crate::bindings::promise::{TaskSource, WaitingSteps, deferred_invoke, queue_a_global_task};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::gamepad::gamepad::Gamepad;
 use crate::html::visibility_state::VisibilityState;
+use crate::ipc_types::web_content_client::messages::GamepadPlayEffect;
+use crate::ipc_types::{
+    Web_Gamepad_GamepadDualRumbleEffect as GamepadDualRumbleEffect, Web_Gamepad_GamepadEffect as GamepadEffect,
+    Web_Gamepad_GamepadTriggerRumbleEffect as GamepadTriggerRumbleEffect,
+};
 use crate::platform::timer::CppTimer;
-
-unsafe extern "C" {
-    fn web_gamepad_play_effect(
-        window: *mut c_void,
-        handle: u32,
-        effect_type: u8,
-        first_magnitude: u16,
-        second_magnitude: u16,
-        duration: u32,
-    );
-    fn web_gamepad_stop_effects(window: *mut c_void, handle: u32);
-}
 
 /// The enumeration GamepadHapticsResult of Gamepad/GamepadHapticActuator.idl.
 #[derive(Clone, Copy, PartialEq, Eq, Trace)]
@@ -473,22 +465,10 @@ impl GamepadHapticActuator {
         let timer = CppTimer::create_single_shot(
             vm,
             params.start_delay,
-            (this, r#type, params),
-            |vm, (this, r#type, params)| {
-                let (first_magnitude, second_magnitude) = gamepad_effect_magnitudes(r#type, &params);
-                this.play_gamepad_effect(
-                    r#type,
-                    magnitude_to_u16(first_magnitude),
-                    magnitude_to_u16(second_magnitude),
-                    u32::try_from(params.duration).expect("a valid duration fits in 32 bits"),
-                );
-
-                let timer = CppTimer::create_single_shot(vm, params.duration, (this, r#type), |vm, (this, r#type)| {
-                    // Explicitly stop the rumble before completing, ensuring the stop signal is sent synchronously.
-                    this.play_gamepad_effect(r#type, 0, 0, 0);
-                    Self::effect_completed(this, vm);
-                });
-                *this.playing_effect_timer.borrow_mut(vm) = Some(timer);
+            StartHapticEffect {
+                actuator: this,
+                r#type,
+                params,
             },
         );
         *this.playing_effect_timer.borrow_mut(vm) = Some(timer);
@@ -501,17 +481,22 @@ impl GamepadHapticActuator {
         second_magnitude: u16,
         duration: u32,
     ) {
-        // SAFETY: The Window is live.
-        unsafe {
-            web_gamepad_play_effect(
-                self.window.as_ptr(),
-                self.gamepad.handle(),
-                r#type as u8,
-                first_magnitude,
-                second_magnitude,
+        let effect = match r#type {
+            GamepadHapticEffectType::DualRumble => GamepadEffect::DualRumble(GamepadDualRumbleEffect {
+                strong_magnitude: first_magnitude,
+                weak_magnitude: second_magnitude,
                 duration,
-            );
-        }
+            }),
+            GamepadHapticEffectType::TriggerRumble => GamepadEffect::TriggerRumble(GamepadTriggerRumbleEffect {
+                left_trigger_magnitude: first_magnitude,
+                right_trigger_magnitude: second_magnitude,
+                duration,
+            }),
+        };
+        let handle = self.gamepad.handle();
+        self.window
+            .page_client()
+            .post_to_browser(GamepadPlayEffect { handle, effect });
     }
 
     // https://w3c.github.io/gamepad/#dfn-stop-haptic-effects
@@ -519,13 +504,56 @@ impl GamepadHapticActuator {
         // To stop haptic effects on an actuator, the user agent MUST send a command to the device to abort any effects
         // currently being played. If a haptic effect was interrupted, the actuator SHOULD return to a motionless state
         // as quickly as possible.
-        // SAFETY: The Window is live.
-        unsafe { web_gamepad_stop_effects(self.window.as_ptr(), self.gamepad.handle()) };
+        self.window.page_client().stop_gamepad_effects(self.gamepad.handle());
     }
 
     fn clear_playing_effect_timers(&self, vm: &Vm) {
         if let Some(timer) = self.playing_effect_timer.borrow_mut(vm).take() {
             timer.stop();
         }
+    }
+}
+
+/// Issue a haptic effect after its start delay, https://w3c.github.io/gamepad/#dfn-issue-a-haptic-effect
+#[derive(Clone, Trace)]
+struct StartHapticEffect {
+    actuator: Ref<GamepadHapticActuator>,
+    r#type: GamepadHapticEffectType,
+    params: GamepadEffectParameters,
+}
+
+impl WaitingSteps for StartHapticEffect {
+    fn run(self, vm: &Vm) {
+        let Self {
+            actuator: this,
+            r#type,
+            params,
+        } = self;
+        let (first_magnitude, second_magnitude) = gamepad_effect_magnitudes(r#type, &params);
+        this.play_gamepad_effect(
+            r#type,
+            magnitude_to_u16(first_magnitude),
+            magnitude_to_u16(second_magnitude),
+            u32::try_from(params.duration).expect("a valid duration fits in 32 bits"),
+        );
+
+        let timer = CppTimer::create_single_shot(vm, params.duration, EndHapticEffect { actuator: this, r#type });
+        *this.playing_effect_timer.borrow_mut(vm) = Some(timer);
+    }
+}
+
+/// Complete the haptic effect after its duration, https://w3c.github.io/gamepad/#dfn-issue-a-haptic-effect
+#[derive(Clone, Trace)]
+struct EndHapticEffect {
+    actuator: Ref<GamepadHapticActuator>,
+    r#type: GamepadHapticEffectType,
+}
+
+impl WaitingSteps for EndHapticEffect {
+    fn run(self, vm: &Vm) {
+        let Self { actuator: this, r#type } = self;
+        // Explicitly stop the rumble before completing, ensuring the stop signal is sent synchronously.
+        this.play_gamepad_effect(r#type, 0, 0, 0);
+        GamepadHapticActuator::effect_completed(this, vm);
     }
 }

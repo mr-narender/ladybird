@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use ak::Utf16FlyString;
-
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -18,14 +16,15 @@ use crate::runtime::environment::InitializeBindingHint;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::native_function::{NativeFunction, raw_native};
+use crate::runtime::native_function::{NativeClosure, NativeFunction, raw_native};
 use crate::runtime::object::define_prototype;
-use crate::runtime::promise::{Promise, promise_resolve};
+use crate::runtime::promise::intrinsic_promise_resolve;
 use crate::runtime::promise_capability::{PromiseCapability, new_promise_capability, try_or_reject};
-use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::{typed_this_object, typed_this_value};
 use crate::runtime::realm::Realm;
 use crate::runtime::static_properties::{alias, getter, intrinsic, method, static_property_table, string};
+use libgc_api::Trace;
+use libsnapshot_rust::Snapshot;
 
 define_prototype!(AsyncDisposableStackPrototype);
 
@@ -86,21 +85,14 @@ impl AsyncDisposableStackPrototype {
         }
 
         // 5. Let closure be a new Abstract Closure with no parameters that captures value and onDisposeAsync and performs the following steps when called:
-        let closure = |vm: &Vm, &(value, on_dispose_async): &(Value, Gc<FunctionObject>)| {
-            // a. Return ? Call(onDisposeAsync, undefined, « value »).
-            call_function_object(vm, on_dispose_async, Value::UNDEFINED, &[value])
-        };
-
         // 6. Let func be CreateBuiltinFunction(closure, 0, "", « »).
-        let func = NativeFunction::create(
+        let func = NativeFunction::create_anonymous_closure(
             vm,
-            (value, on_dispose_async.as_function()),
-            closure,
+            DisposeAdoptedAsync {
+                value,
+                on_dispose_async: on_dispose_async.as_function(),
+            },
             0,
-            &PropertyKey::from(Utf16FlyString::default()),
-            None,
-            None,
-            None,
         );
 
         // 7. Perform ! AddDisposableResource(asyncDisposableStack.[[DisposableResourceStack]], undefined, async-dispose, func).
@@ -296,7 +288,7 @@ fn continue_dispose_resources(
     let realm = current_realm(vm);
 
     // 2. Let promise be ? PromiseResolve(%Promise%, value).
-    let promise = match promise_resolve(vm, realm.intrinsics().promise_constructor(vm).upcast(), value) {
+    let promise = match intrinsic_promise_resolve(vm, realm, value) {
         Ok(promise) => promise,
         Err(throw) => {
             // NB: The Await throws, so the next step continues with its throw completion.
@@ -308,16 +300,11 @@ fn continue_dispose_resources(
     // 3. Let fulfilledClosure be a new Abstract Closure with parameters (v) that captures asyncContext and performs the
     //    following steps when called:
     // 4. Let onFulfilled be CreateBuiltinFunction(fulfilledClosure, 1, "", « »).
-    let on_fulfilled = NativeFunction::create_anonymous(
+    let on_fulfilled = NativeFunction::create_anonymous_closure(
         vm,
-        (stack, promise_capability),
-        |vm, &(stack, promise_capability): &(Gc<DisposableResourceStack>, Gc<PromiseCapability>)| {
-            // d. Resume the suspended evaluation of asyncContext using NormalCompletion(v) as the result of the
-            //    operation that suspended it.
-            continue_dispose_resources(vm, stack, promise_capability, Completion::normal(vm.argument(0)));
-
-            // f. Return undefined.
-            Ok(Value::UNDEFINED)
+        DisposeAwaited {
+            stack,
+            promise_capability,
         },
         1,
     );
@@ -325,33 +312,93 @@ fn continue_dispose_resources(
     // 5. Let rejectedClosure be a new Abstract Closure with parameters (reason) that captures asyncContext and performs
     //    the following steps when called:
     // 6. Let onRejected be CreateBuiltinFunction(rejectedClosure, 1, "", « »).
-    let on_rejected = NativeFunction::create_anonymous(
+    let on_rejected = NativeFunction::create_anonymous_closure(
         vm,
-        (stack, promise_capability),
-        |vm, &(stack, promise_capability): &(Gc<DisposableResourceStack>, Gc<PromiseCapability>)| {
-            // d. Resume the suspended evaluation of asyncContext using ThrowCompletion(reason) as the result of the
-            //    operation that suspended it.
-            continue_dispose_resources(
-                vm,
-                stack,
-                promise_capability,
-                Completion::new(CompletionType::Throw, vm.argument(0)),
-            );
-
-            // f. Return undefined.
-            Ok(Value::UNDEFINED)
+        DisposeRejected {
+            stack,
+            promise_capability,
         },
         1,
     );
 
     // 7. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
-    promise
-        .downcast::<Promise>()
-        .expect("PromiseResolve of %Promise% returns a Promise")
-        .perform_then(
+    promise.perform_then(
+        vm,
+        Value::from_object(on_fulfilled),
+        Value::from_object(on_rejected),
+        None,
+    );
+}
+
+/// AsyncDisposableStack: await fulfilled
+#[derive(Trace, Snapshot)]
+pub(crate) struct DisposeAwaited {
+    #[snapshot("disposeCapability")]
+    stack: Gc<DisposableResourceStack>,
+    #[snapshot("promiseCapability")]
+    promise_capability: Gc<PromiseCapability>,
+}
+
+impl NativeClosure for DisposeAwaited {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self {
+            stack,
+            promise_capability,
+        } = *self;
+        // d. Resume the suspended evaluation of asyncContext using NormalCompletion(v) as the result of the
+        //    operation that suspended it.
+        continue_dispose_resources(vm, stack, promise_capability, Completion::normal(vm.argument(0)));
+
+        // f. Return undefined.
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// AsyncDisposableStack: await rejected
+#[derive(Trace, Snapshot)]
+pub(crate) struct DisposeRejected {
+    #[snapshot("disposeCapability")]
+    stack: Gc<DisposableResourceStack>,
+    #[snapshot("promiseCapability")]
+    promise_capability: Gc<PromiseCapability>,
+}
+
+impl NativeClosure for DisposeRejected {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self {
+            stack,
+            promise_capability,
+        } = *self;
+        // d. Resume the suspended evaluation of asyncContext using ThrowCompletion(reason) as the result of the
+        //    operation that suspended it.
+        continue_dispose_resources(
             vm,
-            Value::from_object(on_fulfilled),
-            Value::from_object(on_rejected),
-            None,
+            stack,
+            promise_capability,
+            Completion::new(CompletionType::Throw, vm.argument(0)),
         );
+
+        // f. Return undefined.
+        Ok(Value::UNDEFINED)
+    }
+}
+
+/// AsyncDisposableStack.prototype.adopt: closure
+#[derive(Trace, Snapshot)]
+pub(crate) struct DisposeAdoptedAsync {
+    #[snapshot("value")]
+    value: Value,
+    #[snapshot("onDisposeAsync")]
+    on_dispose_async: Gc<FunctionObject>,
+}
+
+impl NativeClosure for DisposeAdoptedAsync {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        let Self {
+            value,
+            on_dispose_async,
+        } = *self;
+        // a. Return ? Call(onDisposeAsync, undefined, « value »).
+        call_function_object(vm, on_dispose_async, Value::UNDEFINED, &[value])
+    }
 }

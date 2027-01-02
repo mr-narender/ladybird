@@ -17,6 +17,9 @@ use crate::css::property_metadata::{
 };
 use crate::css::style_value::TransformationPayload;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
+use crate::layout::node_data::NodeKind;
+use crate::layout::node_facts::kind_is_svg_box;
+use crate::painting::node_painting::svg_winding_rule;
 
 const INVALIDATION_REPAINT: u8 = 1;
 const INVALIDATION_RELAYOUT: u8 = 2;
@@ -338,17 +341,17 @@ fn value_creates_stacking_context(property: u16, values: ComputedValuesView<'_>)
     let mask = values.mask();
     match property {
         property_id::OPACITY => effects.opacity < 1.0,
-        property_id::TRANSFORM => !style_value_is_none(transform.transformations.data()),
-        property_id::TRANSLATE => !style_value_is_none(transform.translate.data()),
-        property_id::ROTATE => !style_value_is_none(transform.rotate.data()),
-        property_id::SCALE => !style_value_is_none(transform.scale.data()),
+        property_id::TRANSFORM => !style_value_is_none(transform.transformations.optional_data()),
+        property_id::TRANSLATE => !style_value_is_none(transform.translate.optional_data()),
+        property_id::ROTATE => !style_value_is_none(transform.rotate.optional_data()),
+        property_id::SCALE => !style_value_is_none(transform.scale.optional_data()),
         property_id::FILTER => !effects.filter.operations.as_slice().is_empty(),
         property_id::BACKDROP_FILTER => !effects.backdrop_filter.operations.as_slice().is_empty(),
-        property_id::CLIP_PATH => !style_value_is_none(mask.clip_path.data()),
-        property_id::MASK_IMAGE => !style_value_is_none(mask.mask_image.data()),
-        property_id::MASK_BORDER_SOURCE => !style_value_is_none(mask.mask_border_source.data()),
+        property_id::CLIP_PATH => !style_value_is_none(mask.clip_path.optional_data()),
+        property_id::MASK_IMAGE => !style_value_is_none(mask.mask_image.optional_data()),
+        property_id::MASK_BORDER_SOURCE => !style_value_is_none(mask.mask_border_source.optional_data()),
         property_id::VIEW_TRANSITION_NAME => {
-            !style_value_is_none(values.misc_interaction().view_transition_name.data())
+            !style_value_is_none(values.misc_interaction().view_transition_name.optional_data())
         }
         property_id::ISOLATION => effects.isolation == crate::css::css_enums::isolation::ISOLATE,
         property_id::MIX_BLEND_MODE => effects.mix_blend_mode != crate::css::css_enums::mix_blend_mode::NORMAL,
@@ -375,7 +378,7 @@ fn will_change_mentions(values: ComputedValuesView<'_>, predicate: impl Fn(u16) 
     if implicit_will_change_values.iter().copied().any(&predicate) {
         return true;
     }
-    let Some(StyleValueData::ValueList { values, .. }) = values.misc_interaction().will_change.data() else {
+    let Some(StyleValueData::ValueList { values, .. }) = values.misc_interaction().will_change.optional_data() else {
         return false;
     };
     values.as_slice().iter().any(|entry| {
@@ -484,10 +487,10 @@ fn has_transform_style_grouping_property(values: ComputedValuesView<'_>) -> bool
         || effects.opacity < 1.0
         || !effects.filter.operations.as_slice().is_empty()
         || effects.clip_is_rect
-        || !style_value_is_none(mask.clip_path.data())
+        || !style_value_is_none(mask.clip_path.optional_data())
         || effects.isolation == crate::css::css_enums::isolation::ISOLATE
-        || !style_value_is_none(mask.mask_image.data())
-        || !style_value_is_none(mask.mask_border_source.data())
+        || !style_value_is_none(mask.mask_image.optional_data())
+        || !style_value_is_none(mask.mask_border_source.optional_data())
         || effects.mix_blend_mode != crate::css::css_enums::mix_blend_mode::NORMAL
         || !effects.backdrop_filter.operations.as_slice().is_empty()
 }
@@ -495,7 +498,7 @@ fn has_transform_style_grouping_property(values: ComputedValuesView<'_>) -> bool
 fn transform_value_is_invertible(property: u16, values: ComputedValuesView<'_>) -> Option<bool> {
     let transform = values.transform();
     if property == property_id::SCALE {
-        let value = transform.scale.data()?;
+        let value = transform.scale.optional_data()?;
         if matches!(value, StyleValueData::Keyword { keyword } if *keyword == crate::css::css_enums::keyword::NONE) {
             return Some(true);
         }
@@ -525,17 +528,14 @@ fn transform_value_is_invertible(property: u16, values: ComputedValuesView<'_>) 
     if property != property_id::TRANSFORM {
         return None;
     }
-    let individual_transform_count = [
-        transform.translate.data(),
-        transform.rotate.data(),
-        transform.scale.data(),
-    ]
-    .into_iter()
-    .filter(|value| matches!(value, Some(StyleValueData::Transformation { .. })))
-    .count();
+    let individual_transform_count = [&transform.translate, &transform.rotate, &transform.scale]
+        .into_iter()
+        .filter(|value| matches!(value.optional_data(), Some(StyleValueData::Transformation { .. })))
+        .count();
     let entries = &transform.resolved_transforms.as_slice()[individual_transform_count..];
     if entries.iter().any(|entry| {
-        entry.is_translate && (!entry.x_percentage.pointer.is_null() || !entry.y_percentage.pointer.is_null())
+        entry.is_translate
+            && (entry.x_percentage.optional_data().is_some() || entry.y_percentage.optional_data().is_some())
     }) {
         return None;
     }
@@ -570,7 +570,7 @@ fn accumulated_visual_context_property_always_requires_repaint(property: u16) ->
 
 fn clip_path_value_is_a_visual_context_frame(values: ComputedValuesView<'_>) -> bool {
     // NB: A basic shape, a geometry box, or both clip with a path, which a visual context frame holds.
-    match values.mask().clip_path.data() {
+    match values.mask().clip_path.optional_data() {
         Some(StyleValueData::BasicShape { .. } | StyleValueData::ValueList { .. }) => true,
         Some(StyleValueData::Keyword { keyword }) => *keyword != crate::css::css_enums::keyword::NONE,
         _ => false,
@@ -618,6 +618,43 @@ fn viewport_propagated_overflow_invalidation() -> StyleInvalidation {
     result
 }
 
+pub(crate) fn hit_target_switched(old: ComputedValuesView<'_>, new: ComputedValuesView<'_>, kind: NodeKind) -> bool {
+    fn changed<T>(a: &T, b: &T, differs: impl FnOnce(&T, &T) -> bool) -> bool {
+        !std::ptr::eq(a, b) && differs(a, b)
+    }
+
+    old.visibility() != new.visibility()
+        || old.pointer_events() != new.pointer_events()
+        || old.position() != new.position()
+        || old.overflow_x() != new.overflow_x()
+        || old.overflow_y() != new.overflow_y()
+        || old.empty_cells() != new.empty_cells()
+        || changed(old.box_values(), new.box_values(), |a, b| {
+            a.display != b.display
+                || a.resize != b.resize
+                || a.paint_containment != b.paint_containment
+                || a.has_z_index.then_some(a.z_index) != b.has_z_index.then_some(b.z_index)
+        })
+        || changed(old.misc_layout(), new.misc_layout(), |a, b| {
+            a.content_visibility != b.content_visibility
+        })
+        || changed(old.misc_interaction(), new.misc_interaction(), |a, b| {
+            a.scrollbar_width != b.scrollbar_width || a.user_select != b.user_select
+        })
+        || changed(old.transform(), new.transform(), |a, b| {
+            a.backface_visibility != b.backface_visibility || a.transform_style != b.transform_style
+        })
+        || changed(old.inherited_ui(), new.inherited_ui(), |a, b| {
+            a.cursor.as_slice() != b.cursor.as_slice()
+        })
+        || (kind_is_svg_box(kind)
+            && changed(old.inherited_svg(), new.inherited_svg(), |a, b| {
+                (a.fill.kind == SVG_PAINT_NONE) != (b.fill.kind == SVG_PAINT_NONE)
+                    || (a.stroke.kind == SVG_PAINT_NONE) != (b.stroke.kind == SVG_PAINT_NONE)
+                    || svg_winding_rule(kind, a.fill_rule) != svg_winding_rule(kind, b.fill_rule)
+            }))
+}
+
 fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: ComputedValuesView<'_>) -> StyleInvalidation {
     let old_display = old.display();
     let new_display = new.display();
@@ -647,8 +684,8 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
     {
         return StyleInvalidation::rebuild_layout_tree_from(REBUILD_ROOT_SELF);
     }
-    // An element whose content is a single image generates another box than one that does not, which its parent's fixup
-    // and wrappers have to take in.
+    // An element that a single image as its content replaces generates another box than one that is not replaced, which
+    // its parent's fixup and wrappers have to take in.
     if property == property_id::CONTENT && old.content_is_single_image() != new.content_is_single_image() {
         return StyleInvalidation::full();
     }
@@ -714,7 +751,7 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
 
     let mut result = StyleInvalidation {
         affects_hit_testing: property_metadata::property_affects_hit_testing(property),
-        cursor_changed: property == property_id::CURSOR,
+        cursor_changed: matches!(property, property_id::CURSOR | property_id::USER_SELECT),
         ..StyleInvalidation::default()
     };
     if matches!(property, property_id::CONTAINER_NAME | property_id::CONTAINER_TYPE) {
@@ -1793,8 +1830,8 @@ fn pseudo_element_record_damage_of_views(
     if counter_styles_changed {
         damage.merge(StyleInvalidation::rebuild_layout_tree_from(REBUILD_ROOT_SELF));
     }
-    let old_clip_path = crate::painting::style_queries::handle_value(&old_values.mask().clip_path);
-    let new_clip_path = crate::painting::style_queries::handle_value(&new_values.mask().clip_path);
+    let old_clip_path = old_values.mask().clip_path.optional_data();
+    let new_clip_path = new_values.mask().clip_path.optional_data();
     if old_clip_path != new_clip_path
         && [old_clip_path, new_clip_path]
             .iter()
@@ -1912,7 +1949,7 @@ mod tests {
 /// Whether `style` gives a float a shape-outside, whose float area line boxes wrap around.
 fn has_float_shape(style: ComputedValuesView<'_>) -> bool {
     style.float_() != crate::css::css_enums::float::NONE
-        && crate::painting::style_queries::handle_value(&style.misc_layout().shape_outside).is_some_and(|value| {
+        && style.misc_layout().shape_outside.optional_data().is_some_and(|value| {
             !matches!(value, crate::css::style_value::StyleValueData::Keyword { keyword } if *keyword == crate::css::css_enums::keyword::NONE)
         })
 }

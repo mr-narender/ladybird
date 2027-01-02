@@ -12,6 +12,7 @@ use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
 pub use libjs_abi::PropertyKind;
 use libjs_abi::{Builtin, PutKind};
+use libsnapshot_rust::{Field, Loader, Refusal, Snapshot, SnapshotField, Wire, Writer};
 use smallvec::SmallVec;
 
 use crate::bytecode::executable::PropertyLookupCache;
@@ -47,14 +48,16 @@ use crate::runtime::error::{ErrorKind, error_data_of_error};
 use crate::runtime::error_data::ErrorData;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::indexed_properties::{IndexedDictionary, ValueAndAttributes};
-use crate::runtime::iterator::BuiltinIteratorNext;
-use crate::runtime::native_function::{NativeFunction, NativeFunctionMethods, RawNativeFunction};
+use crate::runtime::intrinsics::function_of_builtin_file;
+use crate::runtime::native_function::{NativeFunctionMethods, RawNativeFunction};
+use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object_prototype::ObjectPrototype;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::private_environment::PrivateName;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_descriptor::{DescriptorFieldCache, PropertyDescriptor, to_property_descriptor};
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
+use crate::runtime::proxy_object::ProxyObject;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
 use crate::runtime::shape::{CopyFacts, CopyMove, CopyPlan, Shape};
@@ -64,9 +67,15 @@ use crate::runtime::symbol::Symbol;
 use crate::runtime::typed_array::{TYPED_ARRAY_BASE_METHODS, TypedArrayBase};
 use crate::runtime::value::{PreferredType, same_value};
 use crate::runtime::value_storage;
+use crate::snapshot::PropertyValue;
 use crate::utf16::{Utf16View, to_utf16_fly_string};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The PropertyKind that an iterator keeps, which a page that is saved has as well.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct IterationKind(pub PropertyKind);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snapshot)]
 pub enum PrivateElementKind {
     Field,
     Method,
@@ -81,6 +90,30 @@ pub struct PrivateElement {
     #[gc(untraced)]
     pub kind: PrivateElementKind,
     pub value: Value,
+}
+
+impl SnapshotField for PrivateElement {
+    fn wire() -> Wire {
+        Wire::Record(vec![
+            Field::new("[[Key]]", PrivateName::wire()),
+            Field::new("[[Kind]]", PrivateElementKind::wire()),
+            Field::new("[[Value]]", PropertyValue::wire()),
+        ])
+    }
+
+    fn write(&self, writer: &mut Writer<'_>) {
+        self.key.write(writer);
+        self.kind.write(writer);
+        PropertyValue(self.value).write(writer);
+    }
+
+    fn read(loader: &mut Loader<'_>) -> Result<Self, Refusal> {
+        Ok(Self {
+            key: PrivateName::read(loader)?,
+            kind: PrivateElementKind::read(loader)?,
+            value: PropertyValue::read(loader)?.0,
+        })
+    }
 }
 
 /// How the own enumerable properties of an object are put on another object.
@@ -381,9 +414,6 @@ pub struct ObjectMethods {
     pub is_cacheable_across_realms: bool,
     /// None when the class always supports enumerating its own properties directly.
     pub eligible_for_own_property_enumeration_fast_path: Option<fn(&Object) -> bool>,
-    /// The step of a built-in iterator whose next method is the original one, which IteratorStep takes without calling
-    /// it; given the iterator and the next method of its iterator record.
-    pub as_builtin_iterator_if_next_is_not_redefined: fn(&Object, Value) -> Option<BuiltinIteratorNext>,
     /// The [[ErrorData]] internal slot, which Error objects have.
     pub error_data: fn(&Object) -> Option<&ErrorData>,
     /// Whether the objects of this class have internal slots other than [[Prototype]], [[Extensible]] and
@@ -399,6 +429,21 @@ pub struct ObjectMethods {
     /// objects with get_own_index that can tell without reading each property. The empty value if they cannot, or if
     /// they do not have all of the indices, as the prototypes may have the others.
     pub index_of_object: Option<IndexOfObject>,
+}
+
+impl ObjectMethods {
+    /// Whether an object may have other properties than those of its shape and its elements, or let others see or change
+    /// them in another way than an ordinary object.
+    pub fn have_exotic_property_access(&self) -> bool {
+        self.internal_get_prototype_of.is_some()
+            || self.internal_get_own_property.is_some()
+            || self.internal_define_own_property.is_some()
+            || self.internal_has_property.is_some()
+            || self.internal_get.is_some()
+            || self.internal_set.is_some()
+            || self.internal_delete.is_some()
+            || self.internal_own_property_keys.is_some()
+    }
 }
 
 /// [[GetPrototypeOf]].
@@ -432,7 +477,6 @@ pub static ORDINARY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     is_cacheable_for_inherited_property: None,
     is_cacheable_across_realms: true,
     eligible_for_own_property_enumeration_fast_path: None,
-    as_builtin_iterator_if_next_is_not_redefined: |_, _| None,
     error_data: error_data_of_error,
     has_internal_slots: None,
     preserve_identity: None,
@@ -920,7 +964,7 @@ impl NewElements {
 }
 
 #[inline(always)]
-fn set_up_named_storage<T: GcCell + Extends<Object>>(cell: Gc<T>) -> Gc<T> {
+pub(crate) fn set_up_named_storage<T: GcCell + Extends<Object>>(cell: Gc<T>) -> Gc<T> {
     let object = cell.upcast::<Object>();
     debug_assert!(object.named_properties.get().is_null());
     object.named_properties.set(object.inline_named_storage_pointer());
@@ -1778,7 +1822,7 @@ impl Object {
             if key.is_number()
                 && let Some(view) = self.typed_array_for_enumeration()
             {
-                return Some((key.as_number() as usize) < view.enumeration_length());
+                return Some((key.as_number() as usize) < view.length_or_zero());
             }
             return None;
         }
@@ -3160,10 +3204,6 @@ impl Object {
         (self.methods().initialize)(self, vm, realm);
     }
 
-    pub fn as_builtin_iterator_if_next_is_not_redefined(&self, next_method: Value) -> Option<BuiltinIteratorNext> {
-        (self.methods().as_builtin_iterator_if_next_is_not_redefined)(self, next_method)
-    }
-
     pub fn error_data(&self) -> Option<&ErrorData> {
         (self.methods().error_data)(self)
     }
@@ -3924,7 +3964,18 @@ impl Object {
                 return Ok(SetResult::Refused);
             }
 
-            let receiver_object = receiver.as_object();
+            let mut receiver_object = receiver.as_object();
+            // OPTIMIZATION: A proxy that forwards both [[GetOwnProperty]] and [[DefineOwnProperty]] to O
+            //               can reuse the descriptor we just read. The property is a writable data property,
+            //               so there is no setter that needs the original receiver.
+            if !own_descriptor_was_undefined
+                && receiver_object != self.as_gc()
+                && let Some(proxy) = receiver_object.downcast::<ProxyObject>()
+                && self.can_define_own_property_in_storage(property_key)
+                && proxy.forwards_property_definition_to(vm, self.as_gc())
+            {
+                receiver_object = self.as_gc();
+            }
 
             // c. Let existingDescriptor be ? Receiver.[[GetOwnProperty]](P).
             // OPTIMIZATION: If we were called with an ownDescriptor, and receiver == this, don't do [[GetOwnProperty]] again.
@@ -4203,6 +4254,16 @@ impl Object {
                 None,
                 builtin,
             )),
+            StaticPropertyValue::JavaScriptMethod { source, length } => {
+                let shared_data = function_of_builtin_file(vm, source, property_key.as_string());
+                Value::from_object(NativeJavaScriptBackedFunction::create(
+                    vm,
+                    realm,
+                    shared_data,
+                    property_key,
+                    length,
+                ))
+            }
             StaticPropertyValue::Accessor(functions) if property_key.is_string() => {
                 let record = vm.native_accessor_records().index_of(property_key, functions);
                 Value::from_accessor(NativeAccessor::shared(vm, record, self.has_global_object_flag()).upcast())
@@ -4300,11 +4361,9 @@ impl Object {
         value_and_attributes: ValueAndAttributes,
     ) -> Option<u32> {
         debug_assert!(!self.storage_has(property_key));
-        let ValueAndAttributes { value, attributes, .. } = value_and_attributes;
-        let attributes = attributes_for(value, attributes);
-
         if property_key.is_number() {
-            self.indexed_put(property_key.as_number(), value, attributes);
+            let ValueAndAttributes { value, attributes, .. } = value_and_attributes;
+            self.indexed_put(property_key.as_number(), value, attributes_for(value, attributes));
             return None;
         }
 
@@ -4315,7 +4374,19 @@ impl Object {
             self.reify_lazy_function_properties(vm);
             self.shape.set(self.shape().create_dictionary_transition(vm));
         }
+        Some(self.add_property_to_shape_of_any_size(vm, property_key, value_and_attributes))
+    }
 
+    /// storage_add() for a name or a symbol, without a limit to the size of shapes that are no dictionaries.
+    #[inline(always)]
+    pub(crate) fn add_property_to_shape_of_any_size(
+        &self,
+        vm: &Vm,
+        property_key: &PropertyKey,
+        value_and_attributes: ValueAndAttributes,
+    ) -> u32 {
+        let ValueAndAttributes { value, attributes, .. } = value_and_attributes;
+        let attributes = attributes_for(value, attributes);
         let shape = self.shape();
         if shape.is_dictionary() {
             self.dictionary_shape_to_change_in_place(vm)
@@ -4328,7 +4399,7 @@ impl Object {
         self.ensure_named_storage_capacity(count);
         let new_offset = count - 1;
         self.initialize_direct(new_offset, value);
-        Some(new_offset)
+        new_offset
     }
 
     pub fn storage_delete(&self, vm: &Vm, property_key: &PropertyKey) {
@@ -4492,35 +4563,6 @@ impl Object {
         builtin: Option<Builtin>,
     ) {
         let function = RawNativeFunction::create(vm, native_function, length, property_key, Some(realm), None, builtin);
-        self.define_direct_property(vm, property_key, Value::from_object(function), attribute);
-    }
-
-    /// define_native_function() with a native function whose behaviour captures state, see NativeFunction::create().
-    #[allow(clippy::too_many_arguments)]
-    pub fn define_capturing_native_function<C, F>(
-        &self,
-        vm: &Vm,
-        realm: Gc<Realm>,
-        property_key: &PropertyKey,
-        captures: C,
-        native_function: F,
-        length: i32,
-        attribute: PropertyAttributes,
-        builtin: Option<Builtin>,
-    ) where
-        C: Trace + 'static,
-        F: Fn(&Vm, &C) -> ThrowCompletionOr<Value> + 'static,
-    {
-        let function = NativeFunction::create(
-            vm,
-            captures,
-            native_function,
-            length,
-            property_key,
-            Some(realm),
-            None,
-            builtin,
-        );
         self.define_direct_property(vm, property_key, Value::from_object(function), attribute);
     }
 
@@ -6065,6 +6107,8 @@ impl Object {
         true
     }
 
+    /// NB: This has to leave every slot past the new size empty, except in shared storage. Code the JIT compiles can
+    ///     read any slot below the capacity of private storage, and takes an empty one for a missing element.
     fn truncate_indexed_elements(&self, new_size: u32) {
         if self.indexed_storage_kind() == IndexedStorageKind::Shared {
             // A later write will copy only the prefix still in use.
@@ -6341,7 +6385,7 @@ impl Object {
             } else {
                 self.typed_array_for_enumeration()?
             };
-            return Some((view.enumeration_length(), Some(view)));
+            return Some((view.length_or_zero(), Some(view)));
         }
         if READ_VALUES && !self.can_read_named_values_directly() {
             return None;

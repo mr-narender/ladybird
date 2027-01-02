@@ -13,12 +13,14 @@ use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
 use libjs_rust::api::{FunctionObject, Gc, Realm, Trace, Value, Vm};
+use libsnapshot_rust::{SnapshotInParts, Writer};
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::event_handlers;
 use libweb_rust::dom::event_target::{
     EVENT_TARGET_IS_RUST_EVENT_TARGET, EventTargetCell, EventTargetOwnerSteps, RustEventTargetCore,
 };
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::prefix::EventTargetPrefix;
 
 use crate::bindings::callback::{CallbackInterface, event_handler_value};
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class};
@@ -37,6 +39,16 @@ unsafe extern "C" {
 /// The EventTarget that an object owns.
 #[derive(Clone, Trace)]
 pub(crate) struct CppEventTarget(CppCell);
+
+/// For an object that the page has anyway, so that the file has no listeners of it.
+impl SnapshotInParts for CppEventTarget {
+    fn refuse_what_files_lack(&self, writer: &mut Writer<'_>) {
+        if self.has_event_listeners() {
+            writer.refuse("an event listener");
+        }
+        self.refuse_what_files_with_listeners_lack(writer);
+    }
+}
 
 /// The steps that run whenever an event listener is added to or removed from the EventTarget of an owner.
 pub(crate) trait EventListenerListChanged: Interface {
@@ -87,6 +99,18 @@ impl WeakCppEventTarget {
 }
 
 impl CppEventTarget {
+    /// Refuses the page for what the file lacks about a target whose listeners it has, see SavedListeners.
+    pub(crate) fn refuse_what_files_with_listeners_lack(&self, writer: &mut Writer<'_>) {
+        // SAFETY: The EventTarget is live.
+        unsafe { EventTargetPrefix::of(self.0.non_null()) }.refuse_what_files_lack(writer);
+    }
+
+    /// The object of an interface implemented in Rust that owns the target, if one does.
+    pub(crate) fn owner(&self) -> Option<NonNull<c_void>> {
+        self.has_flag(EVENT_TARGET_IS_RUST_EVENT_TARGET)
+            .then(|| self.rust_event_target_core().owner())
+    }
+
     pub(crate) fn new() -> Self {
         // SAFETY: LibWeb returns a new, live EventTarget.
         Self(unsafe { CppCell::from_raw(web_bindings_create_event_target()) })
@@ -122,7 +146,7 @@ impl CppEventTarget {
         unsafe { RustEventTargetCore::of(self.0.non_null()) }
     }
 
-    pub(crate) fn set_owner<T: Interface>(&self, owner: Ref<T>) {
+    pub(super) fn set_owner<T: Interface>(&self, owner: Ref<T>) {
         let steps: &'static EventTargetOwnerSteps = &OwnerStepsOf::<T>::STEPS;
         let owner = NonNull::new(cell_into_abi(owner)).expect("the owner has a cell");
         // SAFETY: The steps take the live cell of an object of T.
@@ -222,6 +246,16 @@ impl CppEventTarget {
         } else if let Some(objects) = global_scope_objects_if_any(vm, realm) {
             objects.objects_with_pending_activity.borrow_mut(vm).remove(&address);
         }
+    }
+
+    /// Whether the target has pending activity in the global object of the realm.
+    pub(crate) fn has_pending_activity(&self, realm: Gc<Realm>) -> bool {
+        global_scope_objects_if_any(Vm::of_this_thread(), realm).is_some_and(|objects| {
+            objects
+                .objects_with_pending_activity
+                .borrow()
+                .contains_key(&self.as_ptr().addr())
+        })
     }
 
     /// Returns the legacyOutputDidListenersThrowFlag.

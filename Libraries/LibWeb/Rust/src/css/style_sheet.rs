@@ -16,10 +16,12 @@ use crate::css::style::scope_sheets::ScopeSheet;
 use crate::css::style::shared_sheets::SharedCompiledSheet;
 use crate::css::style::sheet_imports::{CssomObject, ImportState, StyleSheetImport};
 use crate::css::style::sheet_owners::SheetEngineState;
+use crate::dom::page_snapshot::saved_style_element::SavedStyleSheet;
 use crate::dom::trace::InterfaceObjectRef;
 use crate::fast_hash::FastMap;
 use crate::heap_size::map_bytes;
 use ak::Utf16String;
+use libsnapshot_rust::{SnapshotFlags, SnapshotInParts};
 use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
 use libwebcommon_rust::referrer_policy::ReferrerPolicy;
@@ -32,28 +34,39 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_SHEET_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, SnapshotFlags)]
+#[repr(u8)]
 pub enum NativeStyleSheetFlag {
+    #[snapshot(in_part = SavedStyleSheet::is_disabled)]
     Disabled = 1,
+    #[snapshot(refused = "an alternative style sheet")]
     Alternate = 2,
+    #[snapshot(made_again = "as the document gets its style sheets")]
     OriginClean = 4,
+    #[snapshot(refused = "a constructed style sheet")]
     Constructed = 8,
+    #[snapshot(refused = "a constructed style sheet")]
     DisallowModification = 16,
     /// Whether the sheet was injected into its document from outside of it, as by a WebExtension.
+    #[snapshot(refused = "a style sheet of an extension")]
     Injected = 32,
 }
 
 /// Where a style sheet came from.
-#[derive(Default)]
+#[derive(Default, SnapshotInParts)]
 pub struct StyleSheetSource {
     /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-location
+    #[snapshot(refused = "a style sheet that was loaded")]
     pub location: Option<Url>,
     /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-stylesheet-base-url
+    #[snapshot(refused = "a style sheet that was loaded")]
     pub base_url: Option<Url>,
     /// The URL the import that loaded this sheet requested, before any redirect.
+    #[snapshot(refused = "a style sheet that was loaded")]
     pub requested_url: Option<Url>,
     /// AD-HOC: The referrer policy of the response that this style sheet was fetched from, or none if it was not
     ///         fetched.
+    #[snapshot(refused = "a style sheet that was loaded")]
     pub fetched_referrer_policy: Option<ReferrerPolicy>,
 }
 
@@ -114,28 +127,45 @@ impl std::ops::Deref for RuleSheet<'_> {
 
 // Document-local state. The rule and media owners retain their immutable parsed data separately,
 // so CSSOM edits detach that data without changing another sheet or the worker's parsed result.
+#[derive(SnapshotInParts)]
 pub struct NativeStyleSheet {
+    #[snapshot(in_parts)]
     pub(crate) engine: SheetEngineState,
+    #[snapshot(made_again = "tells the sheets of one process from each other")]
     identity: u64,
+    #[snapshot(made_again = "from the text of its element, see saved_style_element.rs")]
     rules: Rc<NativeRuleList>,
+    #[snapshot(made_again = "from the media attribute of its element, which only an object of CSSOM can depart from")]
     media: MediaList,
+    #[snapshot(in_parts)]
     source: StyleSheetSource,
+    #[snapshot(refused = "an @import rule")]
     imports: RefCell<FastMap<u64, Rc<NativeStyleSheet>>>,
+    #[snapshot(made_again = "as style runs again")]
     shared_compiled: Cell<Option<Rc<SharedCompiledSheet>>>,
     /// The position of each owner in the list of them, by its compressed pointer, once the sheet has many owners.
+    #[snapshot(made_again = "as the document gets its style sheets")]
     pub(crate) owner_positions: Cell<Option<Box<FastMap<u32, u32>>>>,
     /// How many ScopeSheets hold the sheet. Once the last of them let go of it, it forgets its documents.
+    #[snapshot(made_again = "as the document gets its style sheets")]
     holders: Cell<u32>,
+    #[snapshot(refused = "an @import rule")]
     pub(crate) imports_by_rule: RefCell<FastMap<u64, StyleSheetImport>>,
     /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-css-rule
+    #[snapshot(made_again = "a sheet with imports refuses the page")]
     pub(crate) owner_import: Cell<Weak<ImportState>>,
+    #[snapshot(refused = "a CSSStyleSheet object")]
     pub(crate) cssom_sheet: CssomObject,
     /// The sheet whose loaded import rule imports this one.
+    #[snapshot(made_again = "a sheet with imports refuses the page")]
     parent: Cell<Weak<NativeStyleSheet>>,
+    #[snapshot(flags = NativeStyleSheetFlag)]
     flags: Cell<u8>,
+    #[snapshot(made_again = "as style runs again")]
     media_state: Cell<NativeStyleSheetMediaState>,
     /// What the media queries of the sheet held when they were last evaluated in each document, by the liveness token
     /// of the document's sheet inputs.
+    #[snapshot(made_again = "as style runs again")]
     document_media_states: Cell<Vec<(Weak<()>, NativeMediaEvaluationState)>>,
 }
 
@@ -301,6 +331,12 @@ impl NativeStyleSheet {
 
     pub(crate) fn imported_sheet(&self, identity: u64) -> Option<Rc<Self>> {
         self.imports.borrow().get(&identity).cloned()
+    }
+
+    /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-disabled-flag
+    fn enabled_imported_sheet(&self, identity: u64) -> Option<Rc<Self>> {
+        self.imported_sheet(identity)
+            .filter(|imported| !imported.flag(NativeStyleSheetFlag::Disabled))
     }
 
     /// The sheet that `rule`, an @import rule of this sheet, loaded.
@@ -538,10 +574,12 @@ impl NativeStyleSheet {
                     }
                     NativeRuleType::Supports => rule.condition_holds(self.environment),
                     NativeRuleType::Import => {
-                        if let Some(imported) = sheet.imported_sheet(rule.identity())
-                            && self.sheet(&imported, conditions_hold && rule.supports_hold(), ancestor_changed)
-                        {
-                            note_changed(rule, &mut self.result);
+                        if let Some(imported) = sheet.imported_sheet(rule.identity()) {
+                            let is_enabled = !imported.flag(NativeStyleSheetFlag::Disabled);
+                            let conditions_hold = conditions_hold && rule.supports_hold() && is_enabled;
+                            if self.sheet(&imported, conditions_hold, ancestor_changed) {
+                                note_changed(rule, &mut self.result);
+                            }
                         }
                         return;
                     }
@@ -614,7 +652,8 @@ impl NativeStyleSheet {
         let nested_conditions_hold = conditions_hold && rule.condition_holds(environment);
         if rule.rule_type() == NativeRuleType::Import {
             if let Some(imported) = self.imported_sheet(rule.identity()) {
-                imported.visit_conditions(environment, nested_conditions_hold, visit_rule);
+                let is_enabled = !imported.flag(NativeStyleSheetFlag::Disabled);
+                imported.visit_conditions(environment, nested_conditions_hold && is_enabled, visit_rule);
             }
         } else {
             let _ = rule.visit_children(&mut |child| {
@@ -662,7 +701,7 @@ impl NativeStyleSheet {
                 append_name(prefix, name);
             }
             if rule.rule_type() == NativeRuleType::Import {
-                if let Some(imported) = sheet.imported_sheet(rule.identity()) {
+                if let Some(imported) = sheet.enabled_imported_sheet(rule.identity()) {
                     imported.visit_layer_names(prefix, visit_name);
                 }
             } else if rule.rule_type() != NativeRuleType::Function {
@@ -691,22 +730,11 @@ impl NativeStyleSheet {
         }
     }
 
+    /// Visits the effective rules of the sheet, and those of each enabled sheet that it imports.
     pub(crate) fn visit_effective_rule_data(
         &self,
         order: FfiRuleTraversalOrder,
         prefix: &[u16],
-        visit: &mut impl FnMut(RuleRef<'_>, &[u16], &[Arc<ContainerConditionsData>]),
-    ) {
-        // FIXME: The rules of a disabled imported sheet should not apply.
-        self.visit_effective_rule_data_with_imports(order, prefix, &|_| true, visit);
-    }
-
-    /// Visits the effective rules of the sheet, and those of each imported sheet that `enters_import` accepts.
-    pub(crate) fn visit_effective_rule_data_with_imports(
-        &self,
-        order: FfiRuleTraversalOrder,
-        prefix: &[u16],
-        enters_import: &impl Fn(&NativeStyleSheet) -> bool,
         visit: &mut impl FnMut(RuleRef<'_>, &[u16], &[Arc<ContainerConditionsData>]),
     ) {
         if !self.media.matches() {
@@ -718,7 +746,6 @@ impl NativeStyleSheet {
             order: FfiRuleTraversalOrder,
             prefix: &[u16],
             containers: &mut Vec<Arc<ContainerConditionsData>>,
-            enters_import: &impl Fn(&NativeStyleSheet) -> bool,
             visit: &mut impl FnMut(RuleRef<'_>, &[u16], &[Arc<ContainerConditionsData>]),
         ) {
             use crate::css::rule::NativeRuleType;
@@ -735,10 +762,8 @@ impl NativeStyleSheet {
             });
             let nested_prefix = name.as_deref().unwrap_or(prefix);
             if rule.rule_type() == NativeRuleType::Import {
-                if let Some(imported) = sheet.imported_sheet(rule.identity())
-                    && enters_import(&imported)
-                {
-                    imported.visit_effective_rule_data_with_imports(order, nested_prefix, enters_import, visit);
+                if let Some(imported) = sheet.enabled_imported_sheet(rule.identity()) {
+                    imported.visit_effective_rule_data(order, nested_prefix, visit);
                 }
             } else if !matches!(rule.rule_type(), NativeRuleType::Function | NativeRuleType::Keyframes)
                 && rule.cached_condition_holds()
@@ -747,7 +772,7 @@ impl NativeStyleSheet {
                     containers.push(container.clone());
                 }
                 let _ = rule.visit_children(&mut |child| {
-                    walk(sheet, child, order, nested_prefix, containers, enters_import, visit);
+                    walk(sheet, child, order, nested_prefix, containers, visit);
                     std::ops::ControlFlow::Continue(())
                 });
                 if rule.container().is_some() {
@@ -760,7 +785,7 @@ impl NativeStyleSheet {
         }
         let mut containers = Vec::new();
         let _ = self.rules.visit_rules(&mut |rule| {
-            walk(self, rule, order, prefix, &mut containers, enters_import, visit);
+            walk(self, rule, order, prefix, &mut containers, visit);
             std::ops::ControlFlow::Continue(())
         });
     }
@@ -1124,7 +1149,7 @@ pub(crate) fn publish_layer_order(
         //     move without any rule moving.
         crate::layout::layout_changes::queue(
             host,
-            crate::layout::layout_changes::LayoutChange::RelayoutBoxesWithPositionOptions,
+            crate::layout::layout_changes::LayoutChange::RelayoutBoxesLaidOutByScrolledAnchors,
         );
     }
     has_layers

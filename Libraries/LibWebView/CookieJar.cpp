@@ -215,7 +215,7 @@ CookieJar::~CookieJar()
 }
 
 // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.8.3
-String CookieJar::get_cookie(URL::URL const& url, HTTP::Cookie::Source source, Optional<HTTP::Cookie::PartitionContext> const& context, HTTP::Cookie::SameSiteContext same_site_context)
+String CookieJar::get_cookie(URL::URL const& url, HTTP::Cookie::Source source, Optional<HTTP::Cookie::PartitionContext> const& context, HTTP::Cookie::SameSiteContext same_site_context, Optional<UnixDateTime>* earliest_expiry)
 {
     m_transient_storage.purge_expired_cookies();
 
@@ -224,7 +224,12 @@ String CookieJar::get_cookie(URL::URL const& url, HTTP::Cookie::Source source, O
     // 6. Serialize the cookie-list into a cookie-string by processing each cookie in the cookie-list in order:
     StringBuilder builder;
 
+    if (earliest_expiry)
+        earliest_expiry->clear();
     for (auto const& cookie : cookie_list) {
+        if (earliest_expiry && cookie.persistent)
+            *earliest_expiry = min(earliest_expiry->value_or(UnixDateTime::latest()), cookie.expiry_time);
+
         if (!builder.is_empty())
             builder.append("; "sv);
 
@@ -603,33 +608,6 @@ bool CookieJar::delete_cookie(CookieStorageKey const& key)
     return true;
 }
 
-void CookieJar::dump_cookies()
-{
-    StringBuilder builder;
-
-    m_transient_storage.for_each_cookie([&](auto const& cookie) {
-        static constexpr auto key_color = "\033[34;1m"sv;
-        static constexpr auto attribute_color = "\033[33m"sv;
-        static constexpr auto no_color = "\033[0m"sv;
-
-        builder.appendff("{}{}{} - ", key_color, cookie.name, no_color);
-        builder.appendff("{}{}{} - ", key_color, cookie.domain, no_color);
-        builder.appendff("{}{}{}\n", key_color, cookie.path, no_color);
-
-        builder.appendff("\t{}Value{} = {}\n", attribute_color, no_color, cookie.value);
-        builder.appendff("\t{}CreationTime{} = {}\n", attribute_color, no_color, cookie.creation_time_to_string());
-        builder.appendff("\t{}LastAccessTime{} = {}\n", attribute_color, no_color, cookie.last_access_time_to_string());
-        builder.appendff("\t{}ExpiryTime{} = {}\n", attribute_color, no_color, cookie.expiry_time_to_string());
-        builder.appendff("\t{}Secure{} = {:s}\n", attribute_color, no_color, cookie.secure);
-        builder.appendff("\t{}HttpOnly{} = {:s}\n", attribute_color, no_color, cookie.http_only);
-        builder.appendff("\t{}HostOnly{} = {:s}\n", attribute_color, no_color, cookie.host_only);
-        builder.appendff("\t{}Persistent{} = {:s}\n", attribute_color, no_color, cookie.persistent);
-        builder.appendff("\t{}SameSite{} = {:s}\n", attribute_color, no_color, HTTP::Cookie::same_site_to_string(cookie.same_site));
-    });
-
-    dbgln("{} cookies stored\n{}", m_transient_storage.size(), builder.string_view());
-}
-
 Vector<HTTP::Cookie::Cookie> CookieJar::get_all_cookies()
 {
     // NB: Purging first tells of the cookies that expired since the last purge, as a jar in memory has no purge timer.
@@ -670,9 +648,9 @@ Optional<HTTP::Cookie::Cookie> CookieJar::get_named_cookie(URL::URL const& url, 
     return {};
 }
 
-void CookieJar::expire_cookies_with_time_offset(AK::Duration offset)
+void CookieJar::expire_cookies_with_time_offset(StringView host, AK::Duration offset)
 {
-    m_transient_storage.purge_expired_cookies(offset);
+    m_transient_storage.purge_expired_cookies(TimeOffsetForHost { host, offset });
 }
 
 void CookieJar::delete_all_cookies(URL::URL const& url)
@@ -784,15 +762,13 @@ void CookieJar::TransientStorage::set_cookie(CookieStorageKey key, HTTP::Cookie:
     }
 
     auto cookie_changed = true;
-    auto cookie_value_changed = true;
     Optional<HTTP::Cookie::Cookie> replaced_cookie;
     if (cookie.expiry_time >= now) {
         if (auto old_cookie = m_cookies.get(key); old_cookie.has_value()) {
             replaced_cookie = *old_cookie;
-            cookie_value_changed = old_cookie->value != cookie.value;
 
             // AD-HOC: Overwriting a cookie with an identical one is not a cookie change, as in other engines.
-            cookie_changed = cookie_value_changed
+            cookie_changed = old_cookie->value != cookie.value
                 || old_cookie->same_site != cookie.same_site
                 || old_cookie->expiry_time != cookie.expiry_time
                 || old_cookie->secure != cookie.secure
@@ -814,7 +790,7 @@ void CookieJar::TransientStorage::set_cookie(CookieStorageKey key, HTTP::Cookie:
                 m_on_cookie_change(*replaced_cookie, { .removed = true, .cause = replaced_cookie->expiry_time < now ? CookieChange::Cause::Expired : CookieChange::Cause::Overwrite });
             m_on_cookie_change(cookie_for_notification, { .removed = false, .cause = CookieChange::Cause::Explicit });
         }
-        send_cookie_changed_notifications({ { CookieEntry { {}, move(cookie_for_notification) } } }, cookie_value_changed);
+        send_cookie_changed_notifications({ { CookieEntry { {}, move(cookie_for_notification) } } });
     }
 }
 
@@ -829,17 +805,24 @@ Optional<HTTP::Cookie::Cookie const&> CookieJar::TransientStorage::get_cookie(Co
     return m_cookies.get(key);
 }
 
-UnixDateTime CookieJar::TransientStorage::purge_expired_cookies(Optional<AK::Duration> offset)
+UnixDateTime CookieJar::TransientStorage::purge_expired_cookies(Optional<TimeOffsetForHost> time_offset)
 {
     auto now = UnixDateTime::now();
-    if (offset.has_value()) {
-        now += *offset;
+    auto is_affected = [&](auto const& cookie) {
+        if (!time_offset.has_value() || time_offset->host == cookie.domain)
+            return true;
+        return !cookie.host_only && HTTP::Cookie::domain_matches(time_offset->host, cookie.domain);
+    };
+    if (time_offset.has_value()) {
+        now += time_offset->offset;
 
-        for (auto& cookie : m_dirty_cookies)
-            cookie.value.expiry_time -= *offset;
+        for (auto& cookie : m_dirty_cookies) {
+            if (is_affected(cookie.value))
+                cookie.value.expiry_time -= time_offset->offset;
+        }
     }
 
-    auto is_expired = [&](auto const&, auto const& cookie) { return cookie.expiry_time < now; };
+    auto is_expired = [&](auto const&, auto const& cookie) { return cookie.expiry_time < now && is_affected(cookie); };
 
     if (auto removed_entries = m_cookies.take_all_matching(is_expired); !removed_entries.is_empty()) {
         // NB: A cookie that expires at the earliest time was removed on purpose, which was told then.
@@ -929,19 +912,24 @@ Requests::CacheSizes CookieJar::TransientStorage::estimate_storage_size_accessed
     return sizes;
 }
 
-void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan<CookieEntry> cookies, bool inform_web_view_about_changed_domains)
+void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan<CookieEntry> cookies)
 {
+    HashTable<String> changed_domains;
+    for (auto const& cookie : cookies)
+        changed_domains.set(cookie.value.domain);
+
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
         // Resetting private browsing can leave views from two different private sessions alive.
         auto const& jar = view.session().cookie_jar;
         if (!jar || &jar->m_transient_storage != this)
             return IterationDecision::Continue;
 
+        view.invalidate_document_cookie_versions(changed_domains);
+
         auto retrieval_host_canonical = HTTP::Cookie::canonicalize_domain(view.url());
         if (!retrieval_host_canonical.has_value())
             return IterationDecision::Continue;
 
-        HashTable<String> changed_domains;
         Vector<HTTP::Cookie::Cookie> page_cookies;
         Vector<HTTP::Cookie::Cookie> host_cookies;
 
@@ -952,9 +940,6 @@ void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan
         }
 
         for (auto const& cookie : cookies) {
-            if (inform_web_view_about_changed_domains)
-                changed_domains.set(cookie.value.domain);
-
             // NB: Changes go to the view's top-level document, a first-party context for its URL, which never sees the
             //     cookies set in third-party contexts. A document whose origin is opaque or not that of the URL gets
             //     none, as the URL's cookies are not its own.
@@ -969,7 +954,7 @@ void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan
             }
         }
 
-        view.notify_cookies_changed(changed_domains, page_cookies, host_cookies);
+        view.notify_cookies_changed(page_cookies, host_cookies);
         return IterationDecision::Continue;
     });
 }

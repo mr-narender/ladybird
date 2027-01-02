@@ -10,7 +10,6 @@
 #include <AK/String.h>
 #include <AK/Time.h>
 #include <LibHTTP/Cookie/Cookie.h>
-#include <LibIPC/Forward.h>
 #include <LibURL/Forward.h>
 
 namespace HTTP::Cookie {
@@ -28,7 +27,6 @@ struct ParsedCookie {
 };
 
 Optional<ParsedCookie> parse_cookie(URL::URL const&, StringView cookie_string);
-void on_max_age_attribute(ParsedCookie&, StringView attribute_value);
 ErrorOr<ParsedCookie> parse_cookie(Cookie const&);
 bool cookie_contains_invalid_control_character(StringView);
 Optional<UnixDateTime> parse_cookie_date(StringView);
@@ -37,12 +35,4 @@ constexpr inline auto MAXIMUM_COOKIE_AGE = AK::Duration::from_seconds(400LL * 24
 
 }
 
-namespace IPC {
-
-template<>
-ErrorOr<void> encode(Encoder&, HTTP::Cookie::ParsedCookie const&);
-
-template<>
-ErrorOr<HTTP::Cookie::ParsedCookie> decode(Decoder&);
-
-}
+#include <LibHTTP/Cookie/ParsedCookieCodecs.h>

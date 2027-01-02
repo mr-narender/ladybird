@@ -97,8 +97,14 @@ public:
     QWidget& navigation_buttons() { return *m_navigation_buttons; }
     static int navigation_buttons_width_in_sidebar();
     static int sidebar_footer_height();
+    // The footer starts at the window's edge, which is on the right for a sidebar on the right.
+    void set_sidebar_on_right(bool);
     // What lies over the start of the sidebar footer, which its buttons keep clear of.
-    void set_sidebar_footer_leading_room(int);
+    void set_sidebar_footer_room_in_corner(int);
+    // The side of a button in the sidebar that its popover lines up with, so that the popover opens over the page.
+    PopoverAlignment popover_alignment_toward_page() const;
+    // How far from the left edge of a button in the sidebar its menu opens, so that it lines up as a popover does.
+    int menu_offset_toward_page(QMenu const&, int button_width) const;
     // The row of its own that the tab performance monitor shows in, which ends the page column in every layout.
     QWidget& performance_monitor_row() { return *m_performance_monitor_row; }
     // The field floats in a panel of the window's own, which is not a child of the toolbar.
@@ -142,6 +148,7 @@ private:
     void show_tab(Tab&);
     void show_location_edit(LocationEdit*);
     QToolButton* create_navigation_history_toolbar_button(QWidget& parent, QAction&, int direction);
+    void align_navigation_history_menus();
     void recreate_icons();
     void update_chrome_style();
     void update_downloads_popover();
@@ -157,6 +164,8 @@ private:
     void size_navigation_buttons(QSize, int spacing);
     void lay_out_as_row();
     void lay_out_in_sidebar();
+    void lay_out_sidebar_footer();
+    bool is_in_sidebar_on_right() const;
     void create_field_panel();
     QWidget& field_slot();
     QMargins field_margins_at_rest() const;
@@ -185,7 +194,8 @@ private:
     int m_sidebar_inset { 0 };
     int m_leading_room { 0 };
     int m_trailing_room { 0 };
-    int m_sidebar_footer_leading_room { 0 };
+    int m_sidebar_footer_room_in_corner { 0 };
+    bool m_sidebar_on_right { false };
     // NB: The fields of the tabs shown so far share this layout, which leaves room around them for the focus ring.
     QHBoxLayout* m_location_edit_layout { nullptr };
     QPointer<LocationEdit> m_location_edit;

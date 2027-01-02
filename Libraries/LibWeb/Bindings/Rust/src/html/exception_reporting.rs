@@ -26,9 +26,8 @@ use crate::bindings::global_object::{
 };
 use crate::bindings::interface::{Ref, wrap};
 use crate::bindings::lent_string::LentUtf16String;
-use crate::bindings::world::{StoredValue, with_call_context};
+use crate::bindings::world::{StoredValue, run_in_world_of_realm, with_call_context};
 use crate::dom::event::EventInit;
-use crate::html::environments::run_in_realm_if_isolated;
 use crate::html::error_event::{ErrorEvent, ErrorEventInit};
 use crate::html::fetching::settings_object_of_script;
 use crate::html::scripts::javascript_state_of;
@@ -48,6 +47,12 @@ unsafe extern "C" {
 pub(crate) fn script_filename(script: NonNull<c_void>) -> Utf16String {
     // SAFETY: The script is live, and LibWeb hands over the filename.
     unsafe { Utf16String::from_raw_owned(web_html_script_filename(script.as_ptr())) }
+}
+
+/// The muted errors of the HTML::Script, which is live.
+pub(crate) fn script_has_muted_errors(script: NonNull<c_void>) -> bool {
+    // SAFETY: The script is live.
+    unsafe { web_html_script_has_muted_errors(script.as_ptr()) }
 }
 
 /// The attributes of an ErrorEvent that extracting error information gives,
@@ -379,7 +384,7 @@ pub(crate) fn report_an_exception(
     let has_precomputed_error_info = precomputed_error_info.is_some();
     let mut error_info = match precomputed_error_info {
         Some(error_info) => error_info,
-        None => run_in_realm_if_isolated(vm, realm, || extract_error_information(vm, exception)),
+        None => run_in_world_of_realm(vm, realm, || extract_error_information(vm, exception)),
     };
 
     // 3. Let script be a script found in an implementation-defined way, or null. This should usually be the
@@ -387,7 +392,7 @@ pub(crate) fn report_an_exception(
     // NB: The running script's execution context is gone by the time its error gets reported, so callers that know
     //     the script pass it in.
     if script.is_none() {
-        script = match vm.get_active_script_or_module() {
+        script = match vm.active_script_or_module_visible_to(Some(realm)) {
             ScriptOrModule::Script(record) => record.host_defined(),
             ScriptOrModule::Module(record) => record.host_defined(),
             ScriptOrModule::Empty => None,
@@ -411,8 +416,7 @@ pub(crate) fn report_an_exception(
             }
         }
         if muted_errors.is_none() {
-            // SAFETY: The script is live.
-            muted_errors = Some(unsafe { web_html_script_has_muted_errors(script.as_ptr()) });
+            muted_errors = Some(script_has_muted_errors(script));
         }
     }
 

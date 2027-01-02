@@ -17,7 +17,6 @@
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
 #include <LibCore/Forward.h>
-#include <LibCore/StatsLog.h>
 #include <LibGC/RootVector.h>
 #include <LibGC/WeakHashSet.h>
 #include <LibWeb/Compositor/CompositorHost.h>
@@ -37,8 +36,8 @@
 #include <LibWeb/HTML/SourceSnapshotParams.h>
 #include <LibWeb/HTML/StructuredSerializeTypes.h>
 #include <LibWeb/HTML/TargetSnapshotParams.h>
-#include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/Page/EventHandler.h>
+#include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWeb/XHR/FormDataEntry.h>
 #include <LibWebCommon/Bindings/CSS.h>
 #include <LibWebCommon/Bindings/Navigation.h>
@@ -88,17 +87,6 @@ struct ScrollingWork {
     CSSPixelPoint middle_button_scroll_origin;
 };
 
-// Laid out as in Bindings/Rust/src/html/navigable_scrolling/mod.rs.
-enum class CompositorScrollRequest : u8 {
-    None,
-    // The compositor reports where it keeps the box, without moving it.
-    OffsetReport,
-    ProgrammaticJump,
-    UserInputJump,
-    // A programmatic jump that the compositor is asked for even if the box was already where it is stored to.
-    ProgrammaticJumpEvenIfUnmoved,
-};
-
 class WEB_API LocalNavigable : public Navigable {
     GC_CELL(LocalNavigable, Navigable);
     GC_DECLARE_ALLOCATOR(LocalNavigable);
@@ -129,13 +117,13 @@ public:
     bool container_suppresses_viewport_scrolling() const;
     void set_root_container_state(ReplicatedContainerState);
 
-    bool is_closing() const { return m_local_core.is_closing; }
-    void set_closing(bool value);
+    virtual bool is_closing() const override { return m_local_core.is_closing; }
+    virtual void set_closing(bool value) override;
     void report_hosted_state();
     void report_opener_browsing_context();
     void report_state_to_remote_container();
     void set_natural_size_of_active_document_for_remote_container(CSS::SizeWithAspectRatio const&);
-    bool is_script_closable();
+    virtual bool is_script_closable() override;
 
     void stop_loading();
     void cancel_queued_javascript_url_navigations();
@@ -151,7 +139,7 @@ public:
     Vector<NonnullRefPtr<SessionHistoryEntry>> session_history_entries_for_navigation_api_from_ui_process(Vector<SessionHistoryEntryDescriptor>, NonnullRefPtr<SessionHistoryEntry> target_entry);
 
     void activate_history_entry(NonnullRefPtr<SessionHistoryEntry>, GC::Ref<DOM::Document>);
-    void update_nonchanging_navigable_history_step_state(HistoryObjectLengthAndIndex, GC::Ref<GC::Function<void()>> on_complete);
+    void update_nonchanging_navigable_history_step_state(HistoryObjectLengthAndIndex, Optional<SessionHistoryEntryIdentity> oldest_entry, GC::Ref<GC::Function<void()>> on_complete);
     void queue_navigation_api_state_clear_task();
     void run_ui_descendant_unload_task(ChildNavigableDestruction, StopHostingAfterUnload, GC::Ref<GC::Function<void()>> on_complete);
     void notify_navigation_observers_navigation_complete();
@@ -179,17 +167,9 @@ public:
     HostedNavigableState hosted_state() const;
 
     void save_persisted_state_to_active_session_history_entry();
-    void restore_persisted_state_from_session_history_entry(SessionHistoryEntry const&, bool suppress_scrolling);
-    void schedule_persisted_state_restoration_retry(SessionHistoryEntry const&);
-    void restore_pending_persisted_state_for_completed_document(GC::Ref<DOM::Document>);
-    void restore_scroll_position_data(SessionHistoryEntry const&);
+    void restore_pending_persisted_state_for_completed_document(DOM::Document&);
 
     virtual Utf16String const& target_name() const override;
-
-    [[nodiscard]] bool is_focused() const;
-    [[nodiscard]] virtual GC::Ptr<DOM::Node> currently_focused_area() override;
-    // What currently_focused_area() would be with system focus.
-    [[nodiscard]] GC::Ptr<DOM::Node> focused_area_regardless_of_system_focus();
 
     enum class Traversal {
         Tag
@@ -220,27 +200,28 @@ public:
     bool can_reuse_window_for_population(NavigationPopulation const&) const;
     ErrorOr<GC::Ptr<PendingDocument>> prepare_navigation_population(NavigationPopulation);
 
-    GC::Ptr<PendingDocument> evaluate_javascript_url(URL::URL const&, URL::Origin const& new_document_origin, TargetSnapshotParams const& target_snapshot_params, Utf16String navigation_id);
+    GC::Ref<PendingDocument> load_the_result_of_a_javascript_url(Utf16String const& result, URL::Origin const& new_document_origin, TargetSnapshotParams const& target_snapshot_params, Utf16String navigation_id);
 
     virtual void set_has_been_destroyed() override;
     void remove_from_all_local_navigables();
 
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#allowed-to-perform-a-navigation-or-history-update
-    enum class NavigationOrHistoryUpdatePermission : u8 {
-        Allowed,
-        Blocked,
-    };
-    NavigationOrHistoryUpdatePermission allowed_to_perform_a_navigation_or_history_update();
-    void exhaust_navigation_or_history_update_rate_limit_for_testing();
-    void reset_navigation_or_history_update_rate_limit_for_testing();
+    void reset_navigation_rate_limit_for_testing() { m_local_core.navigation_rate_limit = {}; }
 
     CSSPixelPoint to_page_position(CSSPixelPoint);
     CSSPixelRect to_page_rect(CSSPixelRect);
 
-    CSSPixelPoint viewport_scroll_offset() const { return m_viewport_scroll_offset; }
-    CSSPixelRect viewport_rect() const { return { m_viewport_scroll_offset, m_viewport_size }; }
-    CSSPixelSize viewport_size() const { return m_viewport_size; }
-    void set_viewport_size(CSSPixelSize, InvalidateDisplayList = InvalidateDisplayList::No);
+    CSSPixelRect viewport_rect() const { return m_local_core.viewport_rect; }
+    CSSPixelSize viewport_size() const { return m_local_core.viewport_rect.size(); }
+    void set_viewport_size(CSSPixelSize, CSS::StyleEngineFFI::DisplayListInvalidation = CSS::StyleEngineFFI::DisplayListInvalidation::No);
+
+    // Gives the navigable the viewport that the box of its container shows it in: one of `size`, in the CSS pixels of
+    // the container's document, at the effective zoom of the box.
+    void set_viewport_in_container(CSSPixelSize size, double zoom);
+
+    // The device pixels per CSS pixel of the documents of the navigable, which the zoom of its containers multiplies.
+    double device_pixels_per_css_pixel() const;
+    double device_pixels_per_css_pixel_for_style() const;
+    double container_zoom() const { return m_local_core.container_zoom; }
     Gfx::IntSize viewport_size_in_device_pixels() const;
     Gfx::IntRect present_viewport_rect() const;
 
@@ -254,10 +235,6 @@ public:
     // viewport's coordinates, as its embedder last reported. None of it until then.
     Optional<CSSPixelRect> viewport_intersection() const;
     void set_viewport_intersection(CSSPixelRect);
-    void clamp_viewport_scroll_offset();
-    // The viewport's part of storing a scroll offset of it, which answers whether the offset moved the viewport.
-    bool store_viewport_scroll_offset(DOM::Document&, CSSPixelPoint);
-    bool store_scroll_offset(Web::AsyncScrollNodeStableID, CSSPixelPoint, CompositorScrollRequest);
     // The scrolls of the boxes of this navigable, a cell of Bindings/Rust/src/html/navigable_scrolling.
     GC::ForeignCell& scrolling();
     bool has_scrolling_work(ScrollingWork::Flag flag) const { return m_scrolling_work && (m_scrolling_work->flags & flag); }
@@ -273,18 +250,6 @@ public:
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
     [[nodiscard]] bool has_a_rendering_opportunity() const;
-
-    Utf16String selected_text() const;
-    void copy_selection();
-    void cut_selection();
-    void select_all();
-    void paste(Utf16View);
-    void paste_from_clipboard(Vector<Clipboard::SystemClipboardItem>);
-    void undo();
-    void redo();
-    void set_marked_text_from_input_method(Utf16String const& text);
-    void commit_text_from_input_method(Utf16String const& text, i32 replacement_start = 0, i32 replacement_length = 0);
-    void unmark_text_from_input_method();
 
     Web::EventHandler& event_handler() { return m_event_handler; }
     Web::EventHandler const& event_handler() const { return m_event_handler; }
@@ -351,16 +316,11 @@ public:
     bool stats_ancestors_displayed() const { return m_stats_ancestors_displayed; }
     bool update_stats_ancestors_displayed(bool displayed) { return exchange(m_stats_ancestors_displayed, displayed) != displayed; }
 
-    bool needs_repaint() const { return m_needs_repaint; }
-    void set_needs_repaint()
-    {
-        m_needs_repaint = true;
-        if (Core::StatsLog::the())
-            record_rendering_invalidation();
-    }
-    u64 generation_of_current_content() const { return m_needs_repaint ? m_committed_generation + 1 : m_committed_generation; }
-    bool needs_to_record_display_list() const { return m_needs_to_record_display_list; }
-    void set_needs_to_record_display_list() { m_needs_to_record_display_list = true; }
+    bool needs_repaint() const { return m_local_core.needs_repaint; }
+    void set_needs_repaint();
+    u64 generation_of_current_content() const { return m_local_core.needs_repaint ? m_committed_generation + 1 : m_committed_generation; }
+    bool needs_to_record_display_list() const { return m_local_core.needs_to_record_display_list; }
+    void set_needs_to_record_display_list() { m_local_core.needs_to_record_display_list = true; }
     void forget_darkness_of_active_document();
     void repaint_after_compositor_process_reconnect();
 
@@ -413,10 +373,6 @@ private:
     // NB: libweb_rust defines this state, see Rust/src/html/navigable.rs.
     DOM::RustFFI::LocalNavigableCore m_local_core {};
 
-    // The hooks of the scrolls in Rust store scroll offsets and ask for repaints as the navigable does.
-    friend struct NavigableScrollingHooks;
-    static Badge<LocalNavigable> scrolling_hooks_badge() { return {}; }
-
     struct ScreenshotFrame {
         Compositing::ScreenshotRequestId request_id;
         Gfx::IntSize size;
@@ -427,7 +383,6 @@ private:
     void render_screenshot_frame(ScreenshotFrame);
     void commit_screenshot_frame(ScreenshotFrame const&);
     void retry_screenshot_on_compositor_reconnect(ScreenshotFrame const&);
-    void record_rendering_invalidation();
 
     // A rendering update's recording that flies beside the event loop, with what its frame is finished with.
     struct RecordingInFlight;
@@ -435,7 +390,7 @@ private:
     Compositor::FlightPresentation take_presentation(Compositor::SealedPresentation);
     void commit_unrecorded_frame(Layout::BegunRead const&, DOM::Document&, Compositor::SealedPresentation);
     Compositor::SealedPresentation seal_presentation(Layout::BegunRead const&, DOM::Document&, PaintConfig const&, bool records_display_list);
-    void finish_recording_in_flight(RecordingInFlight&, Layout::RustFFI::FfiRecordingLanding, bool presented_other_scroll_offsets);
+    void finish_recording_in_flight(RecordingInFlight&, Layout::RustFFI::FfiRecordingLanding, Layout::RustFFI::FfiPresentationChanges);
 
     virtual void continue_navigation_in_active_document_agent(PreparedNavigation) override;
 
@@ -443,32 +398,19 @@ private:
 
     NavigationObserver::NavigationObserversList m_navigation_observers;
 
-    MonotonicTime m_navigation_or_history_update_rate_limit_window_start { MonotonicTime::now_coarse() };
-    u32 m_navigation_or_history_updates_in_rate_limit_window { 0 };
-    bool m_navigation_or_history_update_rate_limit_held_for_testing { false };
     GC::Ptr<WindowProxy> m_window_proxy_after_unload;
     GC::Ptr<RemoteNavigable> m_provisional_for;
 
     ReplicatedContainerState m_root_container_state;
     CSS::SizeWithAspectRatio m_natural_size_of_active_document;
 
-    CSSPixelSize m_viewport_size;
     Optional<CSSPixelSize> m_held_viewport_size;
     Optional<CSSPixelRect> m_viewport_intersection;
-    CSSPixelPoint m_viewport_scroll_offset;
-    struct PendingPersistedStateRestoration {
-        GC::Weak<DOM::Document> document;
-        CrossProcessId document_state_id;
-        Utf16String navigation_api_key;
-    };
-    Optional<PendingPersistedStateRestoration> m_pending_persisted_state_restoration;
 
     Web::EventHandler m_event_handler;
 
     bool m_is_svg_page { false };
     bool m_stats_ancestors_displayed { false };
-    bool m_needs_repaint { true };
-    bool m_needs_to_record_display_list { true };
 
     OwnPtr<RecordingInFlight> m_recording_in_flight;
 
@@ -493,8 +435,7 @@ extern "C" {
 // Defined in Bindings/Rust/src/html/navigable_scrolling/exports.rs.
 GC::ForeignCell* web_navigable_scrolling_create(LocalNavigable&, DOM::Document* active_document, ScrollingWork const** work);
 void web_navigable_scrolling_set_active_document(GC::ForeignCell&, DOM::Document*);
-bool web_navigable_scrolling_store_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, CSSPixelPoint, CompositorScrollRequest);
-void web_navigable_scrolling_did_store_viewport_scroll_offset(GC::ForeignCell&, Web::AsyncScrollNodeStableID, CompositorScrollRequest, bool moved);
+void web_navigable_scrolling_restore_pending_persisted_state(GC::ForeignCell&, DOM::Document&);
 void web_navigable_scrolling_extend_user_scroll_gesture_of(GC::ForeignCell&, Web::AsyncScrollNodeStableID);
 enum class ScrollingTeardown : u8 {
     HoverUpdate,
@@ -509,8 +450,6 @@ enum class ScrollingTeardown : u8 {
 void web_navigable_scrolling_tear_down(GC::ForeignCell&, ScrollingTeardown);
 void web_navigable_scrolling_take_unsent_scroll_requests(GC::ForeignCell&, u8 const** bytes, size_t* size);
 void web_navigable_scrolling_give_back_unsent_scroll_requests(GC::ForeignCell&, u8 const*, size_t);
-// Performs a scroll of the element, or of the viewport for none.
-double web_navigable_scrolling_viewport_page_step(DOM::Document&);
 // Moves `mouse` to where the pointer of the selection the auto scroll scrolls for goes.
 // Runs a tick of the auto scroll and the middle button scroll, and answers whether to extend the selection to
 // `selection_point` after the auto scroll scrolled.
